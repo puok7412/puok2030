@@ -36,16 +36,18 @@ PERMISSIONS = (
 )
 TRANSLATE = str.maketrans("أإآٱىؤئةکیکلАаОоЕеСсРрХх", "اااايويهكيكلAaOoEeCcPpXx")
 MAX_MODELS = 500
+SECURITY_INDEX_TTL = 48 * 60 * 60
+SECURITY_INDEX_LIMIT = 10_000
 MODE_LABELS = {
-    "OFF": "الحماية متوقفة",
-    "MONITOR": "المراقبة مفعلة",
-    "ENFORCE": "الحماية نشطة",
+    "OFF": "\u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0645\u0639\u0637\u0644\u0629",
+    "MONITOR": "\u0645\u0631\u0627\u0642\u0628\u0629 \u0641\u0642\u0637",
+    "ENFORCE": "\u062d\u0645\u0627\u064a\u0629 \u0641\u0639\u0644\u064a\u0629",
 }
 HUMAN_LABELS = {
-    "safe": "رسالة سليمة",
+    "safe": "\u0631\u0633\u0627\u0644\u0629 \u0633\u0644\u064a\u0645\u0629",
     "suspect": "تحتاج مراجعة",
     "confirmed": "مخالفة مؤكدة",
-    "violation": "مخالفة معتمدة",
+    "violation": "\u0645\u062e\u0627\u0644\u0641\u0629 \u0645\u0639\u062a\u0645\u062f\u0629",
     "review_only": "بانتظار مراجعة المشرف",
     "monitor_no_action": "سُجلت وحُفظ التعلم دون حذف أو تقييد",
     "off_no_action": "الحماية متوقفة دون إجراء أو تعلم جديد",
@@ -269,6 +271,51 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
     positive = adaptive.positive_match(sample, profile, entries)
     if profile["protected"]:
         return Verdict("safe", "protective discussion context")
+    # A human-confirmed violation is stored separately from member restrictions.
+    # Use its content fingerprint as a shared, exact-only rule: message IDs,
+    # sender IDs, and the source group are provenance, not matching keys.
+    exact = sample.get("exact_fingerprint")
+    trusted_entry = next((
+        entry
+        for entry in entries.values()
+        if isinstance(entry, dict)
+        and entry.get("enabled") is True
+        and entry.get("polarity") == "violation"
+        and entry.get("fingerprint") == exact
+    ), None) if exact else None
+    trusted_model = next((
+        (key, model)
+        for key, model in models.items()
+        if isinstance(model, dict)
+        and model.get("enabled") is True
+        and model.get("human_confirmed_exact") is True
+        and model.get("exact_fingerprint") == exact
+    ), None) if exact else None
+    trusted_exact = bool(trusted_entry or trusted_model)
+    substantial_exact = bool(sample.get("attachments")) or (
+        len(sample.get("normalized", "")) >= 32
+        and len(normalize(sample.get("text", "")).split()) >= 6
+    )
+    if trusted_exact and substantial_exact:
+        return Verdict(
+            "suspect" if positive else "confirmed",
+            "human-confirmed exact knowledge",
+            trusted_model[0]
+            if trusted_model
+            else (
+                trusted_entry.get("model")
+                if trusted_entry and trusted_entry.get("model") in models
+                else ""
+            ),
+        )
+    learned_rule = adaptive.learned_confirmed(profile, entries)
+    if learned_rule and not positive:
+        category, model_key = learned_rule
+        return Verdict(
+            "confirmed",
+            f"corroborated learned {category} context",
+            model_key if model_key in models else "",
+        )
     flags = indicators(sample["text"])
     advertising = "cars" not in flags and (
         ("income" in flags and ("contact" in flags or bool(sample.get("links"))))
@@ -388,6 +435,14 @@ class GroupProtection:
         self.next_api_at = 0.0
         self.notice_next_at = 0.0
         self.sources = OrderedDict()  # Routing metadata only, no normal chat text.
+        # Temporary, in-memory-only index. It is deliberately excluded from
+        # persistent state and Telegram checkpoints.
+        self.security_index = OrderedDict()
+        self.security_exact = {}
+        self.security_topics = {}
+        self.index_expiry_handle = None
+        self.cross_sweep_locks = OrderedDict()
+        self.cross_action_claims = OrderedDict()
         self.decision_locks = {}
         self.review_dirty = set()
         self.review_worker = None
@@ -405,6 +460,11 @@ class GroupProtection:
         self.service_worker = None
         self.service_seen = OrderedDict()
         self.service_next_at = 0.0
+        self.central_status_cache = None
+        self.central_status_at = 0.0
+        self.central_lock = asyncio.Lock()
+        self.central_status_cache = None
+        self.central_status_at = 0.0
 
     def state(self):
         value = self.h["global_settings"].get("group_protection")
@@ -416,6 +476,33 @@ class GroupProtection:
         ) or not isinstance(value.get("events"), list):
             return None
         if type(value.get("enabled")) is not bool:
+            return None
+        if "emergency_stop" in value and type(value["emergency_stop"]) is not bool:
+            return None
+        if "cross_group_cleanup_enabled" in value and type(
+            value["cross_group_cleanup_enabled"]
+        ) is not bool:
+            return None
+        if "cross_group_excluded" in value and (
+            not isinstance(value["cross_group_excluded"], list)
+            or any(not isinstance(cid, str) for cid in value["cross_group_excluded"])
+        ):
+            return None
+        for key in ("central_excluded",):
+            if key in value and (
+                not isinstance(value[key], list)
+                or any(not isinstance(cid, str) for cid in value[key])
+            ):
+                return None
+        if "defaults" in value and (
+            not isinstance(value["defaults"], dict)
+            or type(value["defaults"].get("monitor_new_groups", True)) is not bool
+        ):
+            return None
+        if "knowledge_version" in value and (
+            type(value["knowledge_version"]) is not int
+            or value["knowledge_version"] < 1
+        ):
             return None
         if "incidents" in value and not isinstance(value["incidents"], dict):
             return None
@@ -487,6 +574,12 @@ class GroupProtection:
             state = {
                 "schema": 1,
                 "enabled": False,
+                "emergency_stop": False,
+                "cross_group_cleanup_enabled": False,
+                "cross_group_excluded": [],
+                "central_excluded": [],
+                "defaults": {"monitor_new_groups": True},
+                "knowledge_version": 1,
                 "groups": {},
                 "models": {},
                 "restrictions": {},
@@ -495,9 +588,38 @@ class GroupProtection:
             self.h["global_settings"]["group_protection"] = state
         return state
 
+    def onboard_chat(self, cid):
+        """Register newly added bot groups in monitor mode only.
+
+        A fresh installation may enable non-punitive monitoring. An existing
+        global OFF/kill-switch state is never re-enabled by onboarding.
+        """
+        previous = self.state()
+        fresh = previous is None and "group_protection" not in self.h["global_settings"]
+        if previous is None and not fresh:
+            return False
+        state = self.initialized()
+        key = str(cid)
+        if key in state["groups"]:
+            return False
+        defaults = state.setdefault("defaults", {"monitor_new_groups": True})
+        state["groups"][key] = {
+            "mode": "MONITOR" if defaults.get("monitor_new_groups", True) else "OFF",
+            "monitor_reviewed": False,
+        }
+        if fresh and state["groups"][key]["mode"] != "OFF":
+            state["enabled"] = True
+            self.knowledge(create=True)
+        if not self.h["save_state"](sync=True):
+            state["groups"].pop(key, None)
+            if fresh:
+                state["enabled"] = False
+            return False
+        return True
+
     def mode(self, cid):
         state = self.state()
-        if state is None or not state["enabled"]:
+        if state is None or not state["enabled"] or state.get("emergency_stop") is True:
             return "OFF"
         group = state["groups"].get(str(cid))
         mode = group.get("mode", "OFF") if isinstance(group, dict) else "OFF"
@@ -513,24 +635,72 @@ class GroupProtection:
     def knowledge(self, *, create=False):
         state = self.state()
         if state is None:
-            return {"schema": 1, "entries": {}}
+            return {"schema": 1, "format_version": 1, "entries": {}}
         existing = state.get("knowledge")
         if existing is not None:
             return existing
         data = {
             "schema": 1,
+            "format_version": 1,
             "reference_version": adaptive.VERSION,
             "reference": {
                 name: list(phrases) for name, phrases in adaptive.REFERENCE.items()
             },
             "reference_enabled": {key: True for key in adaptive.CATEGORIES},
             "entries": {},
+            "legacy_model_ids": sorted(state.get("models", {})),
             "revision": 1,
             "history": [],
         }
         if create:
             state["knowledge"] = data
+            state["knowledge_version"] = 1
         return data
+
+    def prepare_permanent_knowledge(self):
+        """Validate/migrate the durable knowledge envelope without clearing it."""
+        raw = self.h["global_settings"].get("group_protection")
+        if raw is None:
+            return False
+        state = self.state()
+        if state is None:
+            raise ValueError("Stored protection/knowledge state is invalid")
+        version = state.get("knowledge_version", 1)
+        if version > 1:
+            raise ValueError("Knowledge format is newer than this code can read")
+        changed = False
+        store = state.get("knowledge")
+        if store is not None:
+            if store.get("schema") != 1 or store.get("format_version", 1) > 1:
+                raise ValueError("Stored knowledge format is unsupported")
+            store_changed = False
+            if store.get("format_version") != 1:
+                store["format_version"] = 1
+                store_changed = True
+                changed = True
+        else:
+            # Legacy exact fingerprints remain authoritative knowledge. Preserve
+            # their IDs in the versioned envelope; never replace model contents.
+            self.knowledge(create=True)
+            changed = True
+        if store is not None:
+            model_ids = sorted(state.get("models", {}))
+            if store.get("legacy_model_ids") != model_ids:
+                store["legacy_model_ids"] = model_ids
+                store_changed = True
+                changed = True
+            if store_changed:
+                store["revision"] += 1
+                store.setdefault("history", []).append(
+                    {"action": "format_migration", "version": 1, "at": time.time()}
+                )
+                del store["history"][:-200]
+        if version != 1:
+            state["knowledge_version"] = 1
+            changed = True
+        if store is not None and not isinstance(store.get("entries"), dict):
+            raise ValueError("Stored knowledge entries are invalid")
+        return changed
 
     def learn_context(self, incident, decision, actor):
         if self.mode(incident["chat_id"]) == "OFF":
@@ -824,6 +994,8 @@ class GroupProtection:
         return int(value.timestamp()) if hasattr(value, "timestamp") else None
 
     def remember_source(self, message, cid, user, sender, sample):
+        if cid == self.h.get("TG_BACKUP_CHAT_ID"):
+            return
         date = self.stamp(getattr(message, "date", None))
         if date is None:
             return
@@ -848,8 +1020,311 @@ class GroupProtection:
             )[:128],
         }
         self.sources.move_to_end(key)
-        while len(self.sources) > 2000:
+        profile = adaptive.features(sample.get("text", ""))
+        indexed_sample = copy.deepcopy(sample)
+        # Keep only text and Telegram-safe fingerprints; never download media.
+        indexed_sample["text"] = indexed_sample.get("text", "")[:4096]
+        indexed_sample["sender_kind"] = (
+            "channel"
+            if sender
+            else ("bot" if getattr(user, "is_bot", False) else "user")
+        )
+        indexed_sample["sender_chat_id"] = sender.id if sender else None
+        record = {
+            "source": copy.deepcopy(self.sources[key]),
+            "sample": indexed_sample,
+            "received_at": time.time(),
+            "topics": sorted(set(profile.get("categories", ())) | set(profile.get("signals", ()))),
+        }
+        old = self.security_index.pop(key, None)
+        if old:
+            self._unindex_security_record(key, old)
+        self.security_index[key] = record
+        self.security_exact.setdefault(sample.get("exact_fingerprint", ""), set()).add(key)
+        for topic in record["topics"]:
+            self.security_topics.setdefault(topic, set()).add(key)
+        self._expire_security_index()
+        self._schedule_security_expiry()
+        while len(self.sources) > SECURITY_INDEX_LIMIT:
             self.sources.popitem(last=False)
+
+    def _unindex_security_record(self, key, record):
+        sample = record.get("sample", {})
+        exact = sample.get("exact_fingerprint", "")
+        if exact:
+            values = self.security_exact.get(exact)
+            if values:
+                values.discard(key)
+                if not values:
+                    self.security_exact.pop(exact, None)
+        for topic in record.get("topics", ()):
+            values = self.security_topics.get(topic)
+            if values:
+                values.discard(key)
+                if not values:
+                    self.security_topics.pop(topic, None)
+
+    def _expire_security_index(self, now=None):
+        now = time.time() if now is None else now
+        cutoff = now - SECURITY_INDEX_TTL
+        while self.security_index:
+            key, record = next(iter(self.security_index.items()))
+            if record.get("received_at", 0) >= cutoff and len(self.security_index) <= SECURITY_INDEX_LIMIT:
+                break
+            self.security_index.popitem(last=False)
+            self._unindex_security_record(key, record)
+            self.sources.pop(key, None)
+        claim_cutoff = time.monotonic() - SECURITY_INDEX_TTL
+        while self.cross_action_claims:
+            key, stamp = next(iter(self.cross_action_claims.items()))
+            if stamp >= claim_cutoff:
+                break
+            self.cross_action_claims.pop(key, None)
+        if not self.security_index and self.index_expiry_handle:
+            self.index_expiry_handle.cancel()
+            self.index_expiry_handle = None
+
+    def _schedule_security_expiry(self):
+        if self.index_expiry_handle:
+            self.index_expiry_handle.cancel()
+            self.index_expiry_handle = None
+        if not self.security_index:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        oldest = next(iter(self.security_index.values()))
+        delay = max(1.0, oldest["received_at"] + SECURITY_INDEX_TTL - time.time())
+        self.index_expiry_handle = loop.call_later(
+            delay, self._security_index_expired
+        )
+
+    def _security_index_expired(self):
+        self.index_expiry_handle = None
+        self._expire_security_index()
+        self._schedule_security_expiry()
+
+    async def cross_group_cleanup(self, bot, incident):
+        """Retroactively enforce only high-confidence hits in delegated groups."""
+        state = self.state()
+        if (
+            not state
+            or not state.get("enabled")
+            or state.get("emergency_stop") is True
+            or not state.get("cross_group_cleanup_enabled", False)
+            or self.h["_release_locked"]()
+            or incident.get("cross_group_child")
+        ):
+            return {"scanned": 0, "cleaned": 0, "skipped": 0}
+        sample = self.incident_sample(incident)
+        if not sample:
+            return {"scanned": 0, "cleaned": 0, "skipped": 0}
+        exact = sample.get("exact_fingerprint", "")
+        if not exact:
+            return {"scanned": 0, "cleaned": 0, "skipped": 0}
+        lock = self.cross_sweep_locks.setdefault(exact, asyncio.Lock())
+        self.cross_sweep_locks.move_to_end(exact)
+        while len(self.cross_sweep_locks) > 256:
+            stale_key = next(
+                (
+                    key
+                    for key, candidate_lock in self.cross_sweep_locks.items()
+                    if key != exact and not candidate_lock.locked()
+                ),
+                None,
+            )
+            if stale_key is None:
+                break
+            self.cross_sweep_locks.pop(stale_key, None)
+        if lock.locked():
+            return {"scanned": 0, "cleaned": 0, "skipped": 0, "duplicate": True}
+        async with lock:
+            self._expire_security_index()
+            state = self.state()
+            if (
+                not state
+                or not state.get("enabled")
+                or state.get("emergency_stop") is True
+                or not state.get("cross_group_cleanup_enabled", False)
+                or self.h["_release_locked"]()
+            ):
+                return {"scanned": 0, "cleaned": 0, "skipped": 0}
+            profile = adaptive.features(sample.get("text", ""))
+            exact_keys = set(self.security_exact.get(exact, ()))
+            topics = set(profile.get("categories", ())) | set(
+                profile.get("signals", ())
+            )
+            candidate_keys = set(exact_keys)
+            for topic in topics:
+                candidate_keys.update(self.security_topics.get(topic, ()))
+            candidates = []
+            excluded = set(state.get("cross_group_excluded", ()))
+            excluded.update(state.get("central_excluded", ()))
+            for key in candidate_keys:
+                record = self.security_index.get(key)
+                if not record:
+                    continue
+                source = record["source"]
+                cid = source["chat_id"]
+                group = state["groups"].get(str(cid), {})
+                if (
+                    cid == incident["chat_id"]
+                    or str(cid) in excluded
+                    or group.get("cross_group_cleanup") is not True
+                    or self.mode(cid) != "ENFORCE"
+                    or cid not in self.armed
+                    or source.get("sender_kind") == "channel"
+                    or not source.get("user_id")
+                ):
+                    continue
+                if key not in exact_keys:
+                    other_topics = set(record.get("topics", ()))
+                    if len(topics & other_topics) < 2:
+                        continue
+                current = self.sources.get(key)
+                if not current or current.get("proof") != source.get("proof"):
+                    continue
+                # Mode changes invalidate old workers. This source is a fresh,
+                # bounded in-memory observation, so bind it to the current run.
+                source["generation"] = self.generation
+                current["generation"] = self.generation
+                claim = (cid, source["message_id"], source["proof"])
+                if claim in self.cross_action_claims:
+                    continue
+                candidates.append((key, record, claim))
+
+            models = {
+                key: value
+                for key, value in state["models"].items()
+                if value.get("scope") == "global"
+                and value.get("status") == "approved"
+                or value.get("exact_chats")
+                or value.get("human_confirmed_exact")
+            }
+            knowledge = self.knowledge()
+            classified = await asyncio.to_thread(
+                lambda: [
+                    (
+                        key,
+                        record,
+                        claim,
+                        classify(
+                            record["sample"], models, record["source"]["chat_id"],
+                            False, knowledge,
+                        ),
+                    )
+                    for key, record, claim in candidates
+                ]
+            )
+            scanned = cleaned = skipped = 0
+            decision_attempted = False
+
+            async def decide_child(child, verdict):
+                deferred = self.h.get("_REMOTE_CHECKPOINT_DEFERRED")
+                reason = self.h.get("_REMOTE_CHECKPOINT_REASON")
+                deferred_token = deferred.set(True) if deferred is not None else None
+                reason_token = reason.set("protection") if reason is not None else None
+                try:
+                    return await self.decide(
+                        bot, child, "violation", 0, verdict=verdict
+                    )
+                finally:
+                    if deferred is not None:
+                        deferred.reset(deferred_token)
+                    if reason is not None:
+                        reason.reset(reason_token)
+
+            for key, record, claim, verdict in classified:
+                scanned += 1
+                source = record["source"]
+                cid = source["chat_id"]
+                # Similarity and suspect results are never eligible for cleanup.
+                if verdict.level != "confirmed" or not verdict.model:
+                    skipped += 1
+                    continue
+                fresh = self.state()
+                group = (fresh or {}).get("groups", {}).get(str(cid), {})
+                if (
+                    not fresh
+                    or not fresh.get("enabled")
+                    or fresh.get("emergency_stop") is True
+                    or not fresh.get("cross_group_cleanup_enabled", False)
+                    or self.h["_release_locked"]()
+                    or self.mode(cid) != "ENFORCE"
+                    or cid not in self.armed
+                    or group.get("cross_group_cleanup") is not True
+                    or str(cid)
+                    in (
+                        set(fresh.get("cross_group_excluded", ()))
+                        | set(fresh.get("central_excluded", ()))
+                    )
+                ):
+                    skipped += 1
+                    continue
+                existing_id = self.incident_id(cid, source["message_id"])
+                existing = fresh.get("incidents", {}).get(existing_id)
+                if existing and existing.get("decision"):
+                    self.cross_action_claims[claim] = time.monotonic()
+                    skipped += 1
+                    continue
+                self.cross_action_claims[claim] = time.monotonic()
+                self.cross_action_claims.move_to_end(claim)
+                while len(self.cross_action_claims) > SECURITY_INDEX_LIMIT:
+                    self.cross_action_claims.popitem(last=False)
+                child = self.incident(
+                    cid,
+                    source["user_id"],
+                    source["message_id"],
+                    copy.deepcopy(record["sample"]),
+                    kind="cross_group",
+                    source=copy.deepcopy(source),
+                )
+                child["cross_group_child"] = True
+                child["central_actor"] = True
+                try:
+                    decision_attempted = True
+                    await decide_child(child, verdict)
+                except Exception as exc:
+                    self.cross_action_claims.pop(claim, None)
+                    self.trace(
+                        "cross_group_cleanup",
+                        cid,
+                        source["message_id"],
+                        result="failed_open",
+                        error=api_failure(exc),
+                    )
+                    skipped += 1
+                    continue
+                if child.get("status") in (
+                    "restricted_deleted",
+                    "deleted_existing_restriction",
+                ):
+                    cleaned += 1
+                else:
+                    skipped += 1
+                self.queue_review_refresh(bot, child)
+            self.trace(
+                "cross_group_cleanup",
+                incident["chat_id"],
+                incident["message_id"],
+                scanned=scanned,
+                cleaned=cleaned,
+                skipped=skipped,
+            )
+            if decision_attempted:
+                deferred = self.h.get("_REMOTE_CHECKPOINT_DEFERRED")
+                reason = self.h.get("_REMOTE_CHECKPOINT_REASON")
+                deferred_token = deferred.set(False) if deferred is not None else None
+                reason_token = reason.set("protection") if reason is not None else None
+                try:
+                    self.h["_request_remote_checkpoint"]()
+                finally:
+                    if deferred is not None:
+                        deferred.reset(deferred_token)
+                    if reason is not None:
+                        reason.reset(reason_token)
+            return {"scanned": scanned, "cleaned": cleaned, "skipped": skipped}
 
     def resolve_forward(self, message, sample):
         if not sample.get("text") and not sample.get("attachments"):
@@ -953,7 +1428,7 @@ class GroupProtection:
         self.compact_samples()
         return current
 
-    def learn_exact(self, sample, cid, actor):
+    def learn_exact(self, sample, cid, actor, *, trusted=False):
         if self.mode(cid) == "OFF":
             return None
         if not sample.get("text") and not sample.get("attachments"):
@@ -999,6 +1474,10 @@ class GroupProtection:
                     "at": time.time(),
                 },
             )
+            if trusted:
+                model["human_confirmed_exact"] = True
+                model["human_confirmed_by"] = actor
+                model.setdefault("human_confirmed_at", time.time())
         reports = model.setdefault("submissions", [])
         if not any(
             r.get("chat_id") == cid and r.get("reported_by") == actor for r in reports
@@ -1035,6 +1514,22 @@ class GroupProtection:
         return sample
 
     async def decide(self, bot, incident, decision, actor, *, verdict=None):
+        deferred = self.h.get("_REMOTE_CHECKPOINT_DEFERRED")
+        if deferred is None:
+            return await self._decide(bot, incident, decision, actor, verdict=verdict)
+        reason = self.h.get("_REMOTE_CHECKPOINT_REASON")
+        reason_token = reason.set("protection") if reason is not None else None
+        token = deferred.set(True)
+        try:
+            return await self._decide(bot, incident, decision, actor, verdict=verdict)
+        finally:
+            deferred.reset(token)
+            if not deferred.get():
+                self.h["_request_remote_checkpoint"]()
+            if reason is not None:
+                reason.reset(reason_token)
+
+    async def _decide(self, bot, incident, decision, actor, *, verdict=None):
         started = time.perf_counter()
         iid, cid = incident["id"], incident["chat_id"]
         expected_proof = incident["proof"]
@@ -1107,7 +1602,9 @@ class GroupProtection:
                 incident["status"] = "safe_no_action"
             else:
                 incident["model"] = (
-                    verdict.model if verdict else self.learn_exact(sample, cid, actor)
+                    verdict.model
+                    if verdict and verdict.model
+                    else self.learn_exact(sample, cid, actor, trusted=bool(actor))
                 )
                 learned = (
                     self.learn_context(incident, "violation", actor)
@@ -1169,6 +1666,19 @@ class GroupProtection:
                 decision=decision,
                 status=incident["status"],
             )
+            if (
+                decision == "violation"
+                and incident.get("status")
+                in ("restricted_deleted", "deleted_existing_restriction")
+                and not incident.get("cross_group_child")
+                and self.state()
+                and self.state().get("cross_group_cleanup_enabled") is True
+                and not self.h["_release_locked"]()
+            ):
+                self.h["_background_task"](
+                    self.cross_group_cleanup(bot, copy.deepcopy(incident)),
+                    service=True,
+                )
             self.queue_review_refresh(bot, incident)
             return True
 
@@ -1228,7 +1738,10 @@ class GroupProtection:
                 request.get("actor_name") or self.actor_name(request.get("actor_id"))
             )
             results = request.get("results", {})
-            if not results and request.get("status") == "restricted_deleted":
+            if not results and request.get("status") in (
+                "restricted_deleted",
+                "deleted_existing_restriction",
+            ):
                 results = {"delete": True, "restrict": True}
             if request["decision"] == "safe":
                 lines = [
@@ -1458,8 +1971,18 @@ class GroupProtection:
             kind="manual",
             source=source,
         )
+        # Closed decisions are immutable. A replay after restore/unrestrict is
+        # not a fresh violation; a genuinely new Telegram message gets a new ID.
+        if incident.get("decision"):
+            return
         if not incident.get("decision"):
             incident["command_message_id"] = message.message_id
+        # A duplicate /x arriving while the same incident is being committed is
+        # neither a failed moderation nor a new request.  Keep it silent and do
+        # not send a misleading private partial-result message.
+        active_lock = self.decision_locks.get(incident["id"])
+        if active_lock and active_lock.locked():
+            return
         fresh = await self.decide(context.bot, incident, "violation", actor.id)
         self.measurements.add("x_command", (time.perf_counter() - started) * 1000)
         if fresh and all(
@@ -1467,7 +1990,10 @@ class GroupProtection:
             for key in ("delete", "restrict", "command", "knowledge")
         ):
             return  # Deliberately no group/private success message, button or timer.
-        if not fresh and incident.get("decision"):
+        if not fresh and (
+            incident.get("decision")
+            or (active_lock and active_lock.locked())
+        ):
             return
         try:
             await context.bot.send_message(
@@ -1597,23 +2123,163 @@ class GroupProtection:
         change = getattr(update, "chat_member", None)
         if not change or not self.state():
             return
-        target = change.new_chat_member.user.id
-        record = self.state()["restrictions"].get(f"{change.chat.id}:{target}")
+        new_member = getattr(change, "new_chat_member", None)
+        user = getattr(new_member, "user", None)
+        if not user:
+            return
+        cid, target = change.chat.id, user.id
+        record = self.state()["restrictions"].get(f"{cid}:{target}")
         if not record or record.get("status") == "restored":
             return
+        actor = getattr(change, "from_user", None)
         try:
             own_id = (await context.bot.get_me()).id
-            if not change.from_user or change.from_user.id != own_id:
-                record["external_change"] = True
-                self.h["save_state"](sync=True)
+            if actor and actor.id == own_id:
+                return
         except Exception:
-            record["external_change"] = True
+            own_id = None
+
+        # Telegram's chat-member update is authoritative only after comparing
+        # with a fresh member lookup. On lookup failure, fail closed against any
+        # queued bot action, but do not claim that the member was unrestricted.
+        try:
+            actual = await context.bot.get_chat_member(cid, target)
+        except Exception as exc:
+            if not record.get("external_change"):
+                record["external_change"] = True
+                record["reconciliation"] = "lookup_unavailable"
+                incident = self.state().get("incidents", {}).get(
+                    record.get("incident_id")
+                )
+                if incident:
+                    incident["cancelled"] = True
+                    incident["cancelled_reason"] = "restriction_state_unavailable"
+                self.h["logger"].warning(
+                    "restriction_reconcile group=%s result=lookup_failed reason=%s",
+                    cid,
+                    api_failure(exc),
+                )
+                self.h["save_state"](sync=True)
+            return
+
+        actual_status = getattr(actual, "status", "unknown")
+        resulting_status = "restored" if actual_status == "member" else "externally_changed"
+        if (
+            record.get("external_change") is True
+            and record.get("actual_status") == actual_status
+            and record.get("status") == resulting_status
+        ):
+            return
+
+        actor_id = getattr(actor, "id", None)
+        actor_authorized = False
+        if actor_id is not None and actor_id != own_id:
+            try:
+                actor_member = await context.bot.get_chat_member(cid, actor_id)
+                actor_authorized = actor_member.status in ("creator", "administrator")
+            except Exception:
+                pass
+
+        record["external_change"] = True
+        record["restriction_confirmed"] = False
+        record["status"] = resulting_status
+        record["actual_status"] = actual_status
+        record["reconciliation"] = (
+            "administrator_lifted"
+            if record["status"] == "restored" and actor_authorized
+            else "external_state_change"
+        )
+        if actor_authorized:
+            record["manual_change_by"] = actor_id
+        record["manual_change_at"] = time.time()
+        incident = self.state().get("incidents", {}).get(record.get("incident_id"))
+        if incident:
+            incident["cancelled"] = True
+            incident["cancelled_reason"] = "restriction_changed_in_telegram"
+            incident.pop("pending_operation", None)
+        self.h["logger"].info(
+            "restriction_reconcile group=%s result=%s actor_verified=%s",
+            cid,
+            record["reconciliation"],
+            actor_authorized,
+        )
+        self.h["save_state"](sync=True)
+
+    async def reconcile_restrictions(self, bot, *, concurrency=4):
+        """Reconcile bot-owned restriction records with Telegram's current state."""
+        state = self.state()
+        if not state:
+            return {"checked": 0, "changed": 0, "unavailable": 0}
+        pending = [
+            record
+            for record in state.get("restrictions", {}).values()
+            if record.get("restriction_confirmed") is True
+            and record.get("status") not in ("restored", "externally_changed")
+        ]
+        semaphore = asyncio.Semaphore(max(1, min(int(concurrency), 8)))
+        counts = {"checked": 0, "changed": 0, "unavailable": 0}
+        changed = False
+
+        async def check(record):
+            nonlocal changed
+            async with semaphore:
+                cid, uid = record.get("chat_id"), record.get("user_id")
+                try:
+                    member = await bot.get_chat_member(cid, uid)
+                except Exception as exc:
+                    counts["unavailable"] += 1
+                    self.h["logger"].warning(
+                        "restriction_reconcile group=%s result=lookup_failed reason=%s",
+                        cid,
+                        api_failure(exc),
+                    )
+                    return
+                counts["checked"] += 1
+                until = getattr(member, "until_date", 0)
+                until = until.timestamp() if hasattr(until, "timestamp") else until
+                still_owned = (
+                    member.status == "restricted"
+                    and not until
+                    and all(getattr(member, name, None) is False for name in PERMISSIONS)
+                )
+                if still_owned:
+                    return
+                async with self.lock:
+                    actual_status = getattr(member, "status", "unknown")
+                    record["external_change"] = True
+                    record["restriction_confirmed"] = False
+                    record["actual_status"] = actual_status
+                    record["status"] = (
+                        "restored" if actual_status == "member" else "externally_changed"
+                    )
+                    record["reconciliation"] = "restart_reconciled"
+                    incident = state.get("incidents", {}).get(record.get("incident_id"))
+                    if incident:
+                        incident["cancelled"] = True
+                        incident["cancelled_reason"] = "restriction_reconciled_at_startup"
+                        incident.pop("pending_operation", None)
+                    counts["changed"] += 1
+                    changed = True
+
+        await asyncio.gather(*(check(record) for record in pending))
+        if changed:
             self.h["save_state"](sync=True)
+        return counts
 
     def event(self, cid, uid, mid, verdict, status, *, notify=True):
         state = self.state()
         if state is None:
             return
+
+        def save_protection_checkpoint():
+            reason = self.h.get("_REMOTE_CHECKPOINT_REASON")
+            token = reason.set("protection") if reason is not None else None
+            try:
+                self.h["save_state"]()
+            finally:
+                if reason is not None:
+                    reason.reset(token)
+
         if self.mode(cid) == "OFF":
             notify = False
         self.trace("decision", cid, mid, level=verdict.level, status=status)
@@ -1644,7 +2310,7 @@ class GroupProtection:
             )
             if not notify:
                 existing["notice_closed"] = True
-            self.h["save_state"]()
+            save_protection_checkpoint()
             return
         state["events"].append(
             {
@@ -1662,7 +2328,7 @@ class GroupProtection:
         )
         # Bounded private operational log, never deletes Telegram backup history.
         del state["events"][:-300]
-        self.h["save_state"]()
+        save_protection_checkpoint()
         if notify:
             self.arm_notice(cid)
 
@@ -1868,19 +2534,11 @@ class GroupProtection:
                 update.effective_user,
                 update.effective_chat,
             )
-            if message and chat:
-                now = time.perf_counter()
-                arrival = self.arrivals.setdefault(
-                    (chat.id, message.message_id), {"started": now, "queued": now}
-                )
-                self.measurements.add("queue_wait", (now - arrival["queued"]) * 1000)
-                while len(self.arrivals) > 2048:
-                    self.arrivals.popitem(last=False)
-                self.trace("intake", chat.id, message.message_id, kind=chat.type)
             if (
                 not message
                 or (not user and not getattr(message, "sender_chat", None))
                 or chat.type not in ("group", "supergroup")
+                or chat.id == self.h.get("TG_BACKUP_CHAT_ID")
                 or self.mode(chat.id) == "OFF"
                 or self.h["_release_locked"]()
                 or self.service_message(message)
@@ -2019,6 +2677,7 @@ class GroupProtection:
             if value.get("scope") == "global"
             and value.get("status") == "approved"
             or value.get("exact_chats")
+            or value.get("human_confirmed_exact") is True
         }
         knowledge = self.knowledge()
         analysed = time.perf_counter()
@@ -2050,6 +2709,8 @@ class GroupProtection:
                     "context_message_ids": [message for _, message, _ in fragments],
                 }
         self.measurements.add("analysis", (time.perf_counter() - analysed) * 1000)
+        if verdict.level == "safe":
+            return
         self.trace(
             "classification",
             cid,
@@ -2057,8 +2718,6 @@ class GroupProtection:
             level=verdict.level,
             reason=verdict.reason or "no_actionable_context",
         )
-        if verdict.level == "safe":
-            return
         if sample.get("sender_kind") == "bot" and uid == (await bot.get_me()).id:
             return
         if sample.get("sender_kind") != "channel":
@@ -2133,6 +2792,7 @@ class GroupProtection:
                 and not until
                 and all(getattr(member, name, None) is False for name in PERMISSIONS)
             )
+            existing_restriction = own_restriction
             if member.status == "restricted" and not own_restriction:
                 incident["status"] = "previous_permissions_unavailable"
                 return  # Never take ownership of a restriction imposed elsewhere.
@@ -2144,6 +2804,12 @@ class GroupProtection:
                 if any(type(value) is not bool for value in previous.values()):
                     incident["status"] = "previous_permissions_unavailable"
                     return
+                restriction_history = state.setdefault("restriction_history", [])
+                if record and record.get("status") in (
+                    "restored",
+                    "externally_changed",
+                ):
+                    restriction_history.append(copy.deepcopy(record))
                 record = {
                     "chat_id": cid,
                     "user_id": uid,
@@ -2269,15 +2935,20 @@ class GroupProtection:
                     await self.persist(bot, wait_remote=False)
             if results.get("restrict") and results.get("delete"):
                 incident["status"] = (
-                    "restricted_deleted"
-                    if not incident.get("command_message_id") or results.get("command")
-                    else "action_incomplete"
+                    "action_incomplete"
+                    if incident.get("command_message_id")
+                    and not results.get("command")
+                    else "deleted_existing_restriction"
+                    if existing_restriction
+                    else "restricted_deleted"
                 )
             record["status"] = (
                 "restricted_deleted"
                 if results.get("restrict") and results.get("delete")
                 else "restricted_delete_unconfirmed"
                 if results.get("restrict")
+                else "action_uncertain"
+                if results.get("restrict") is None
                 else "not_confirmed"
             )
             incident.pop("pending_operation", None)
@@ -2289,7 +2960,8 @@ class GroupProtection:
                 verdict,
                 incident["status"],
                 notify=not incident.get("actor_id")
-                and incident["status"] != "restricted_deleted",
+                and incident["status"]
+                not in ("restricted_deleted", "deleted_existing_restriction"),
             )
             await self.persist(bot, wait_remote=False)
 
@@ -2412,19 +3084,19 @@ class GroupProtection:
                 context.bot, uid, cid
             ):
                 allowed.append(cid)
-        central = await self.central(context.bot, uid)
-        if central:
+        owner = self.h["_is_bot_owner"](uid)
+        if owner:
             allowed = [
                 cid
                 for cid, chat in self.h["known_chats"].items()
                 if chat.get("type") in ("group", "supergroup")
             ]
-        if not allowed and not central:
+        if not allowed and not owner:
             return
         await context.bot.send_message(
             chat_id=uid,
             text=adaptive.TITLE + " — الوضع الافتراضي: الحماية متوقفة.",
-            reply_markup=self.root_keyboard(allowed, owner=central),
+            reply_markup=self.root_keyboard(allowed, owner=owner),
         )
 
     def root_keyboard(self, allowed, page=0, owner=False):
@@ -2432,7 +3104,9 @@ class GroupProtection:
         rows = [[("⛔ إيقاف فوري لكل المجموعات", "protect:stop")]] if owner else []
         for cid in allowed[page * 10 : page * 10 + 10]:
             title = self.group_title(cid)[:42]
-            rows.append([(f"{title} · {self.mode_label(cid)}", f"protect:group:{cid}")])
+            group = (self.state() or {}).get("groups", {}).get(str(cid), {})
+            marker = "\u00b7 \U0001f9f9" if group.get("cross_group_cleanup") is True else ""
+            rows.append([(f"{title} \u00b7 {self.mode_label(cid)}{marker}", f"protect:group:{cid}")])
         navigation = []
         if page:
             navigation.append(("◀️", f"protect:home:{page - 1}"))
@@ -2441,9 +3115,240 @@ class GroupProtection:
         if navigation:
             rows.append(navigation)
         if owner:
+            rows.insert(1, [("\u2699\ufe0f \u0625\u062f\u0627\u0631\u0629 \u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0645\u0631\u0643\u0632\u064a\u0629", "protect:central:0")])
             rows.insert(1, [("قاعدة المعرفة والتعلم", "protect:knowledge:0")])
             rows.append([("رجوع", "panel:back")])
         return self.markup(rows)
+
+    def central_keyboard(self):
+        state = self.state() or {}
+        cleanup = state.get("cross_group_cleanup_enabled") is True
+        monitor_default = state.get("defaults", {}).get("monitor_new_groups", True)
+        return self.markup(
+            [
+                [("\U0001f6e1\ufe0f \u062a\u0641\u0639\u064a\u0644 \u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0644\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a", "protect:bulk_prompt:ENFORCE")],
+                [("\U0001f441\ufe0f \u062a\u0641\u0639\u064a\u0644 \u0627\u0644\u0645\u0631\u0627\u0642\u0628\u0629 \u0644\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a", "protect:bulk_prompt:MONITOR")],
+                [("\u26d4 \u0625\u064a\u0642\u0627\u0641 \u0641\u0648\u0631\u064a \u0644\u0644\u062c\u0645\u064a\u0639", "protect:central_off")],
+                [("\U0001f9f9 \u0627\u0644\u062a\u0646\u0638\u064a\u0641 \u0627\u0644\u062c\u0645\u0627\u0639\u064a: " + ("\u0645\u0641\u0639\u0644" if cleanup else "\u0645\u062a\u0648\u0642\u0641"), "protect:central_cross_confirm")],
+                [("\u2699\ufe0f \u0627\u0644\u0625\u0639\u062f\u0627\u062f\u0627\u062a \u0627\u0644\u0627\u0641\u062a\u0631\u0627\u0636\u064a\u0629 \u0644\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0627\u0644\u062c\u062f\u064a\u062f\u0629: " + ("\u0645\u0631\u0627\u0642\u0628\u0629" if monitor_default else "\u0645\u062a\u0648\u0642\u0641\u0629"), "protect:central_default")],
+                [("\U0001f4cb \u062d\u0627\u0644\u0629 \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0648\u0627\u0644\u0635\u0644\u0627\u062d\u064a\u0627\u062a", "protect:central_status:0")],
+                [("\u2699\ufe0f \u0625\u062f\u0627\u0631\u0629 \u0643\u0644 \u0645\u062c\u0645\u0648\u0639\u0629 \u0628\u0634\u0643\u0644 \u0645\u0633\u062a\u0642\u0644", "protect:central_groups:0")],
+                [("\u21a9\ufe0f \u0631\u062c\u0648\u0639", "protect:home:0")],
+            ]
+        )
+
+    async def central_group_capabilities(self, bot, *, refresh=False):
+        """Short-lived display cache; every bulk action refreshes permissions."""
+        now = time.monotonic()
+        if not refresh and self.central_status_cache is not None and now - self.central_status_at < 20:
+            return self.central_status_cache
+        state = self.state() or {}
+        chats = [
+            (int(cid), chat)
+            for cid, chat in self.h["known_chats"].items()
+            if chat.get("type") in ("group", "supergroup")
+        ]
+        try:
+            bot_id = bot.id
+        except Exception:
+            bot_id = (await bot.get_me()).id
+        semaphore = asyncio.Semaphore(5)
+        central_excluded = set(state.get("central_excluded", ()))
+        central_excluded.update(state.get("cross_group_excluded", ()))
+
+        async def check(cid, chat):
+            async with semaphore:
+                record = state.get("groups", {}).get(str(cid), {})
+                excluded = str(cid) in central_excluded
+                try:
+                    actual = await bot.get_chat(cid)
+                    member = await bot.get_chat_member(cid, bot_id)
+                except Exception:
+                    return {
+                        "cid": cid, "title": chat.get("title", str(cid)),
+                        "excluded": excluded, "present": False, "monitor": False,
+                        "enforce": False, "reason": "\u062a\u0639\u0630\u0631 \u0627\u0644\u062a\u062d\u0642\u0642 \u0645\u0646 \u0648\u0635\u0648\u0644 \u0627\u0644\u0628\u0648\u062a",
+                        "mode": self.mode(cid), "reviewed": False,
+                    }
+                status = getattr(member, "status", "left")
+                present = status in ("member", "administrator", "creator")
+                is_supergroup = getattr(actual, "type", None) == "supergroup"
+                is_admin = status in ("administrator", "creator")
+                can_delete = getattr(member, "can_delete_messages", False) is True
+                can_restrict = getattr(member, "can_restrict_members", False) is True
+                reviewed = record.get("monitor_reviewed") is True
+                reasons = (
+                    (not present, "\u0627\u0644\u0628\u0648\u062a \u0644\u064a\u0633 \u0639\u0636\u0648\u0627\u064b \u0641\u064a \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0629"),
+                    (present and not is_supergroup, "\u064a\u062a\u0637\u0644\u0628 \u0645\u062c\u0645\u0648\u0639\u0629 \u0641\u0627\u0626\u0642\u0629"),
+                    (present and is_supergroup and not is_admin, "\u0627\u0644\u0628\u0648\u062a \u0644\u064a\u0633 \u0645\u0634\u0631\u0641\u0627\u064b"),
+                    (is_admin and not can_delete, "\u0646\u0642\u0635 \u0635\u0644\u0627\u062d\u064a\u0629 \u062d\u0630\u0641 \u0627\u0644\u0631\u0633\u0627\u0626\u0644"),
+                    (is_admin and can_delete and not can_restrict, "\u0646\u0642\u0635 \u0635\u0644\u0627\u062d\u064a\u0629 \u062a\u0642\u064a\u064a\u062f \u0627\u0644\u0623\u0639\u0636\u0627\u0621"),
+                    (is_admin and can_delete and can_restrict and not reviewed, "\u0644\u0645 \u062a\u0643\u062a\u0645\u0644 \u0645\u0631\u0627\u062c\u0639\u0629 \u0641\u062a\u0631\u0629 \u0627\u0644\u0645\u0631\u0627\u0642\u0628\u0629"),
+                )
+                reason = next((label for condition, label in reasons if condition), "\u0645\u0624\u0647\u0644")
+                return {
+                    "cid": cid, "title": chat.get("title", str(cid)),
+                    "excluded": excluded, "present": present, "monitor": present,
+                    "enforce": present and is_supergroup and is_admin and can_delete and can_restrict and reviewed,
+                    "reason": reason, "mode": self.mode(cid), "reviewed": reviewed,
+                }
+
+        self.central_status_cache = await asyncio.gather(*(check(cid, chat) for cid, chat in chats))
+        self.central_status_at = time.monotonic()
+        return self.central_status_cache
+
+    async def apply_bulk_mode(self, bot, mode):
+        if mode not in ("MONITOR", "ENFORCE"):
+            return {"ok": False, "reason": "invalid_mode", "changed": 0}
+        requested_generation = self.generation
+        report = await self.central_group_capabilities(bot, refresh=True)
+        if requested_generation != self.generation or self.h["_release_locked"]():
+            return {"ok": False, "reason": "operation_cancelled", "changed": 0}
+        latest = self.state() or {}
+        excluded_now = set(latest.get("central_excluded", ())) | set(
+            latest.get("cross_group_excluded", ())
+        )
+        eligible = [
+            item for item in report
+            if str(item["cid"]) not in excluded_now
+            and item.get("monitor" if mode == "MONITOR" else "enforce")
+            and (
+                mode != "ENFORCE"
+                or latest.get("groups", {}).get(str(item["cid"]), {}).get("monitor_reviewed") is True
+            )
+        ]
+        if not eligible:
+            return {"ok": True, "changed": 0, "skipped": len(report), "eligible": 0}
+        async with self.central_lock:
+            if requested_generation != self.generation or self.h["_release_locked"]():
+                return {"ok": False, "reason": "operation_cancelled", "changed": 0}
+            latest = self.state() or {}
+            excluded_now = set(latest.get("central_excluded", ())) | set(
+                latest.get("cross_group_excluded", ())
+            )
+            eligible = [
+                item for item in eligible
+                if str(item["cid"]) not in excluded_now
+                and (
+                    mode != "ENFORCE"
+                    or latest.get("groups", {}).get(str(item["cid"]), {}).get("monitor_reviewed") is True
+                )
+            ]
+            if not eligible:
+                return {"ok": True, "changed": 0, "skipped": len(report), "eligible": 0}
+            return await self._commit_bulk_mode(bot, mode, eligible, report)
+
+    async def _commit_bulk_mode(self, bot, mode, eligible, report):
+        state = self.initialized()
+        previous_groups = copy.deepcopy(state["groups"])
+        previous_enabled = state["enabled"]
+        previous_emergency_stop = state.get("emergency_stop", False)
+        previous_armed = set(self.armed)
+        previous_generation = self.generation
+        for item in eligible:
+            group = state["groups"].setdefault(
+                str(item["cid"]), {"mode": "OFF", "monitor_reviewed": False}
+            )
+            group["mode"] = mode
+            if mode == "MONITOR":
+                group["monitor_reviewed"] = False
+            self.armed.discard(item["cid"])
+        if eligible:
+            state["enabled"] = True
+            state["emergency_stop"] = False
+        self.generation += 1
+        ok = await self.persist(bot)
+        if not ok:
+            state["groups"] = previous_groups
+            state["enabled"] = previous_enabled
+            state["emergency_stop"] = previous_emergency_stop
+            self.armed = previous_armed
+            self.generation = previous_generation
+            self.h["save_state"](sync=True)
+            return {"ok": False, "reason": "checkpoint_unconfirmed", "changed": 0, "eligible": len(eligible)}
+        if self.generation != previous_generation + 1 or self.h["_release_locked"]():
+            return {"ok": False, "reason": "operation_cancelled", "changed": 0}
+        if mode == "ENFORCE":
+            self.armed.update(item["cid"] for item in eligible)
+        self.central_status_cache = None
+        return {"ok": True, "changed": len(eligible), "skipped": len(report) - len(eligible), "eligible": len(eligible)}
+
+    async def stop_all(self, bot):
+        """Emergency stop invalidates queued enforcement before awaiting storage."""
+        state = self.initialized()
+        self.generation += 1
+        self.armed.clear()
+        state["enabled"] = False
+        state["emergency_stop"] = True
+        self.central_status_cache = None
+        async with self.central_lock:
+            ok = await self.persist(bot)
+        return {"ok": ok, "groups": len(state["groups"])}
+
+    async def central_page(self, query, bot, action="central", page=0):
+        state = self.state() or {}
+        groups = [
+            chat for chat in self.h["known_chats"].values()
+            if chat.get("type") in ("group", "supergroup")
+        ]
+        if action == "central":
+            cleanup_count = sum(
+                1 for group in state.get("groups", {}).values()
+                if group.get("cross_group_cleanup") is True
+            )
+            overall = (
+                "\u0645\u0641\u0639\u0644\u0629"
+                if state.get("enabled")
+                else "\u0645\u062a\u0648\u0642\u0641\u0629"
+            )
+            title = (
+                "\U0001f6e1\ufe0f \u0625\u062f\u0627\u0631\u0629 \u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0645\u0631\u0643\u0632\u064a\u0629\n"
+                f"\u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0627\u0644\u0645\u0633\u062c\u0644\u0629: {len(groups)}\n"
+                f"\u0627\u0644\u062a\u0646\u0638\u064a\u0641 \u0627\u0644\u0645\u0641\u0648\u0636 \u0644\u0647: {cleanup_count}\n"
+                f"\u0627\u0644\u062d\u0627\u0644\u0629 \u0627\u0644\u0639\u0627\u0645\u0629: {overall}"
+            )
+            await self.h["_panel_replace"](query, title, reply_markup=self.central_keyboard())
+            return
+        report = await self.central_group_capabilities(bot)
+        report.sort(key=lambda item: str(item["title"]).casefold())
+        page = max(0, min(page, max(0, (len(report) - 1) // 10)))
+        selected = report[page * 10 : page * 10 + 10]
+        eligible = sum(1 for item in report if not item["excluded"] and item["enforce"])
+        excluded = sum(1 for item in report if item["excluded"])
+        unavailable = sum(1 for item in report if not item["present"])
+        lines = [
+            "\U0001f4cb \u062d\u0627\u0644\u0629 \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0648\u0627\u0644\u0635\u0644\u0627\u062d\u064a\u0627\u062a",
+            f"\u0645\u0624\u0647\u0644\u0629 \u0644\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0641\u0639\u0644\u064a\u0629: {eligible} | \u0645\u0633\u062a\u062b\u0646\u0627\u0629: {excluded} | \u063a\u064a\u0631 \u0645\u062a\u0627\u062d\u0629: {unavailable}",
+        ]
+        rows = []
+        for item in selected:
+            label = item["title"][:32]
+            if item["excluded"]:
+                result = "\u0645\u0633\u062a\u062b\u0646\u0627\u0629"
+            elif item["enforce"]:
+                result = "\u0645\u0624\u0647\u0644\u0629"
+            else:
+                result = item["reason"]
+            lines.append(f"{label}: {self.mode_label(item['cid'])} \u2014 {result}")
+            rows.append(
+                [(f"{label} \u00b7 {result[:18]}", f"protect:group:{item['cid']}")]
+            )
+            rows.append(
+                [
+                    (
+                        "\u0625\u0639\u0641\u0627\u0621 \u0645\u0646 \u0627\u0644\u062a\u0641\u0639\u064a\u0644" if not item["excluded"] else "\u0625\u062f\u0631\u0627\u062c \u0641\u064a \u0627\u0644\u062a\u0641\u0639\u064a\u0644",
+                        f"protect:central_exclude:{item['cid']}:{page}",
+                    )]
+            )
+        nav = []
+        if page:
+            nav.append(("\u25c0\ufe0f", f"protect:{action}:{page - 1}"))
+        if (page + 1) * 10 < len(report):
+            nav.append(("\u25b6\ufe0f", f"protect:{action}:{page + 1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([("\u21a9\ufe0f \u0631\u062c\u0648\u0639", "protect:central:0")])
+        await self.h["_panel_replace"](query, "\n".join(lines), reply_markup=self.markup(rows))
 
     async def callback(self, update, context):
         query = update.callback_query
@@ -2475,6 +3380,110 @@ class GroupProtection:
     async def _callback(self, query, context, uid, data):
         action = data[1]
         central = await self.central(context.bot, uid)
+        if action in (
+            "central", "central_groups", "central_status", "bulk_prompt",
+            "bulk_apply", "central_off", "central_exclude", "central_default",
+            "central_cross_confirm", "central_cross_apply",
+        ):
+            if not self.h["_is_bot_owner"](uid):
+                await query.answer("\u063a\u064a\u0631 \u0645\u0635\u0631\u062d \u0644\u0643", show_alert=True)
+                return
+            if action in ("central", "central_groups", "central_status"):
+                page = max(0, int(data[2]) if len(data) > 2 else 0)
+                await self.central_page(query, context.bot, action, page)
+                return
+            if action == "bulk_prompt" and len(data) == 3 and data[2] in ("MONITOR", "ENFORCE"):
+                report = await self.central_group_capabilities(context.bot, refresh=True)
+                excluded = set((self.state() or {}).get("central_excluded", ()))
+                flag = "monitor" if data[2] == "MONITOR" else "enforce"
+                eligible = sum(1 for item in report if not item["excluded"] and item.get(flag))
+                skipped = len(report) - eligible
+                mode_name = "\u0627\u0644\u0645\u0631\u0627\u0642\u0628\u0629" if data[2] == "MONITOR" else "\u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0641\u0639\u0644\u064a\u0629"
+                text = (
+                    f"\u062a\u0623\u0643\u064a\u062f \u062a\u0639\u0645\u064a\u0645 {mode_name}\n"
+                    f"\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0645\u0624\u0647\u0644\u0629: {eligible}\n"
+                    f"\u0633\u062a\u0628\u0642\u0649 \u062f\u0648\u0646 \u062a\u063a\u064a\u064a\u0631: {skipped}\n"
+                    "\u0644\u0646 \u064a\u062a\u0645 \u062a\u062c\u0627\u0648\u0632 \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0627\u0644\u0645\u0633\u062a\u062b\u0646\u0627\u0629 \u0623\u0648 \u0646\u0642\u0635 \u0627\u0644\u0635\u0644\u0627\u062d\u064a\u0627\u062a."
+                )
+                keyboard = self.markup([
+                    [("\u062a\u0623\u0643\u064a\u062f \u0627\u0644\u062a\u0637\u0628\u064a\u0642", f"protect:bulk_apply:{data[2]}")],
+                    [("\u0625\u0644\u063a\u0627\u0621", "protect:central:0")],
+                ])
+                await self.h["_panel_replace"](query, text, reply_markup=keyboard)
+                return
+            if action == "bulk_apply" and len(data) == 3 and data[2] in ("MONITOR", "ENFORCE"):
+                result = await self.apply_bulk_mode(context.bot, data[2])
+                label = "\u0627\u0644\u0645\u0631\u0627\u0642\u0628\u0629" if data[2] == "MONITOR" else "\u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0641\u0639\u0644\u064a\u0629"
+                text = (
+                    f"\u062a\u0645 \u062a\u063a\u064a\u064a\u0631 {result.get('changed', 0)} \u0645\u062c\u0645\u0648\u0639\u0629 \u0625\u0644\u0649 {label}. \u062a\u062c\u0627\u0647\u0644\u0646\u0627 {result.get('skipped', 0)}."
+                    if result.get("ok")
+                    else "\u0644\u0645 \u064a\u062a\u0623\u0643\u062f \u0627\u0644\u062d\u0641\u0638 \u0627\u0644\u0628\u0639\u064a\u062f\u061b \u062a\u0631\u0643\u062a \u0627\u0644\u062a\u063a\u064a\u064a\u0631\u0627\u062a \u0645\u062d\u0644\u064a\u0627\u064b \u0644\u0644\u0645\u0631\u0627\u062c\u0639\u0629."
+                )
+                await self.h["_panel_replace"](query, text, reply_markup=self.central_keyboard())
+                return
+            if action == "central_off":
+                result = await self.stop_all(context.bot)
+                text = (
+                    "\u062a\u0645 \u0625\u064a\u0642\u0627\u0641 \u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0641\u0648\u0631\u064b\u0627; \u0644\u0645 \u062a\u064f\u0631\u0641\u0639 \u0627\u0644\u0642\u064a\u0648\u062f \u0627\u0644\u0633\u0627\u0628\u0642\u0629."
+                    if result["ok"] else
+                    "\u0623\u0648\u0642\u0641\u062a \u0627\u0644\u0625\u062c\u0631\u0627\u0621\u0627\u062a \u0641\u0648\u0631\u064b\u0627\u060c \u0644\u0643\u0646 \u062a\u0639\u0630\u0631 \u062a\u0623\u0643\u064a\u062f \u0627\u0644\u062d\u0641\u0638 \u0627\u0644\u0628\u0639\u064a\u062f."
+                )
+                await self.h["_panel_replace"](query, text, reply_markup=self.central_keyboard())
+                return
+            if action == "central_exclude" and len(data) == 4:
+                cid, page = int(data[2]), int(data[3])
+                state = self.initialized()
+                excluded = set(state.setdefault("central_excluded", []))
+                cross_excluded = set(state.setdefault("cross_group_excluded", []))
+                key = str(cid)
+                was_excluded = key in excluded or key in cross_excluded
+                if was_excluded:
+                    excluded.discard(key)
+                    cross_excluded.discard(key)
+                else:
+                    excluded.add(key)
+                    cross_excluded.add(key)
+                previous = list(state.get("central_excluded", []))
+                previous_cross = list(state.get("cross_group_excluded", []))
+                state["central_excluded"] = sorted(excluded)
+                state["cross_group_excluded"] = sorted(cross_excluded)
+                ok = await self.persist(context.bot)
+                if not ok:
+                    state["central_excluded"] = previous
+                    state["cross_group_excluded"] = previous_cross
+                    self.h["save_state"](sync=True)
+                self.central_status_cache = None
+                await self.central_page(query, context.bot, "central_groups", page)
+                return
+            if action == "central_default":
+                state = self.initialized()
+                defaults = state.setdefault("defaults", {"monitor_new_groups": True})
+                previous = defaults.get("monitor_new_groups", True)
+                defaults["monitor_new_groups"] = not previous
+                ok = await self.persist(context.bot)
+                if not ok:
+                    defaults["monitor_new_groups"] = previous
+                    self.h["save_state"](sync=True)
+                await self.central_page(query, context.bot, "central")
+                return
+            if action == "central_cross_confirm":
+                current = (self.state() or {}).get("cross_group_cleanup_enabled") is True
+                target = not current
+                label = "\u062a\u0641\u0639\u064a\u0644" if target else "\u0625\u064a\u0642\u0627\u0641"
+                text = f"\u062a\u0623\u0643\u064a\u062f {label} \u0627\u0644\u062a\u0646\u0638\u064a\u0641 \u0627\u0644\u062c\u0645\u0627\u0639\u064a \u0627\u0644\u0630\u0643\u064a. \u0644\u0646 \u064a\u0639\u0645\u0644 \u0625\u0644\u0627 \u0641\u064a \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0627\u0644\u0645\u0641\u0648\u0636\u0629 \u0648\u0627\u0644\u0645\u0633\u0644\u062d\u0629 \u0644\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0641\u0639\u0644\u064a\u0629."
+                keyboard = self.markup([[("\u062a\u0623\u0643\u064a\u062f", f"protect:central_cross_apply:{int(target)}")], [("\u0625\u0644\u063a\u0627\u0621", "protect:central:0")]])
+                await self.h["_panel_replace"](query, text, reply_markup=keyboard)
+                return
+            if action == "central_cross_apply" and len(data) == 3 and data[2] in ("0", "1"):
+                state = self.initialized()
+                previous = state.get("cross_group_cleanup_enabled", False)
+                state["cross_group_cleanup_enabled"] = data[2] == "1"
+                ok = await self.persist(context.bot)
+                if not ok:
+                    state["cross_group_cleanup_enabled"] = previous
+                    self.h["save_state"](sync=True)
+                await self.central_page(query, context.bot, "central")
+                return
         if action == "open":
             incident = (
                 self.state().get("incidents", {}).get(data[2]) if self.state() else None
@@ -2598,44 +3607,74 @@ class GroupProtection:
                     query.message, context.bot, uid, pending, int(data[2])
                 )
             return
+        if action == "cross_master":
+            # Legacy callback is retained only as a route to the new confirmation UI.
+            if self.h["_is_bot_owner"](uid):
+                await self.central_page(query, context.bot, "central")
+            return
         if action == "stop":
-            if not central:
+            if not self.h["_is_bot_owner"](uid):
                 return
-            self.generation += 1
-            self.armed.clear()
-            self.initialized()["enabled"] = False  # Immediate, before any await.
-            ok = await self.persist(context.bot)
-            await query.message.reply_text(
-                "الحماية معطلة؛ القيود السابقة باقية."
-                + (" تم الحفظ." if ok else " تعذر تأكيد الحفظ البعيد.")
+            result = await self.stop_all(context.bot)
+            text = (
+                "\u062a\u0645 \u0625\u064a\u0642\u0627\u0641 \u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0641\u0648\u0631\u064b\u0627; \u0627\u0644\u0642\u064a\u0648\u062f \u0627\u0644\u0633\u0627\u0628\u0642\u0629 \u0628\u0627\u0642\u064a\u0629. "
+                + ("\u062a\u0645 \u062a\u0623\u0643\u064a\u062f \u0627\u0644\u062d\u0641\u0638 \u0627\u0644\u0628\u0639\u064a\u062f." if result["ok"] else "\u062a\u0639\u0630\u0631 \u062a\u0623\u0643\u064a\u062f \u0627\u0644\u062d\u0641\u0638 \u0627\u0644\u0628\u0639\u064a\u062f.")
+            )
+            await self.h["_panel_replace"](
+                query, text, reply_markup=self.central_keyboard()
             )
             return
         if action == "home":
+            owner = self.h["_is_bot_owner"](uid)
             allowed = [
                 cid
                 for cid, chat in list(self.h["known_chats"].items())
                 if chat.get("type") in ("group", "supergroup")
                 and await self.authorized(context.bot, uid, cid)
             ]
-            if central:
+            if owner:
                 allowed = [
                     cid
                     for cid, chat in self.h["known_chats"].items()
                     if chat.get("type") in ("group", "supergroup")
                 ]
-            if allowed or central:
+            if allowed or owner:
                 await self.h["_panel_replace"](
                     query,
                     adaptive.TITLE,
                     reply_markup=self.root_keyboard(
                         allowed,
                         int(data[2]) if len(data) > 2 else 0,
-                        central,
+                        owner,
                     ),
                 )
             return
         cid = int(data[2])
         if not central and not await self.authorized(context.bot, uid, cid):
+            return
+        if action == "cross_group":
+            if not central or len(data) != 3:
+                return
+            state = self.initialized()
+            group = state["groups"].setdefault(
+                str(cid), {"mode": "OFF", "monitor_reviewed": False}
+            )
+            previous = group.get("cross_group_cleanup", False)
+            group["cross_group_cleanup"] = not previous
+            if not await self.persist(context.bot):
+                group["cross_group_cleanup"] = previous
+                self.h["save_state"](sync=True)
+            allowed = [
+                group_id
+                for group_id, chat in self.h["known_chats"].items()
+                if chat.get("type") in ("group", "supergroup")
+            ]
+            await self.h["_panel_replace"](
+                query,
+                self.group_title(cid)
+                + (" مفوضة للتنظيف الجماعي" if group.get("cross_group_cleanup") else " مستثناة من التنظيف الجماعي"),
+                reply_markup=self.root_keyboard(allowed, owner=True),
+            )
             return
         if action in ("mode", "review", "models", "disable", "delete") and not central:
             return
@@ -2674,6 +3713,11 @@ class GroupProtection:
         if action == "mode":
             mode = data[3]
             if mode not in ("OFF", "MONITOR", "ENFORCE"):
+                return
+            if (
+                mode != "OFF"
+                and (self.state() or {}).get("emergency_stop") is True
+            ):
                 return
             if mode == "ENFORCE":
                 chat = await context.bot.get_chat(cid)
@@ -2928,6 +3972,10 @@ class GroupProtection:
                 ]
             )
             rows.append([("🛡️ الحماية النشطة", f"protect:mode:{cid}:ENFORCE")])
+        if central:
+            group_settings = (self.state() or {}).get("groups", {}).get(str(cid), {})
+            delegated = group_settings.get("cross_group_cleanup") is True
+            rows.append([("\U0001f9f9 \u0627\u0644\u062a\u0646\u0638\u064a\u0641 \u0627\u0644\u062c\u0645\u0627\u0639\u064a \u0644\u0647\u0630\u0647 \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0629: " + ("\u0645\u0633\u0645\u0648\u062d" if delegated else "\u0645\u0633\u062a\u062b\u0646\u0627\u0629"), f"protect:cross_group:{cid}")])
         rows.extend(
             [
                 [

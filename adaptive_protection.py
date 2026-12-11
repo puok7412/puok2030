@@ -402,6 +402,56 @@ def learned_review(profile, entries):
     return ""
 
 
+def learned_confirmed(profile, entries):
+    """Return (category, model) only when two distinct human cases agree.
+
+    This is a bounded rule, not a probability score. An exact learned fingerprint
+    is handled separately; variants need strong contextual features and two
+    independently reviewed, distinct examples in the same abuse category.
+    """
+    if profile.get("protected") or not profile.get("strong"):
+        return None
+    signals = set(profile.get("signals", ()))
+    for category in profile.get("categories", ()):
+        matches = []
+        for entry in entries.values():
+            if (
+                not isinstance(entry, dict)
+                or entry.get("enabled") is not True
+                or entry.get("polarity") != "violation"
+                or entry.get("level") not in ("acquired", "reference")
+                or entry.get("category") != category
+            ):
+                continue
+            previous = entry.get("profile", {})
+            overlap = signals & set(previous.get("signals", ()))
+            if _strong_category_context(category, overlap):
+                matches.append(entry)
+        fingerprints = {entry.get("fingerprint") for entry in matches} - {None}
+        incidents = {entry.get("source_incident") for entry in matches} - {None}
+        if len(fingerprints) >= 2 and len(incidents) >= 2:
+            model = next(
+                (entry.get("model") for entry in matches if entry.get("model")), ""
+            )
+            return category, model
+    return None
+
+
+def _strong_category_context(category, signals):
+    required = {
+        "financial": ({"contact", "money"}, {"guarantee", "effortless", "offer"}),
+        "medical": ({"contact", "document"}, {"bypass", "offer"}),
+        "sexual": ({"contact", "sexual"}, {"body", "sexual_symbols", "offer"}),
+        "academic": ({"academic", "offer"}, {"bypass", "contact"}),
+        "phishing": ({"secret", "request"}, {"contact", "guarantee"}),
+    }.get(category)
+    return bool(
+        required
+        and required[0] <= signals
+        and signals & required[1]
+    )
+
+
 def positive_match(sample, profile, entries):
     # Exact accepted text may suppress weak review only; it is not an allow rule.
     return not profile["strong"] and any(

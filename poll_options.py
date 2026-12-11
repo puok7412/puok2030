@@ -7,13 +7,19 @@ KEYS = ("like", "dislike", "option2", "option3")
 
 
 def validate(config):
-    if not isinstance(config, dict) or set(config) != {"options", "percentages"}:
+    if not isinstance(config, dict) or not {"options", "percentages"} <= set(config):
+        raise ValueError("Invalid poll configuration")
+    if set(config) - {"options", "percentages", "display_mode", "result_mode"}:
         raise ValueError("Invalid poll configuration")
     options = config["options"]
     if not isinstance(options, list) or not 2 <= len(options) <= 4:
         raise ValueError("Choose 2–4 options")
     if type(config["percentages"]) is not bool:
         raise ValueError("Invalid percentage setting")
+    if config.get("display_mode", "both") not in ("emoji", "text", "both"):
+        raise ValueError("Invalid option display mode")
+    if config.get("result_mode") not in (None, "counts", "percentages", "both", "none"):
+        raise ValueError("Invalid result display mode")
     for option in options:
         if not isinstance(option, dict) or set(option) != {"emoji", "text"}:
             raise ValueError("Invalid option")
@@ -62,11 +68,25 @@ def counts(record, config):
 def labels(record, config):
     values = counts(record, config)
     total = sum(values)
-    return [
-        f"{option['emoji']} {option['text']} {value}".replace("  ", " ").strip()
-        + (f" · {value / total:.0%}" if total else " · 0%") * config["percentages"]
-        for option, value in zip(config["options"], values)
-    ]
+    result_mode = config.get("result_mode")
+    if result_mode is None:
+        result_mode = "both" if config["percentages"] else "counts"
+    display_mode = config.get("display_mode", "both")
+    labels_out = []
+    for option, value in zip(config["options"], values):
+        if display_mode == "emoji":
+            label = option["emoji"]
+        elif display_mode == "text":
+            label = option["text"]
+        else:
+            label = f"{option['emoji']} {option['text']}".strip()
+        if result_mode in ("counts", "both"):
+            label = f"{label} {value}".strip()
+        if result_mode in ("percentages", "both"):
+            percent = value / total if total else 0
+            label = f"{label} · {percent:.0%}".strip()
+        labels_out.append(label or str(value))
+    return labels_out
 
 
 def select(record, uid, action):

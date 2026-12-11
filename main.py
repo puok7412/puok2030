@@ -9,6 +9,7 @@ import html
 import io
 import json
 import asyncio
+import contextvars
 import tempfile
 import os
 import copy
@@ -209,7 +210,14 @@ _LAST_RESTORE_RESULT = {}
 _TRANSFER_PREPARING = False
 _BACKUP_CHECK_JOB = None
 _REMOTE_ARM_PENDING = False
+_REMOTE_CHECKPOINT_DEFERRED = contextvars.ContextVar(
+    "remote_checkpoint_deferred", default=False
+)
+_REMOTE_CHECKPOINT_REASON = contextvars.ContextVar(
+    "remote_checkpoint_reason", default="automatic"
+)
 _BACKUP_RETRY_DELAYS = (300, 900, 2700)
+PROTECTION_CHECKPOINT_COALESCE_SECONDS = 60
 _KEYBOARD_EDIT_LOCK = asyncio.Lock()
 _KEYBOARD_RESYNC_LOCK = asyncio.Lock()
 _KEYBOARD_CONFIRMED = {}
@@ -389,7 +397,7 @@ def _walk_from_jsonable(x):
     return x
 
 
-def save_state(*, sync: bool = False):
+def save_state(*, sync: bool = False, remote: bool = True):
     """Coalesce ordinary saves; critical mutations use a durable atomic save.
 
     Snapshots and writes run together on the event loop, so an older worker
@@ -428,7 +436,8 @@ def save_state(*, sync: bool = False):
                             current.st_ino,
                         )
                         if signature == _LAST_FILE_CHECKPOINT[2]:
-                            _request_remote_checkpoint()
+                            if remote:
+                                _request_remote_checkpoint()
                             return True
                     except OSError:
                         pass
@@ -454,7 +463,8 @@ def save_state(*, sync: bool = False):
                     # Caching is optional; a completed atomic commit stays successful.
                     _LAST_FILE_CHECKPOINT = None
             _HAS_TRUSTED_STATE = True
-            _request_remote_checkpoint()
+            if remote:
+                _request_remote_checkpoint()
             return True
         except Exception:
             logger.exception("save_state failed; previous state file retained")
@@ -738,6 +748,38 @@ def _stage_persist_snapshot(data: Dict[str, Any], *, verify_metadata=False):
                     setattr(sess, key, item)
                 if sess.poll is not None:
                     poll_options.validate(sess.poll)
+                if sess.poll_ui is not None:
+                    ui = sess.poll_ui
+                    stages = {"reaction", "styles", "count", "format", "options", "field", "input", "preview_options", "results", "preview"}
+                    if not isinstance(ui, dict) or ui.get("stage") not in stages:
+                        raise ValueError("Invalid saved poll editor state")
+                    if type(ui.get("revision")) is not int or ui["revision"] < 0:
+                        raise ValueError("Invalid saved poll editor revision")
+                    options = ui.get("options", [])
+                    if not isinstance(options, list) or len(options) > 4:
+                        raise ValueError("Invalid saved poll editor options")
+                    for option in options:
+                        if (
+                            not isinstance(option, dict)
+                            or set(option) != {"emoji", "text"}
+                            or not isinstance(option["emoji"], str)
+                            or not isinstance(option["text"], str)
+                            or len(option["emoji"]) > 16
+                            or len(option["text"]) > 48
+                        ):
+                            raise ValueError("Invalid saved poll editor option")
+                    if ui.get("count") is not None and (
+                        type(ui.get("count")) is not int or not 2 <= ui["count"] <= 4
+                    ):
+                        raise ValueError("Invalid saved poll editor count")
+                    if ui.get("display_mode") not in (None, "emoji", "text", "both"):
+                        raise ValueError("Invalid saved poll editor display mode")
+                    if ui.get("poll") is not None:
+                        poll_options.validate(ui["poll"])
+                    if ui.get("prior_poll") is not None:
+                        poll_options.validate(ui["prior_poll"])
+                    if "prior_use_reactions" in ui and type(ui["prior_use_reactions"]) is not bool:
+                        raise ValueError("Invalid saved poll editor reaction state")
                 sess.chosen_chats = {int(cid) for cid in sess.chosen_chats}
                 sess.allowed_chats = {int(cid) for cid in sess.allowed_chats}
                 if sess.campaign_id is not None:
@@ -1162,6 +1204,7 @@ class Session:
     chosen_chats: Set[int] = field(default_factory=set)
     picker_msg_id: Optional[int] = None
     panel_msg_id: Optional[int] = None
+    preview_action_msg_id: Optional[int] = None
     schedule_active: bool = False
     rebroadcast_interval_seconds: int = 7200
     rebroadcast_total: int = 0
@@ -1171,6 +1214,7 @@ class Session:
     granted_by: Optional[int] = None
     poll: Optional[Dict[str, Any]] = None
     poll_edit_pending: bool = False
+    poll_ui: Optional[Dict[str, Any]] = None
 
 
 # =============================
@@ -1562,72 +1606,6 @@ def _get_sess_style(
     return "thumbs"
 
 
-def build_reactions_menu_keyboard(
-    sess: "Session", s_for_user: Optional[Dict[str, Any]] = None
-) -> InlineKeyboardMarkup:
-    if (
-        not global_settings.get("reactions_feature_enabled", True)
-        or not (s_for_user or {}).get("reactions_feature_enabled", True)
-        or not (s_for_user or {}).get("default_reactions_enabled", True)
-    ):
-        return InlineKeyboardMarkup(
-            [[InlineKeyboardButton("⬅️ رجوع", callback_data="back_main")]]
-        )
-    cur = _get_sess_style(sess, s_for_user)
-    pos, neg = _get_reaction_pair(cur)
-    enabled = bool(getattr(sess, "use_reactions", True))
-
-    rows: List[List[InlineKeyboardButton]] = []
-    rows.append(
-        [
-            InlineKeyboardButton(
-                f"الحالي: {pos}/{neg} — {'مفعّلة' if enabled else 'معطلة'}",
-                callback_data="noop",
-            )
-        ]
-    )
-
-    # أنماط جاهزة
-    rows.append(
-        [
-            InlineKeyboardButton("👍/👎", callback_data="reactions_set:thumbs"),
-            InlineKeyboardButton("😊/🙁", callback_data="reactions_set:faces"),
-            InlineKeyboardButton("❤️/💔", callback_data="reactions_set:hearts"),
-        ]
-    )
-
-    # تفعيل/تعطيل
-    rows.append(
-        [
-            InlineKeyboardButton(
-                ("🔕 تعطيل التفاعلات" if enabled else "🔔 تفعيل التفاعلات"),
-                callback_data="reactions_toggle",
-            )
-        ]
-    )
-
-    rows.append(
-        [InlineKeyboardButton("✏️ تخصيص 2–4 أزرار", callback_data="reactions_custom")]
-    )
-    rows.append(
-        [
-            InlineKeyboardButton(
-                "النسب: " + ("ON" if (sess.poll or {}).get("percentages") else "OFF"),
-                callback_data="reactions_percent",
-            )
-        ]
-    )
-    # حفظ / رجوع
-    rows.append(
-        [
-            InlineKeyboardButton("💾 حفظ", callback_data="reactions_save"),
-            InlineKeyboardButton("⬅️ رجوع", callback_data="back_main"),
-        ]
-    )
-    return InlineKeyboardMarkup(rows)
-
-
-# 2) تبديل زر التفاعلات في لوحة الخيارات الرئيسية
 def keyboard_ready_options(
     sess: "Session", settings: Dict[str, Any], user_id=None
 ) -> InlineKeyboardMarkup:
@@ -1850,9 +1828,26 @@ def status_text(sess: "Session", user_id=None) -> str:
 
 
 async def push_panel(
-    context: ContextTypes.DEFAULT_TYPE, chat_id: int, sess: Session, header_text: str
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    sess: Session,
+    header_text: str,
+    reply_markup=None,
 ):
     # احذف لوحة سابقة إن وجدت
+    preview_id = getattr(sess, "preview_action_msg_id", None)
+    if preview_id and preview_id != getattr(sess, "panel_msg_id", None):
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=preview_id)
+        except Exception:
+            try:
+                await context.bot.edit_message_reply_markup(
+                    chat_id=chat_id, message_id=preview_id, reply_markup=None
+                )
+            except Exception:
+                pass
+        sess.preview_action_msg_id = None
+
     if getattr(sess, "panel_msg_id", None):
         try:
             await context.bot.delete_message(
@@ -1862,7 +1857,7 @@ async def push_panel(
             pass
 
     # اختيار لوحة الأزرار حسب المرحلة
-    kb = (
+    kb = reply_markup or (
         keyboard_collecting(chat_id)
         if sess.stage in ("waiting_first_input", "collecting")
         else keyboard_ready_options(sess, get_settings(chat_id), chat_id)
@@ -1875,6 +1870,425 @@ async def push_panel(
         chat_id=chat_id, text=text, parse_mode="Markdown", reply_markup=kb
     )
     sess.panel_msg_id = m.message_id
+
+
+_POLL_UI_LOCKS = {}
+
+
+def _poll_ui_lock(user_id):
+    return _POLL_UI_LOCKS.setdefault(int(user_id), asyncio.Lock())
+
+
+def _poll_ui_markup(sess, user_id=None):
+    ui = sess.poll_ui or {}
+    stage = ui.get("stage", "reaction")
+    rev = int(ui.get("revision", 0))
+
+    def button(label, action):
+        return InlineKeyboardButton(label, callback_data=f"pollui:{rev}:{action}")
+
+    rows = []
+    if stage == "reaction":
+        current_style = _get_sess_style(sess, get_settings(user_id) if user_id is not None else None)
+        pair = _get_reaction_pair(current_style)
+        rows = [
+            [button("تفاعل ثنائي سريع", "type:binary")],
+            [button("تفاعلات مخصصة", "type:custom")],
+            [button("بدون تفاعلات", "type:none")],
+            [button(f"رموز الثنائي الحالية: {pair[0]} / {pair[1]}", "styles")],
+            [button("رجوع", "cancel")],
+        ]
+    elif stage == "styles":
+        rows = [
+            [button("👍 / 👎", "style:thumbs")],
+            [button("😀 / 🙁", "style:faces")],
+            [button("❤️ / 💔", "style:hearts")],
+            [button("رجوع", "back"), button("إلغاء", "cancel")],
+        ]
+    elif stage == "count":
+        rows = [[button(f"{n} خيارات", f"count:{n}") for n in (2, 3, 4)]]
+        rows.append([button("رجوع", "back"), button("إلغاء", "cancel")])
+    elif stage == "format":
+        rows = [
+            [button("رموز فقط", "display:emoji")],
+            [button("نصوص فقط", "display:text")],
+            [button("رموز ونصوص", "display:both")],
+            [button("رجوع", "back"), button("إلغاء", "cancel")],
+        ]
+    elif stage == "options":
+        options = ui.get("options", [])
+        mode = ui.get("display_mode", "both")
+        for i, option in enumerate(options):
+            complete = bool(option.get("emoji")) if mode == "emoji" else bool(option.get("text")) if mode == "text" else bool(option.get("emoji") and option.get("text"))
+            mark = "✓" if complete else "…"
+            value = (option.get("emoji", "") + " " + option.get("text", "")).strip()
+            row = [button(f"{i + 1}. {mark} {value or 'غير مكتمل'}", f"edit:{i}")]
+            if len(options) > 2:
+                row.append(button("حذف", f"delete:{i}"))
+            if i:
+                row.append(button("↑", f"move:{i}:up"))
+            if i + 1 < len(options):
+                row.append(button("↓", f"move:{i}:down"))
+            rows.append(row)
+        if len(options) < 4:
+            rows.append([button("إضافة خيار", "add")])
+        rows.extend([
+            [button("تغيير الترتيب", "reorder")],
+            [button("معاينة", "preview")],
+            [button("متابعة", "next")],
+            [button("رجوع", "back"), button("إلغاء", "cancel")],
+        ])
+    elif stage == "field":
+        index = int(ui.get("editing", 0))
+        mode = ui.get("display_mode", "both")
+        fields = []
+        if mode in ("emoji", "both"):
+            fields.append(button("اختيار الرمز", f"field:{index}:emoji"))
+        if mode in ("text", "both"):
+            fields.append(button("إدخال النص", f"field:{index}:text"))
+        rows = [fields, [button("رجوع للخيارات", "back_options"), button("إلغاء", "cancel")]]
+    elif stage == "results":
+        rows = [
+            [button("عدد الأصوات", "result:counts")],
+            [button("النسب المئوية", "result:percentages")],
+            [button("العدد والنسبة معاً", "result:both")],
+            [button("بدون إحصائيات رقمية", "result:none")],
+            [button("رجوع", "back"), button("إلغاء", "cancel")],
+        ]
+    elif stage == "preview":
+        rows = [
+            *[[button(label, "preview_noop")] for label in poll_options.labels({key: 0 for key in poll_options.KEYS}, ui.get("poll", {}))],
+            [button("✅ اعتماد ومتابعة", "approve")],
+            [button("✏️ تعديل الخيارات", "edit_options")],
+            [button("تعديل عرض النتائج", "edit_results")],
+            [button("رجوع", "back"), button("❌ إلغاء", "cancel")],
+        ]
+    elif stage == "preview_options":
+        rows = [
+            [button("تعديل الخيارات", "back_options")],
+            [button("متابعة", "continue_preview")],
+            [button("رجوع", "back_options"), button("إلغاء", "cancel")],
+        ]
+    elif stage == "input":
+        rows = [[button("رجوع", "back_options"), button("إلغاء", "cancel")]]
+    return InlineKeyboardMarkup(rows)
+
+
+def _poll_ui_status(sess):
+    ui = sess.poll_ui or {}
+    stage = ui.get("stage", "reaction")
+    if stage == "options":
+        options = ui.get("options", [])
+        mode = ui.get("display_mode", "both")
+        complete = [
+            bool(o.get("emoji")) if mode == "emoji" else bool(o.get("text")) if mode == "text" else bool(o.get("emoji") and o.get("text"))
+            for o in options
+        ]
+        lines = [f"{i + 1}. {'مكتمل' if done else 'متبقي'} — {(o.get('emoji', '') + ' ' + o.get('text', '')).strip() or '—'}" for i, (o, done) in enumerate(zip(options, complete))]
+        return "الخيارات (" + str(sum(complete)) + "/" + str(len(options)) + "):\n" + "\n".join(lines)
+    if stage == "field":
+        return f"تعديل الخيار رقم {int(ui.get('editing', 0)) + 1}. اختر الرمز أو أدخل النص."
+    if stage == "input":
+        field = ui.get("input_field")
+        prompt = "أرسل الرمز المطلوب." if field == "emoji" else "أرسل نص الخيار (حتى 48 حرفاً)."
+        return (ui.get("notice", "") + "\n" if ui.get("notice") else "") + prompt
+    if stage == "preview":
+        config = ui.get("poll", {})
+        labels = poll_options.labels({key: 0 for key in poll_options.KEYS}, config)
+        source = sess.text or ""
+        if sess.media_list:
+            source = (source + "\n" if source else "") + "[وسائط مرفقة]"
+        if sess.single_attachment:
+            source = (source + "\n" if source else "") + "[ملف مرفق]"
+        return "معاينة النشر:\n" + (_md_escape(source) if source else "[بدون نص]") + "\n\n" + "\n".join(labels)
+    if stage == "preview_options":
+        config = {
+            "options": ui.get("options", []),
+            "percentages": False,
+            "display_mode": ui.get("display_mode", "both"),
+        }
+        labels = poll_options.labels({key: 0 for key in poll_options.KEYS}, config)
+        return "معاينة الخيارات:\n" + "\n".join(labels)
+    labels = {
+        "reaction": "اختر نوع التفاعل.",
+        "styles": "اختر الرموز الافتراضية للتفاعل الثنائي.",
+        "count": "اختر عدد الخيارات.",
+        "format": "اختر طريقة عرض الخيارات.",
+        "results": "اختر طريقة عرض النتائج.",
+    }
+    return labels.get(stage, "إعداد التفاعلات")
+
+
+async def _show_poll_ui(context, user_id, sess):
+    await push_panel(context, user_id, sess, _poll_ui_status(sess), _poll_ui_markup(sess, user_id))
+    save_state(remote=False)
+
+
+async def _send_poll_preview_content(context, user_id, sess):
+    """Show the real draft content privately without publishing or persisting it."""
+    hide_links = get_settings(user_id).get("hide_links_default", False)
+    caption = sess.text
+    parse_mode = "HTML" if hide_links else None
+    if sess.single_attachment:
+        kind, file_id, attachment_caption = sess.single_attachment
+        cap = hidden_links_or_plain(caption or attachment_caption, hide_links)
+        method = {
+            "document": context.bot.send_document,
+            "audio": context.bot.send_audio,
+            "voice": context.bot.send_voice,
+        }.get(kind)
+        if method:
+            key = {"document": "document", "audio": "audio", "voice": "voice"}[kind]
+            kwargs = {"chat_id": user_id, key: file_id, "caption": cap}
+            if kind != "voice":
+                kwargs["parse_mode"] = parse_mode
+            await method(**kwargs)
+        caption = None
+    if sess.media_list:
+        if len(sess.media_list) > 1:
+            media = []
+            for index, (kind, file_id, media_caption) in enumerate(sess.media_list):
+                text = (caption or media_caption) if index == 0 else media_caption
+                text = hidden_links_or_plain(text, hide_links) if text else None
+                cls = InputMediaPhoto if kind == "photo" else InputMediaVideo
+                media.append(cls(media=file_id, caption=text, parse_mode=parse_mode if text else None))
+            await context.bot.send_media_group(chat_id=user_id, media=media)
+        else:
+            kind, file_id, media_caption = sess.media_list[0]
+            text = hidden_links_or_plain(caption or media_caption, hide_links)
+            method = context.bot.send_photo if kind == "photo" else context.bot.send_video
+            key = "photo" if kind == "photo" else "video"
+            await method(chat_id=user_id, **{key: file_id}, caption=text, parse_mode=parse_mode)
+    elif caption:
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=hidden_links_or_plain(caption, hide_links),
+            parse_mode=parse_mode,
+        )
+
+
+async def _handle_poll_ui_text(update, context, sess):
+    uid = int(update.effective_user.id)
+    msg = update.effective_message
+    async with _poll_ui_lock(uid):
+        ui = sess.poll_ui
+        if not ui or ui.get("stage") != "input":
+            return True
+        field = ui.get("input_field")
+        index = ui.get("editing")
+        value = (msg.text or "").strip()
+        if field not in ("emoji", "text") or not isinstance(index, int) or not 0 <= index < len(ui.get("options", [])):
+            return False
+        if not value or len(value) > (16 if field == "emoji" else 48):
+            ui["notice"] = "القيمة غير صالحة؛ أعد إدخال الخيار."
+            ui["revision"] = int(ui.get("revision", 0)) + 1
+            await _show_poll_ui(context, uid, sess)
+            return True
+        option = ui["options"][index]
+        option[field] = value
+        mode = ui.get("display_mode", "both")
+        try:
+            probe = copy.deepcopy(option)
+            if mode == "both":
+                probe["emoji"] = probe.get("emoji") or "✓"
+                probe["text"] = probe.get("text") or "placeholder"
+            elif mode == "emoji":
+                probe["text"] = ""
+            else:
+                probe["emoji"] = "✓"
+            poll_options.validate({"options": [probe, {"emoji": "✓", "text": "placeholder"}], "percentages": False})
+        except ValueError:
+            option[field] = ""
+            ui["notice"] = "?????? ??? ?????? ??? ????? ??? ??????."
+            ui["revision"] = int(ui.get("revision", 0)) + 1
+            await _show_poll_ui(context, uid, sess)
+            return True
+        incomplete = [
+            i for i, item in enumerate(ui["options"])
+            if (mode == "emoji" and not item.get("emoji"))
+            or (mode == "text" and not item.get("text"))
+            or (mode == "both" and (not item.get("emoji") or not item.get("text")))
+        ]
+        if mode == "both" and (not option.get("emoji") or not option.get("text")):
+            ui.update(stage="input", input_field="emoji" if not option.get("emoji") else "text", editing=index)
+        elif incomplete:
+            ui.update(stage="field", editing=incomplete[0], input_field=None)
+        else:
+            ui.update(stage="options", input_field=None)
+        ui["revision"] = int(ui.get("revision", 0)) + 1
+        await _show_poll_ui(context, uid, sess)
+        save_state()
+    return True
+
+
+def _poll_ui_complete(ui):
+    mode = ui.get("display_mode", "both")
+    for option in ui.get("options", []):
+        if mode == "emoji" and option.get("emoji"):
+            continue
+        if mode == "text" and option.get("text"):
+            continue
+        if mode == "both" and option.get("emoji") and option.get("text"):
+            continue
+        return False
+    return len(ui.get("options", [])) == int(ui.get("count", 0))
+
+
+async def _handle_poll_ui_callback(query, context, sess, action, revision):
+    uid = int(query.from_user.id)
+    async with _poll_ui_lock(uid):
+        ui = sess.poll_ui
+        if not ui or revision != int(ui.get("revision", 0)) or query.message.message_id != sess.panel_msg_id:
+            await query.answer("هذه القائمة قديمة. افتح أحدث قائمة.", show_alert=True)
+            return
+        if action == "preview_noop":
+            await query.answer()
+            return
+        if action == "cancel":
+            sess.poll = ui.get("prior_poll")
+            sess.use_reactions = ui.get("prior_use_reactions", True)
+            sess.poll_ui = None
+            sess.poll_edit_pending = False
+            await push_panel(context, uid, sess, "تم إلغاء إعداد التفاعلات.")
+            save_state()
+            return
+        if action == "styles" and ui.get("stage") == "reaction":
+            ui.update(stage="styles", revision=revision + 1)
+        elif action.startswith("style:") and ui.get("stage") == "styles":
+            style = action.split(":", 1)[1]
+            if style not in ("thumbs", "faces", "hearts"):
+                return
+            sess.reactions_style = style
+            get_settings(uid)["last_reactions_style"] = style
+            ui.update(stage="reaction", revision=revision + 1)
+            save_state()
+        elif action.startswith("type:"):
+            kind = action.split(":", 1)[1]
+            if kind == "binary":
+                sess.poll = None
+                sess.use_reactions = True
+                sess.poll_ui = None
+                await push_panel(context, uid, sess, "تم اختيار التفاعل الثنائي. تابع إعداد النشر.")
+                save_state()
+                return
+            if kind == "none":
+                sess.poll = None
+                sess.use_reactions = False
+                sess.poll_ui = None
+                await push_panel(context, uid, sess, "تم اختيار النشر بدون تفاعلات.")
+                save_state()
+                return
+            if kind != "custom":
+                return
+            ui.update(stage="count", revision=revision + 1)
+        elif action.startswith("count:") and ui.get("stage") == "count":
+            count = int(action.split(":", 1)[1])
+            if count not in (2, 3, 4):
+                return
+            options = copy.deepcopy(ui.get("options", []))[:count]
+            options.extend({"emoji": "", "text": ""} for _ in range(count - len(options)))
+            ui.update(count=count, options=options, stage="format", revision=revision + 1)
+        elif action.startswith("display:") and ui.get("stage") == "format":
+            mode = action.split(":", 1)[1]
+            if mode not in ("emoji", "text", "both"):
+                return
+            ui.update(display_mode=mode, stage="options", revision=revision + 1)
+        elif action.startswith("edit:") and ui.get("stage") == "options":
+            index = int(action.split(":", 1)[1])
+            if index < 0 or index >= len(ui["options"]):
+                return
+            ui.update(editing=index, stage="field", revision=revision + 1)
+        elif action.startswith("field:") and ui.get("stage") == "field":
+            _, index, field = action.split(":", 2)
+            index = int(index)
+            if field not in ("emoji", "text") or index != ui.get("editing"):
+                return
+            ui.update(stage="input", input_field=field, editing=index, revision=revision + 1)
+        elif action == "back_options" and ui.get("stage") in ("field", "input", "preview_options"):
+            ui.update(stage="options", input_field=None, revision=revision + 1)
+        elif action == "add" and ui.get("stage") == "options" and len(ui["options"]) < 4:
+            ui["options"].append({"emoji": "", "text": ""})
+            ui["count"] = len(ui["options"])
+            ui.update(revision=revision + 1)
+        elif action.startswith("delete:") and ui.get("stage") == "options" and len(ui["options"]) > 2:
+            index = int(action.split(":", 1)[1])
+            if index < 0 or index >= len(ui["options"]):
+                return
+            ui["options"].pop(index)
+            ui["count"] = len(ui["options"])
+            if ui.get("editing") == index:
+                ui.pop("editing", None)
+            ui.update(revision=revision + 1)
+        elif action == "preview" and ui.get("stage") == "options":
+            ui.update(stage="preview_options", revision=revision + 1)
+        elif action == "continue_preview" and ui.get("stage") == "preview_options":
+            if not _poll_ui_complete(ui):
+                ui["stage"] = "options"
+            else:
+                ui["stage"] = "results"
+            ui["revision"] = revision + 1
+        elif action.startswith("move:") and ui.get("stage") == "options":
+            _, raw_index, direction = action.split(":", 2)
+            index = int(raw_index)
+            target = index - 1 if direction == "up" else index + 1 if direction == "down" else -1
+            if index < 0 or index >= len(ui["options"]) or target < 0 or target >= len(ui["options"]):
+                return
+            ui["options"][index], ui["options"][target] = ui["options"][target], ui["options"][index]
+            ui.update(revision=revision + 1)
+        elif action == "next" and ui.get("stage") == "options":
+            if not _poll_ui_complete(ui):
+                await query.answer("أكمل الخيارات المطلوبة أولاً.", show_alert=True)
+                return
+            ui["stage"] = "results"
+            ui["revision"] = revision + 1
+        elif action.startswith("result:") and ui.get("stage") == "results":
+            mode = action.split(":", 1)[1]
+            if mode not in ("counts", "percentages", "both", "none"):
+                return
+            config = {
+                "options": copy.deepcopy(ui["options"]),
+                "percentages": mode in ("percentages", "both"),
+                "display_mode": ui["display_mode"],
+                "result_mode": mode,
+            }
+            if config["display_mode"] == "text":
+                for option in config["options"]:
+                    option["emoji"] = option.get("emoji") or "✓"
+            poll_options.validate(config)
+            ui["poll"] = config
+            ui["stage"] = "preview"
+            ui["revision"] = revision + 1
+        elif action == "approve" and ui.get("stage") == "preview":
+            poll_options.validate(ui["poll"])
+            sess.poll = copy.deepcopy(ui["poll"])
+            sess.use_reactions = True
+            sess.poll_ui = None
+            sess.poll_edit_pending = False
+            await push_panel(context, uid, sess, "تم اعتماد التفاعلات. تابع إلى اختيار المجموعات أو الجدولة أو النشر.")
+            save_state()
+            return
+        elif action == "edit_options" and ui.get("stage") == "preview":
+            ui["stage"] = "options"
+            ui["revision"] = revision + 1
+        elif action == "edit_results" and ui.get("stage") == "preview":
+            ui["stage"] = "results"
+            ui["revision"] = revision + 1
+        elif action == "back":
+            back = {"styles": "reaction", "count": "reaction", "format": "count", "options": "format", "preview_options": "options", "results": "options", "preview": "results"}
+            next_stage = back.get(ui.get("stage"))
+            if not next_stage:
+                return
+            ui["stage"] = next_stage
+            ui["revision"] = revision + 1
+        else:
+            await query.answer("هذا الإجراء غير متاح في المرحلة الحالية.", show_alert=True)
+            return
+        if action.startswith("result:") and not ui.get("preview_content_sent"):
+            await _send_poll_preview_content(context, uid, sess)
+            ui["preview_content_sent"] = True
+        await _show_poll_ui(context, uid, sess)
+        if action.startswith(("type:", "count:", "display:", "result:", "delete:", "move:")) or action == "add":
+            save_state()
 
 
 async def delete_picker_if_any(
@@ -2303,38 +2717,25 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     # تجاهل نص فارغ صِرف
+    if sess and sess.poll_ui and sess.poll_ui.get("stage") == "input" and msg.text is not None:
+        if not _feature_allowed(user_id, "reactions_feature_enabled") or not s.get("tools_enabled", True):
+            await msg.reply_text("إعداد التفاعلات متوقف لهذا الحساب.")
+            return
+        if await _handle_poll_ui_text(update, context, sess):
+            return
+
     if msg.text is not None and not msg.text.strip():
         return
 
-    if sess.poll_edit_pending:
-        if not _feature_allowed(user_id, "reactions_feature_enabled") or not s.get(
-            "tools_enabled", True
-        ):
-            await msg.reply_text("أدوات التصويت متوقفة لهذا المستخدم.")
-            return
-        if msg.text and msg.text.strip() in ("إلغاء", "رجوع"):
-            sess.poll_edit_pending = False
-            save_state()
-            await push_panel(context, user_id, sess, "أُلغي تعديل خيارات التصويت.")
-            return
-        try:
-            config = poll_options.parse(
-                msg.text or "", (sess.poll or {}).get("percentages", False)
-            )
-        except ValueError:
-            await msg.reply_text(
-                "أرسل 2–4 أسطر: رمز | نص اختياري (48 حرفًا كحد أقصى)، أو إلغاء."
-            )
-            return
-        old = copy.deepcopy(sess.poll)
-        sess.poll = config
+    if sess.poll_edit_pending and not sess.poll_ui:
         sess.poll_edit_pending = False
-        if not save_state(sync=True):
-            sess.poll = old
-            sess.poll_edit_pending = True
-            await msg.reply_text("تعذر حفظ الخيارات؛ أعد المحاولة.")
-            return
-        await push_panel(context, user_id, sess, "حُفظت خيارات التصويت.")
+        sess.poll_ui = {
+            "stage": "reaction",
+            "revision": 1,
+            "prior_poll": copy.deepcopy(sess.poll),
+            "prior_use_reactions": bool(sess.use_reactions),
+        }
+        await _show_poll_ui(context, user_id, sess)
         return
 
     # --------- استقبال المحتوى ---------
@@ -2475,6 +2876,23 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if (
+        query.message.chat_id == user_id
+        and sess.panel_msg_id is not None
+        and query.message.message_id not in {
+            sess.panel_msg_id,
+            getattr(sess, "picker_msg_id", None),
+            getattr(sess, "preview_action_msg_id", None),
+        }
+        and data != "noop"
+    ):
+        await query.answer("هذه القائمة قديمة. استخدم أحدث قائمة.", show_alert=True)
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+
     if data not in ("cancel", "clear", "noop"):
         restriction = _publishing_restriction(user_id, sess)
         if restriction or not s.get("tools_enabled", True):
@@ -2502,106 +2920,61 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     # ====== قائمة اختيار نمط التفاعلات ======
+    if data.startswith("pollui:"):
+        if query.message.chat_id != user_id or not _feature_allowed(user_id, "reactions_feature_enabled"):
+            await query.answer("إعداد التفاعلات غير متاح.", show_alert=True)
+            return
+        try:
+            _, raw_revision, action = data.split(":", 2)
+            revision = int(raw_revision)
+        except (TypeError, ValueError):
+            await query.answer("هذا الزر غير صالح.", show_alert=True)
+            return
+        await _handle_poll_ui_callback(query, context, sess, action, revision)
+        return
+
+    if data.startswith("reactions_") and query.message.message_id != sess.panel_msg_id:
+        await query.answer("هذه القائمة قديمة. افتح أحدث قائمة.", show_alert=True)
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+
     if data in ("back_main", "preview", "publish", "choose_chats", "schedule_menu"):
         sess.poll_edit_pending = False
     if data == "reactions_menu":
-        # احمِ القائمة إذا كانت التفاعلات مُعطّلة مركزيًا
         if not global_settings.get("reactions_feature_enabled", True):
-            await query.answer("❌ التفاعلات مُعطّلة من لوحة المسؤول.", show_alert=True)
+            await query.answer("\u0627\u0644\u062a\u0641\u0627\u0639\u0644\u0627\u062a \u0645\u0639\u0637\u0644\u0629 \u0645\u0646 \u0627\u0644\u0625\u062f\u0627\u0631\u0629.", show_alert=True)
             return
-        if not hasattr(sess, "reactions_style"):
-            sess.reactions_style = s.get("last_reactions_style", "thumbs")
-        try:
-            await query.message.reply_text(
-                "🎭 اختر نمط التفاعلات:",
-                reply_markup=build_reactions_menu_keyboard(sess, s),
-            )
-        except Exception:
-            pass
-        return
-
-    if data in ("reactions_custom", "reactions_percent"):
-        if data == "reactions_custom":
-            if sess.campaign_id is not None:
-                await query.message.reply_text(
-                    "لا يمكن تغيير تعريف خيارات حملة منشورة."
-                )
-                return
-            sess.poll_edit_pending = True
-            save_state()
-            await query.message.reply_text(
-                "أرسل 2–4 أسطر في رسالة واحدة، كل سطر: رمز | نص اختياري.\nمثال:\n❤️ | نعم\n👎 | لا\n🤔 | متردد\nيمكن إرسال الرموز فقط. للإلغاء: إلغاء"
-            )
-        else:
-            config = (
-                copy.deepcopy(sess.poll)
-                if sess.poll
-                else poll_options.configuration(
-                    {}, _get_reaction_pair(_get_sess_style(sess, s))
-                )
-            )
-            config["percentages"] = not config["percentages"]
-            previous = sess.poll
-            sess.poll = config
-            if not save_state(sync=True):
-                sess.poll = previous
-                return
-            await query.edit_message_reply_markup(
-                reply_markup=build_reactions_menu_keyboard(sess, s)
-            )
+        if sess.campaign_id is not None:
+            await query.answer("\u0644\u0627 \u064a\u0645\u0643\u0646 \u062a\u0639\u062f\u064a\u0644 \u0627\u0633\u062a\u0637\u0644\u0627\u0639 \u0645\u0646\u0634\u0648\u0631.", show_alert=True)
+            return
+        sess.poll_edit_pending = False
+        sess.poll_ui = {
+            "stage": "reaction",
+            "revision": 1,
+            "prior_poll": copy.deepcopy(sess.poll),
+            "prior_use_reactions": bool(sess.use_reactions),
+        }
+        await _show_poll_ui(context, user_id, sess)
         return
 
     if data.startswith("reactions_set:"):
-        if not global_settings.get("reactions_feature_enabled", True):
-            await query.answer("❌ التفاعلات مُعطّلة من لوحة المسؤول.", show_alert=True)
-            return
         style = data.split(":", 1)[1]
-        if style not in ("thumbs", "faces", "hearts"):
-            await query.answer("نمط غير مدعوم.", show_alert=True)
+        if style not in ("thumbs", "faces", "hearts") or sess.campaign_id is not None:
+            await query.answer("اختيار التفاعل غير متاح.", show_alert=True)
             return
         sess.reactions_style = style
-        sess.poll = None
-        sess.poll_edit_pending = False
         s["last_reactions_style"] = style
-        save_state()
-        try:
-            await query.edit_message_reply_markup(
-                reply_markup=build_reactions_menu_keyboard(sess, s)
-            )
-        except Exception:
-            pass
-        await query.answer("تم اختيار النمط.")
-        return
-
-    if data == "reactions_toggle":
-        if not global_settings.get("reactions_feature_enabled", True):
-            await query.answer("❌ التفاعلات مُعطّلة من لوحة المسؤول.", show_alert=True)
-            return
-        sess.use_reactions = not bool(getattr(sess, "use_reactions", True))
-        save_state()
-        try:
-            await query.edit_message_reply_markup(
-                reply_markup=build_reactions_menu_keyboard(sess, s)
-            )
-        except Exception:
-            pass
-        await query.answer("تم التبديل.")
-        return
-
-    if data == "reactions_save":
-        sess.poll_edit_pending = False
-        try:
-            await context.bot.delete_message(
-                chat_id=user_id, message_id=query.message.message_id
-            )
-        except Exception:
-            pass
-        await push_panel(context, user_id, sess, "✅ تم حفظ إعداد التفاعلات.")
+        if sess.poll_ui:
+            sess.poll_ui.update(stage="reaction", revision=int(sess.poll_ui.get("revision", 0)) + 1)
+            await _show_poll_ui(context, user_id, sess)
+        else:
+            await push_panel(context, user_id, sess, "تم تحديث رموز التفاعل الثنائي.")
         save_state()
         return
-    # ====== نهاية التفاعلات ======
 
-    # زر "تم"
     if data == "done":
         sess.poll_edit_pending = False
         if getattr(sess, "is_temp_granted", False) and getattr(
@@ -2623,33 +2996,40 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # مسح المدخلات
     if data == "clear":
-        sessions[user_id] = Session(
+        old_sess = sess
+        new_sess = Session(
             stage="waiting_first_input",
             use_reactions=s.get("default_reactions_enabled", True),
-            rebroadcast_interval_seconds=global_settings[
-                "rebroadcast_interval_seconds"
-            ],
+            rebroadcast_interval_seconds=global_settings["rebroadcast_interval_seconds"],
             rebroadcast_total=global_settings["rebroadcast_total"],
             schedule_active=False,
-            allowed_chats=set(sess.allowed_chats),
-            chosen_chats=set(sess.allowed_chats) if sess.is_temp_granted else set(),
-            is_temp_granted=sess.is_temp_granted,
-            granted_by=sess.granted_by,
+            allowed_chats=set(old_sess.allowed_chats),
+            chosen_chats=set(old_sess.allowed_chats) if old_sess.is_temp_granted else set(),
+            is_temp_granted=old_sess.is_temp_granted,
+            granted_by=old_sess.granted_by,
         )
-        await query.message.reply_text(
-            "🧽 تم مسح المدخلات. ابدأ من جديد بإرسال المحتوى."
-        )
+        new_sess.panel_msg_id = old_sess.panel_msg_id
+        new_sess.preview_action_msg_id = getattr(old_sess, "preview_action_msg_id", None)
+        sessions[user_id] = new_sess
+        await push_panel(context, user_id, new_sess, "\u062a\u0645 \u0645\u0633\u062d \u0645\u062d\u062a\u0648\u0649 \u0627\u0644\u0645\u0633\u0648\u062f\u0629. \u0623\u0631\u0633\u0644 \u0627\u0644\u0645\u062d\u062a\u0648\u0649 \u0627\u0644\u062c\u062f\u064a\u062f.")
         save_state()
         return
 
-    # إنهاء الجلسة
     if data == "cancel":
+        for message_id in (sess.panel_msg_id, sess.preview_action_msg_id):
+            if message_id and message_id != query.message.message_id:
+                try:
+                    await context.bot.delete_message(chat_id=user_id, message_id=message_id)
+                except Exception:
+                    pass
         sessions.pop(user_id, None)
-        await query.message.reply_text("✅ تم إنهاء جلسة النشر.")
+        try:
+            await query.edit_message_text(text="\u062a\u0645 \u0625\u0646\u0647\u0627\u0621 \u062c\u0644\u0633\u0629 \u0627\u0644\u0646\u0634\u0631.", reply_markup=None)
+        except Exception:
+            await query.message.reply_text("\u062a\u0645 \u0625\u0646\u0647\u0627\u0621 \u062c\u0644\u0633\u0629 \u0627\u0644\u0646\u0634\u0631.")
         save_state()
         return
 
-    # تبديل التفاعلات (متروك للتوافق – يبقى محميًا مركزيًا)
     if data == "toggle_reactions":
         if not global_settings.get("reactions_feature_enabled", True):
             await query.answer("❌ التفاعلات مُعطّلة من لوحة المسؤول.", show_alert=True)
@@ -2672,74 +3052,33 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # قائمة جدولة الإعادة
     if data == "schedule_menu":
         if not global_settings.get("scheduling_enabled", True):
-            await query.message.reply_text("⏹️ تم إيقاف الجدولة مركزيًا بواسطة المسؤول.")
+            await push_panel(context, user_id, sess, "\u0627\u0644\u062c\u062f\u0648\u0644\u0629 \u0645\u062a\u0648\u0642\u0641\u0629 \u0645\u0631\u0643\u0632\u064a\u0627\u064b.")
         elif global_settings.get("schedule_locked", False):
-            await query.message.reply_text(
-                f"⏱️ الإعادة *(مقفلة مركزيًا)*: كل {global_settings['rebroadcast_interval_seconds'] // 3600} ساعة × {global_settings['rebroadcast_total']} مرات.",
-                parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("⬅️ رجوع", callback_data="back_main")]]
-                ),
-            )
+            hours = max(1, int(global_settings["rebroadcast_interval_seconds"])) // 3600
+            await push_panel(context, user_id, sess, f"\u0627\u0644\u062c\u062f\u0648\u0644\u0629 \u0645\u0642\u0641\u0644\u0629 \u0645\u0631\u0643\u0632\u064a\u0627\u064b: \u0643\u0644 {hours} \u0633\u0627\u0639\u0629\u060c {global_settings['rebroadcast_total']} \u0645\u0631\u0627\u062a.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u0631\u062c\u0648\u0639", callback_data="back_main")]]))
         else:
-            await query.message.reply_text(
-                f"⏱️ الإعداد الحالي: كل {sess.rebroadcast_interval_seconds // 3600} ساعة × {sess.rebroadcast_total} مرات.\n"
-                f"الحالة: {'مفعّلة' if getattr(sess, 'schedule_active', False) else 'غير مفعّلة'}",
-                reply_markup=build_session_schedule_keyboard(sess),
-            )
+            schedule_label = "\u0645\u0641\u0639\u0644\u0629" if sess.schedule_active else "\u063a\u064a\u0631 \u0645\u0641\u0639\u0644\u0629"
+            await push_panel(context, user_id, sess, f"\u0627\u0644\u0625\u0639\u062f\u0627\u062f \u0627\u0644\u062d\u0627\u0644\u064a: \u0643\u0644 {sess.rebroadcast_interval_seconds // 3600} \u0633\u0627\u0639\u0629\u060c {sess.rebroadcast_total} \u0645\u0631\u0627\u062a.\n\u0627\u0644\u062d\u0627\u0644\u0629: {schedule_label}", reply_markup=build_session_schedule_keyboard(sess))
         return
 
-    # تغيير عدد مرات الإعادة
-    if data.startswith("ssched_count:"):
-        if global_settings.get("schedule_locked", False) or not global_settings.get(
-            "scheduling_enabled", True
-        ):
-            await query.answer("⏱️ الجدولة مقفلة أو معطّلة مركزيًا.", show_alert=True)
+    if data.startswith("ssched_count:") or data.startswith("ssched_int:"):
+        if global_settings.get("schedule_locked", False) or not global_settings.get("scheduling_enabled", True):
+            await query.answer("\u0627\u0644\u062c\u062f\u0648\u0644\u0629 \u0645\u0642\u0641\u0644\u0629 \u0623\u0648 \u0645\u062a\u0648\u0642\u0641\u0629.", show_alert=True)
             return
         try:
-            cnt = int(data.split(":", 1)[1])
+            value = int(data.split(":", 1)[1])
         except ValueError:
-            await query.answer("قيمة غير صحيحة.", show_alert=True)
+            await query.answer("\u0642\u064a\u0645\u0629 \u063a\u064a\u0631 \u0635\u062d\u064a\u062d\u0629.", show_alert=True)
             return
-        sess.rebroadcast_total = max(0, cnt)
-        try:
-            hrs = (
-                max(1, int(getattr(sess, "rebroadcast_interval_seconds", 3600))) // 3600
-            )
-            await query.edit_message_text(
-                text=f"⏱️ الإعداد الحالي: كل {hrs} ساعة × {sess.rebroadcast_total} مرات.",
-                reply_markup=build_session_schedule_keyboard(sess),
-            )
-        except Exception:
-            pass
+        if data.startswith("ssched_count:"):
+            sess.rebroadcast_total = max(0, value)
+        else:
+            sess.rebroadcast_interval_seconds = max(1, value)
+        hours = max(1, int(sess.rebroadcast_interval_seconds)) // 3600
+        await push_panel(context, user_id, sess, f"\u0627\u0644\u0625\u0639\u062f\u0627\u062f \u0627\u0644\u062d\u0627\u0644\u064a: \u0643\u0644 {hours} \u0633\u0627\u0639\u0629\u060c {sess.rebroadcast_total} \u0645\u0631\u0627\u062a.", reply_markup=build_session_schedule_keyboard(sess))
         save_state()
         return
 
-    # تغيير الفاصل الزمني
-    if data.startswith("ssched_int:"):
-        if global_settings.get("schedule_locked", False) or not global_settings.get(
-            "scheduling_enabled", True
-        ):
-            await query.answer("⏱️ الجدولة مقفلة أو معطّلة مركزيًا.", show_alert=True)
-            return
-        try:
-            sec = int(data.split(":", 1)[1])
-        except ValueError:
-            await query.answer("قيمة غير صحيحة.", show_alert=True)
-            return
-        sess.rebroadcast_interval_seconds = max(1, sec)
-        try:
-            hrs = max(1, int(sess.rebroadcast_interval_seconds)) // 3600
-            await query.edit_message_text(
-                text=f"⏱️ الإعداد الحالي: كل {hrs} ساعة × {sess.rebroadcast_total} مرات.",
-                reply_markup=build_session_schedule_keyboard(sess),
-            )
-        except Exception:
-            pass
-        save_state()
-        return
-
-    # تفعيل الجدولة لهذه الجلسة
     if data == "sschedule_done":
         if global_settings.get("schedule_locked", False) or not global_settings.get(
             "scheduling_enabled", True
@@ -2767,49 +3106,23 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # اختيار الوجهات
     if data == "choose_chats":
-        # في حالة التصريح المؤقت: لا قائمة — تثبيت الوجهة تلقائيًا
-        if getattr(sess, "is_temp_granted", False) and getattr(
-            sess, "allowed_chats", set()
-        ):
+        if getattr(sess, "is_temp_granted", False) and getattr(sess, "allowed_chats", set()):
             sess.chosen_chats = set(sess.allowed_chats)
-            await push_panel(
-                context, user_id, sess, "🎯 الوجهة محددة تلقائيًا وفق التصريح."
-            )
+            await push_panel(context, user_id, sess, "\u0627\u0644\u0648\u062c\u0647\u0629 \u0645\u062d\u062f\u062f\u0629 \u0648\u0641\u0642 \u0627\u0644\u062a\u0641\u0648\u064a\u0636.")
             save_state()
             return
-
         admin_chat_ids = await list_authorized_chats(context, user_id)
         if not admin_chat_ids:
-            await query.message.reply_text(
-                "🚫 لا توجد وجهات متاحة لك.\n\n"
-                "• تأكد أن البوت مضاف ومشرف في المجموعة/القناة المطلوب النشر فيها.\n"
-                "• أرسل /register داخل كل مجموعة مرة واحدة لتسجيلها.\n"
-                "• ثم أعد فتح «🗂️ اختيار الوجهات».",
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("⬅️ رجوع", callback_data="back_main")]]
-                ),
-            )
+            await push_panel(context, user_id, sess, "\u0644\u0627 \u062a\u0648\u062c\u062f \u0648\u062c\u0647\u0627\u062a \u0645\u062a\u0627\u062d\u0629 \u0644\u0643. \u0633\u062c\u0651\u0644 \u0627\u0644\u0628\u0648\u062a \u0641\u064a \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0629 \u0627\u0644\u0645\u0633\u0645\u0648\u062d\u0629 \u0623\u0648\u0644\u0627\u064b.")
             return
-
-        # استبعد المُعطّل مركزيًا من إعدادات هذا المسؤول
         s_user = get_settings(user_id)
-        active_ids = [
-            cid
-            for cid in admin_chat_ids
-            if cid not in s_user.get("disabled_chats", set())
-        ]
+        active_ids = [cid for cid in admin_chat_ids if cid not in s_user.get("disabled_chats", set())]
         if not active_ids:
-            await query.message.reply_text(
-                "🚫 كل الوجهات المصرّح بها معطّلة حاليًا من لوحة التحكّم."
-            )
+            await push_panel(context, user_id, sess, "\u0643\u0644 \u0627\u0644\u0648\u062c\u0647\u0627\u062a \u0627\u0644\u0645\u0635\u0631\u0651\u062d \u0628\u0647\u0627 \u0645\u0639\u0637\u0644\u0629 \u062d\u0627\u0644\u064a\u0627\u064b.")
             return
-
         sess.stage = "choosing_chats"
-        m = await query.message.reply_text(
-            "🗂️ اختر الوجهات المستهدفة (👥 مجموعة / 📢 قناة):",
-            reply_markup=build_chats_keyboard(active_ids, sess.chosen_chats, s_user),
-        )
-        sess.picker_msg_id = m.message_id
+        await push_panel(context, user_id, sess, "\u0627\u062e\u062a\u0631 \u0627\u0644\u0648\u062c\u0647\u0627\u062a \u0627\u0644\u0645\u0633\u062a\u0647\u062f\u0641\u0629 (\u0645\u062c\u0645\u0648\u0639\u0629 \u0623\u0648 \u0642\u0646\u0627\u0629):", reply_markup=build_chats_keyboard(active_ids, sess.chosen_chats, s_user))
+        sess.picker_msg_id = sess.panel_msg_id
         save_state()
         return
 
@@ -2848,9 +3161,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             sess.chosen_chats.add(cid)
 
-        await query.edit_message_reply_markup(
-            reply_markup=build_chats_keyboard(active_ids, sess.chosen_chats, s_user)
-        )
+        await push_panel(context, user_id, sess, "\u0627\u062e\u062a\u0631 \u0627\u0644\u0648\u062c\u0647\u0627\u062a \u0627\u0644\u0645\u0633\u062a\u0647\u062f\u0641\u0629:", reply_markup=build_chats_keyboard(active_ids, sess.chosen_chats, s_user))
+        sess.picker_msg_id = sess.panel_msg_id
         save_state()
         return
 
@@ -4944,8 +5256,19 @@ async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAUL
 
 
 async def handle_my_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Keep for completeness; update caches if needed
+    # Bot joins are registered as MONITOR, never as destructive ENFORCE.
     await handle_chat_member_update(update, context)
+    change = getattr(update, "my_chat_member", None)
+    chat = getattr(change, "chat", None)
+    member = getattr(change, "new_chat_member", None)
+    status = getattr(member, "status", None)
+    if (
+        chat
+        and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+        and status in ("member", "administrator")
+    ):
+        if not protection.onboard_chat(chat.id):
+            logger.info("protection_onboarding unchanged chat=%s", chat.id)
 
 
 # ========= Auto-register chats on any group/channel message =========
@@ -5410,45 +5733,18 @@ async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None):
-    """
-    يستبدل شاشة اللوحة الحالية (edit) بدل الرد برسالة جديدة.
-    إن تعذّر التعديل، يرسل رسالة جديدة ويحذف القديمة.
-    """
+    """Move the sole admin navigation panel to the bottom of the chat."""
     uid = getattr(getattr(query, "from_user", None), "id", None)
+    current = (query.message.chat_id, query.message.message_id)
     active = _ACTIVE_ADMIN_UI.get(uid) if uid is not None else None
-    if active and active != (query.message.chat_id, query.message.message_id):
+    if active and active != current:
         try:
             await query.edit_message_reply_markup(reply_markup=None)
         except Exception:
             pass
         return False
-    # جرّب التعديل أولاً
-    try:
-        await query.message.edit_text(
-            text=text, reply_markup=reply_markup, parse_mode=parse_mode
-        )
-        if uid is not None:
-            _ACTIVE_ADMIN_UI[uid] = (query.message.chat_id, query.message.message_id)
-        return True
-    except BadRequest as e:
-        msg = str(e).lower()
-        # لو النص نفسه، حاول تحديث الأزرار فقط
-        if "message is not modified" in msg:
-            try:
-                await query.edit_message_reply_markup(reply_markup=reply_markup)
-                if uid is not None:
-                    _ACTIVE_ADMIN_UI[uid] = (
-                        query.message.chat_id,
-                        query.message.message_id,
-                    )
-                return True
-            except Exception:
-                pass
-        # لو فشل التعديل لأي سبب، احذف القديمة وأرسل جديدة
-    except Exception:
-        pass
 
-    # Fallback: send at the bottom first, then retire old navigation safely.
+    # Send first so a failed send never destroys the only usable panel.
     try:
         sent = await query.get_bot().send_message(
             chat_id=query.message.chat_id,
@@ -5456,22 +5752,33 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
             reply_markup=reply_markup,
             parse_mode=parse_mode,
         )
-        if uid is not None:
-            _ACTIVE_ADMIN_UI[uid] = (sent.chat_id, sent.message_id)
-        try:
-            await query.message.delete()
-        except Exception:
-            try:
-                await query.edit_message_reply_markup(reply_markup=None)
-            except Exception:
-                pass
-        return True
     except Exception:
         try:
             await query.edit_message_reply_markup(reply_markup=None)
         except Exception:
             pass
         return False
+
+    if uid is not None:
+        _ACTIVE_ADMIN_UI[uid] = (sent.chat_id, sent.message_id)
+    stale = {current}
+    if active:
+        stale.add(active)
+    for chat_id, message_id in stale:
+        if (chat_id, message_id) == (sent.chat_id, sent.message_id):
+            continue
+        try:
+            await query.get_bot().delete_message(
+                chat_id=chat_id, message_id=message_id
+            )
+        except Exception:
+            try:
+                await query.get_bot().edit_message_reply_markup(
+                    chat_id=chat_id, message_id=message_id, reply_markup=None
+                )
+            except Exception:
+                pass
+    return True
 
 
 async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6465,11 +6772,7 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         # إعادة بناء الكيبورد فورًا
         admins = await refresh_admins_for_chat(context, chat_id)
         page = context.user_data.get("permission_admin_pages", {}).get(chat_id, 0)
-        keyboard, _ = _permissions_admin_page(chat_id, admins, page)
-        try:
-            await query.edit_message_reply_markup(reply_markup=keyboard)
-        except Exception:
-            pass
+        keyboard, caption = _permissions_admin_page(chat_id, admins, page)
 
         # إشعار باسم المشرف والمجموعة
         try:
@@ -6479,9 +6782,10 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         except Exception:
             name = str(uid)
         title = known_chats.get(chat_id, {}).get("title", str(chat_id))
-        msg = f"✅ تم {'إيقاف' if now_blocked else 'تفعيل'} صلاحية {name} بمجموعة {title}."
+        action_label = "\u0625\u064a\u0642\u0627\u0641" if now_blocked else "\u062a\u0641\u0639\u064a\u0644"
+        msg = f"\u2705 {action_label} \u0635\u0644\u0627\u062d\u064a\u0629 {name} \u0628\u0645\u062c\u0645\u0648\u0639\u0629 {title}.\n\n{caption}"
         try:
-            await context.bot.send_message(chat_id=user_id, text=msg)
+            await _panel_replace(query, msg, reply_markup=keyboard)
         except Exception:
             pass
         return
@@ -7008,7 +7312,8 @@ def _request_remote_checkpoint():
     """Coalesce diskless changes into the SAME one-shot backup job; no polling."""
     global _REMOTE_ARM_PENDING
     if (
-        not TELEGRAM_REMOTE_PERSISTENCE
+        _REMOTE_CHECKPOINT_DEFERRED.get()
+        or not TELEGRAM_REMOTE_PERSISTENCE
         or not _STARTED
         or _REMOTE_ARM_PENDING
         or _BACKUP_LOCK.locked()
@@ -7028,7 +7333,14 @@ def _request_remote_checkpoint():
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    tracker.setdefault("remote_at", time.time() + 2)
+    delay = (
+        PROTECTION_CHECKPOINT_COALESCE_SECONDS
+        if _REMOTE_CHECKPOINT_REASON.get() == "protection"
+        else 2
+    )
+    tracker.setdefault("remote_at", time.time() + delay)
+    if _REMOTE_CHECKPOINT_REASON.get() == "protection":
+        tracker["remote_kind"] = "protection"
     _REMOTE_ARM_PENDING = True
 
     def arm():
@@ -7083,7 +7395,7 @@ def _install_backup_check(app_or_ctx, *, next_daily=False):
     elif tracker.get("next_check_at") is not None:
         deadline = _schedule_timestamp(tracker["next_check_at"])
         kind = tracker.get("next_check_kind", "daily")
-        if kind not in ("daily", "change", "retry"):
+        if kind not in ("daily", "change", "protection", "retry"): 
             kind = "daily"
     else:
         deadline, kind = _next_riyadh_backup_check(now), "daily"
@@ -7095,7 +7407,7 @@ def _install_backup_check(app_or_ctx, *, next_daily=False):
     ):
         remote_at = tracker.setdefault("remote_at", now + 2)
         if remote_at < deadline:
-            deadline, kind = remote_at, "change"
+            deadline, kind = remote_at, tracker.pop("remote_kind", "change")
     existing = list(jq.get_jobs_by_name("telegram_backup_check"))
     if (
         len(existing) == 1
@@ -7133,13 +7445,22 @@ async def _backup_check_job(ctx):
     if not _backup_tracking().get("dirty", True) and not tracker.get("full_due"):
         _install_backup_check(ctx, next_daily=True)
         return
+    retry_reason = tracker.get("retry_backup_reason")
+    reason = (
+        "protection"
+        if ctx.job.data["kind"] == "protection" or retry_reason == "protection"
+        else "automatic"
+    )
     if _release_locked() and not _release_snapshot_ready():
         ok = False
     else:
-        ok = await backup_to_tg(ctx.bot, reason="automatic")
+        ok = await backup_to_tg(ctx.bot, reason=reason)
     if ok:
+        tracker.pop("retry_backup_reason", None)
         _install_backup_check(ctx, next_daily=True)
         return
+    if reason == "protection":
+        tracker["retry_backup_reason"] = "protection"
     _schedule_backup_failure(ctx)
 
 
@@ -7267,10 +7588,10 @@ async def _send_checkpoint_document(bot, payload, name, caption):
         _BACKUP_SEND_AT = max(_BACKUP_SEND_AT, time.monotonic() + 3.1)
 
 
-async def _checkpoint_payload(bot, snapshot, automatic):
+async def _checkpoint_payload(bot, snapshot, automatic, *, flat=False):
     """Only automatic checkpoints use domain deltas. Explicit backups stay portable."""
     tracker = _backup_tracking()
-    if not automatic:
+    if not automatic or flat:
         return state_files.encode(snapshot), {}, True
     meta = snapshot["_state_meta"]
     heads = copy.deepcopy(tracker.get("domain_heads", {}))
@@ -7354,7 +7675,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             snap = build_persist_snapshot()
             meta = snap["_state_meta"]
             tracker = _backup_tracking()
-            automatic = reason == "automatic"
+            automatic = reason in ("automatic", "protection")
             if (
                 automatic
                 and meta["meaningful_sha256"]
@@ -7433,7 +7754,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 me = await bot.get_me()
                 snap["_state_meta"]["bot_id"] = me.id
                 payload, domain_heads, full_checkpoint = await _checkpoint_payload(
-                    bot, snap, automatic
+                    bot, snap, automatic, flat=reason == "protection"
                 )
                 caption = (
                     f"backup|{meta['captured_at']}|reason:{reason}"
@@ -8159,6 +8480,21 @@ async def _retry_webhook_soon():
 
 
 # ======= استبدل حدث الإقلاع الحالي بهذا الإصدار المحسّن =======
+async def _notify_persistent_state_gate(bot, reason):
+    """Best-effort private alert; never include backup contents or credentials."""
+    safe_reason = reason if reason in ("restore_conflict", "restore_unavailable", "knowledge_invalid", "knowledge_checkpoint_failed") else "state_unverified"
+    text = (
+        "\u26a0\ufe0f \u062a\u0648\u0642\u0641 \u0627\u0644\u0628\u0648\u062a \u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a.\n"
+        "\u062a\u0639\u0630\u0631 \u0627\u0644\u062a\u062d\u0642\u0642 \u0645\u0646 \u0627\u0644\u0646\u0633\u062e\u0629 \u0627\u0644\u0645\u062d\u0641\u0648\u0638\u0629 \u0623\u0648 \u062a\u0648\u0627\u0641\u0642 \u0627\u0644\u0645\u0639\u0631\u0641\u0629.\n"
+        f"\u0631\u0645\u0632 \u0627\u0644\u062d\u0627\u0644\u0629: {safe_reason}. \u062a\u0645 \u0645\u0646\u0639 \u0628\u062f\u0621 \u0627\u0644\u062a\u0646\u0641\u064a\u0630 \u0627\u0644\u0639\u0642\u0627\u0628\u064a \u062a\u0644\u0642\u0627\u0626\u064a\u064b\u0627."
+    )
+    for owner_id in BOT_OWNER_IDS:
+        try:
+            await bot.send_message(chat_id=owner_id, text=text)
+        except Exception:
+            logger.warning("persistent_state_owner_notice_failed owner_id=%s", owner_id)
+
+
 @app.on_event("startup")
 async def _startup():
     global _STARTED, _STATE_WRITES_ALLOWED
@@ -8188,6 +8524,7 @@ async def _startup():
         if _LAST_RESTORE_RESULT.get("status") == "conflict" or _LAST_RESTORE_RESULT.get(
             "review_required"
         ):
+            await _notify_persistent_state_gate(application.bot, "restore_conflict")
             raise RuntimeError(
                 "Backup recovery conflict; no campaign state was replaced"
             )
@@ -8197,14 +8534,45 @@ async def _startup():
                 _STATE_WRITES_ALLOWED = True
                 logger.warning("Explicit new-install empty state enabled")
             else:
+                await _notify_persistent_state_gate(
+                    application.bot,
+                    "restore_unavailable"
+                    if _LAST_RESTORE_RESULT.get("status") in ("unavailable", "no_backup")
+                    else "restore_conflict",
+                )
                 raise RuntimeError(
                     "Persistent state unavailable; refusing empty campaign state"
                 )
         if TELEGRAM_REMOTE_PERSISTENCE and not restored:
+            await _notify_persistent_state_gate(application.bot, "restore_unavailable")
             raise RuntimeError(
                 "Diskless startup requires a verified Telegram backup reference"
             )
         globals().pop("_NEED_TG_RESTORE", None)
+        try:
+            knowledge_migrated = protection.prepare_permanent_knowledge()
+        except Exception:
+            await _notify_persistent_state_gate(application.bot, "knowledge_invalid")
+            raise RuntimeError(
+                "Persistent security knowledge is invalid or newer than this code"
+            ) from None
+        if knowledge_migrated:
+            if not save_state(sync=True) or not await protection.persist(application.bot):
+                await _notify_persistent_state_gate(
+                    application.bot, "knowledge_checkpoint_failed"
+                )
+                raise RuntimeError(
+                    "Security knowledge migration was not externally confirmed"
+                )
+        restriction_reconciliation = await protection.reconcile_restrictions(
+            application.bot
+        )
+        logger.info(
+            "restriction_reconcile checked=%s changed=%s unavailable=%s",
+            restriction_reconciliation["checked"],
+            restriction_reconciliation["changed"],
+            restriction_reconciliation["unavailable"],
+        )
         # Restore jobs before starting the scheduler and accepting updates.
         if not await _archive_approved_legacy_rebroadcast(application.bot):
             raise RuntimeError(
