@@ -1,0 +1,5 @@
+python-telegram-bot[job-queue]==21.6
+fastapi
+uvicorn
+# On-demand Arabic PDF shaping; bundled fonts, no runtime external downloads.
+PyMuPDF==2.0
