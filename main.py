@@ -12,6 +12,7 @@ import asyncio
 import contextvars
 import tempfile
 import os
+import sys
 import copy
 import math
 import threading
@@ -53,6 +54,7 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s UTC - %(levelname)s - %(name)s - %(message)s",
     datefmt="%Y-%m-%dT%H:%M:%S",
+    stream=sys.stdout,
 )
 logger = logging.getLogger("publisher")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -1873,6 +1875,7 @@ async def push_panel(
 
 
 _POLL_UI_LOCKS = {}
+_POLL_EMOJI_CHOICES = ("👍", "👎", "❤️", "😂", "😮", "😢", "😡", "🔥", "✅", "❌", "👏", "🙏", "🚗", "⭐", "💯", "🤔")
 
 
 def _poll_ui_lock(user_id):
@@ -1938,6 +1941,13 @@ def _poll_ui_markup(sess, user_id=None):
             [button("متابعة", "next")],
             [button("رجوع", "back"), button("إلغاء", "cancel")],
         ])
+    elif stage == "emoji_picker":
+        choices = [button(emoji, f"emoji:{index}") for index, emoji in enumerate(_POLL_EMOJI_CHOICES)]
+        rows = [choices[i:i + 4] for i in range(0, len(choices), 4)]
+        rows.extend([
+            [button("إدخال رمز مخصص", "emoji_custom")],
+            [button("رجوع للخيارات", "back_options"), button("إلغاء", "cancel")],
+        ])
     elif stage == "field":
         index = int(ui.get("editing", 0))
         mode = ui.get("display_mode", "both")
@@ -1986,6 +1996,8 @@ def _poll_ui_status(sess):
         ]
         lines = [f"{i + 1}. {'مكتمل' if done else 'متبقي'} — {(o.get('emoji', '') + ' ' + o.get('text', '')).strip() or '—'}" for i, (o, done) in enumerate(zip(options, complete))]
         return "الخيارات (" + str(sum(complete)) + "/" + str(len(options)) + "):\n" + "\n".join(lines)
+    if stage == "emoji_picker":
+        return f"اختر رمز الخيار رقم {int(ui.get('editing', 0)) + 1}."
     if stage == "field":
         return f"تعديل الخيار رقم {int(ui.get('editing', 0)) + 1}. اختر الرمز أو أدخل النص."
     if stage == "input":
@@ -2099,22 +2111,11 @@ async def _handle_poll_ui_text(update, context, sess):
             poll_options.validate({"options": [probe, {"emoji": "✓", "text": "placeholder"}], "percentages": False})
         except ValueError:
             option[field] = ""
-            ui["notice"] = "?????? ??? ?????? ??? ????? ??? ??????."
+            ui["notice"] = "تعذر قبول هذه القيمة. اختر رمزاً أو نصاً أقصر."
             ui["revision"] = int(ui.get("revision", 0)) + 1
             await _show_poll_ui(context, uid, sess)
             return True
-        incomplete = [
-            i for i, item in enumerate(ui["options"])
-            if (mode == "emoji" and not item.get("emoji"))
-            or (mode == "text" and not item.get("text"))
-            or (mode == "both" and (not item.get("emoji") or not item.get("text")))
-        ]
-        if mode == "both" and (not option.get("emoji") or not option.get("text")):
-            ui.update(stage="input", input_field="emoji" if not option.get("emoji") else "text", editing=index)
-        elif incomplete:
-            ui.update(stage="field", editing=incomplete[0], input_field=None)
-        else:
-            ui.update(stage="options", input_field=None)
+        _poll_ui_advance(ui, index)
         ui["revision"] = int(ui.get("revision", 0)) + 1
         await _show_poll_ui(context, uid, sess)
         save_state()
@@ -2132,6 +2133,22 @@ def _poll_ui_complete(ui):
             continue
         return False
     return len(ui.get("options", [])) == int(ui.get("count", 0))
+
+
+def _poll_ui_advance(ui, start_index=0):
+    """Focus the next missing option field without revisiting saved values."""
+    mode = ui.get("display_mode", "both")
+    options = ui.get("options", [])
+    for offset in range(len(options)):
+        index = (int(start_index) + offset) % len(options)
+        option = options[index]
+        if mode in ("emoji", "both") and not option.get("emoji"):
+            ui.update(stage="emoji_picker", editing=index, input_field=None)
+            return
+        if mode in ("text", "both") and not option.get("text"):
+            ui.update(stage="input", editing=index, input_field="text")
+            return
+    ui.update(stage="options", input_field=None)
 
 
 async def _handle_poll_ui_callback(query, context, sess, action, revision):
@@ -2203,8 +2220,18 @@ async def _handle_poll_ui_callback(query, context, sess, action, revision):
             index = int(index)
             if field not in ("emoji", "text") or index != ui.get("editing"):
                 return
-            ui.update(stage="input", input_field=field, editing=index, revision=revision + 1)
-        elif action == "back_options" and ui.get("stage") in ("field", "input", "preview_options"):
+            ui.update(stage="emoji_picker" if field == "emoji" else "input", input_field=None if field == "emoji" else field, editing=index, revision=revision + 1)
+        elif action == "emoji_custom" and ui.get("stage") == "emoji_picker":
+            ui.update(stage="input", input_field="emoji", revision=revision + 1)
+        elif action.startswith("emoji:") and ui.get("stage") == "emoji_picker":
+            choice_index = int(action.split(":", 1)[1])
+            index = int(ui.get("editing", -1))
+            if choice_index < 0 or choice_index >= len(_POLL_EMOJI_CHOICES) or index < 0 or index >= len(ui.get("options", [])):
+                return
+            ui["options"][index]["emoji"] = _POLL_EMOJI_CHOICES[choice_index]
+            _poll_ui_advance(ui, index)
+            ui["revision"] = revision + 1
+        elif action == "back_options" and ui.get("stage") in ("field", "input", "emoji_picker", "preview_options"):
             ui.update(stage="options", input_field=None, revision=revision + 1)
         elif action == "add" and ui.get("stage") == "options" and len(ui["options"]) < 4:
             ui["options"].append({"emoji": "", "text": ""})
@@ -5224,7 +5251,7 @@ async def webhook_handler(secret: str, request: Request):
     await application.update_queue.put(update)
     message, chat = update.effective_message, update.effective_chat
     if message and chat and chat.type in ("group", "supergroup"):
-        logger.info(
+        logger.debug(
             "webhook_group_update chat=%s mid=%s kind=%s",
             chat.id,
             message.message_id,
@@ -5291,21 +5318,30 @@ async def auto_register_chat(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     # خزّن الميتاداتا الأساسية (العنوان + النوع)
-    meta = known_chats.setdefault(
-        chat.id,
-        {
+    meta = known_chats.get(chat.id)
+    changed = False
+    if meta is None:
+        meta = {
             "title": chat.title or str(chat.id),
             "type": "channel" if chat.type == ChatType.CHANNEL else "group",
-        },
-    )
+        }
+        known_chats[chat.id] = meta
+        changed = True
     # لو تغيّر العنوان لاحقًا، حدّثه
     if chat.title and meta.get("title") != chat.title:
         meta["title"] = chat.title
+        changed = True
 
-    # حدّث قائمة المدراء (إن توفرت صلاحيات البوت)
-    await _refresh_chat_admins(context, chat.id)
+    # لا تستعلم عن قائمة المدراء أو تحفظ الحالة لكل رسالة عادية.
+    # تحديثات العضوية تعيد مزامنتها، وأول رسالة بعد الإقلاع تملأ الذاكرة عند الحاجة.
+    refreshed = globals().setdefault("_AUTO_REGISTERED_ADMIN_CHATS", set())
+    if chat.id not in refreshed:
+        refreshed.add(chat.id)
+        await _refresh_chat_admins(context, chat.id)
+        changed = True
 
-    save_state()
+    if changed:
+        save_state()
 
 
 # --- لوحات فرعية ---
@@ -7333,11 +7369,13 @@ def _request_remote_checkpoint():
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    delay = (
-        PROTECTION_CHECKPOINT_COALESCE_SECONDS
-        if _REMOTE_CHECKPOINT_REASON.get() == "protection"
-        else 2
-    )
+    # All non-critical persistent mutations use the same bounded coalescing
+    # window.  Previously ordinary saves armed an upload after two seconds,
+    # defeating protection batching and producing one backup for each small
+    # state change during busy publishing/moderation bursts.  Critical callers
+    # (for example publication intent) explicitly await _confirm_remote_state
+    # and are therefore still checkpointed before any Telegram send.
+    delay = PROTECTION_CHECKPOINT_COALESCE_SECONDS
     tracker.setdefault("remote_at", time.time() + delay)
     if _REMOTE_CHECKPOINT_REASON.get() == "protection":
         tracker["remote_kind"] = "protection"
@@ -7362,6 +7400,10 @@ async def _confirm_remote_state(bot):
     """Acknowledge critical diskless mutations only after the existing backup succeeds."""
     if not TELEGRAM_REMOTE_PERSISTENCE:
         return True
+    # Capture the exact durable state required by the caller.  A successful
+    # return from backup_to_tg can mean "unchanged, already backed up"; only
+    # treat that as confirmation when the remote head is at least this state.
+    expected = build_persist_snapshot()["_state_meta"]
     tracker = _backup_tracking()
     if (
         int(tracker.get("attempts", 0)) > len(_BACKUP_RETRY_DELAYS)
@@ -7371,7 +7413,15 @@ async def _confirm_remote_state(bot):
     ok = await backup_to_tg(bot, reason="automatic")
     if not ok and _STARTED and _backup_tracking().get("retry_at") is None:
         _schedule_backup_failure(application)
-    return ok
+        return False
+    if not ok:
+        return False
+    confirmed = _backup_tracking()
+    return bool(
+        confirmed.get("last_success_lineage") == expected.get("lineage")
+        and int(confirmed.get("last_success_revision", -1))
+        >= int(expected.get("revision", 0))
+    )
 
 
 def _install_backup_check(app_or_ctx, *, next_daily=False):

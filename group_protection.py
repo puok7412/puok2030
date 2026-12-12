@@ -1932,7 +1932,6 @@ class GroupProtection:
             not actor
             or not chat
             or chat.type not in ("group", "supergroup")
-            or actor.id in self.h["sessions"]
         ):
             return
         if not await self.authorized(context.bot, actor.id, chat.id, group_only=True):
@@ -2877,7 +2876,7 @@ class GroupProtection:
             operations = (
                 ["delete", "command", "restrict"]
                 if incident.get("command_message_id")
-                else ["restrict", "delete"]
+                else ["delete", "restrict"]
             )
             for operation in operations:
                 if results.get(operation) is True:
@@ -2922,12 +2921,19 @@ class GroupProtection:
                         record["status"] = "restricted"
                     if not ok:
                         incident["status"] = "action_incomplete"
-                        break
+                        # A failed/uncertain delete must not prevent the
+                        # restriction attempt for an independently confirmed
+                        # violation. Re-run the policy/permission guard before
+                        # that next API operation; the final incident remains
+                        # partial unless both actions are confirmed.
+                        if operation != "delete" or incident.get("command_message_id"):
+                            break
                 except Exception as exc:
                     results[operation] = None
                     incident["status"] = "action_uncertain"
                     incident["failure_reason"] = api_failure(exc)
-                    break
+                    if operation != "delete" or incident.get("command_message_id"):
+                        break
                 finally:
                     duration = (time.perf_counter() - started) * 1000
                     self.measurements.add(operation, duration)
