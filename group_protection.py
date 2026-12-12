@@ -848,9 +848,18 @@ class GroupProtection:
 
     def trace(self, stage, cid, mid=0, **fields):
         # Only fixed operational labels/IDs; never samples, URLs or private text.
+        labels = {
+            "decision": "قرار حماية",
+            "action": "تنفيذ إجراء",
+            "notification": "إشعار مراجعة",
+            "notification_summary": "ملخص الإشعارات",
+            "analysis": "تحليل رسالة",
+            "intake": "استقبال رسالة",
+        }
         self.h["logger"].info(
-            "protection_%s chat=%s mid=%s mode=%s %s",
+            "protection_%s | %s | المجموعة=%s | رسالة=%s | الوضع=%s | %s",
             stage,
+            labels.get(stage, "حدث حماية"),
             cid,
             mid,
             self.mode(cid),
@@ -1513,15 +1522,31 @@ class GroupProtection:
         sample["source_fingerprint"] = incident["proof"]
         return sample
 
-    async def decide(self, bot, incident, decision, actor, *, verdict=None):
+    async def decide(
+        self, bot, incident, decision, actor, *, verdict=None, retry_partial=False
+    ):
         deferred = self.h.get("_REMOTE_CHECKPOINT_DEFERRED")
         if deferred is None:
-            return await self._decide(bot, incident, decision, actor, verdict=verdict)
+            return await self._decide(
+                bot,
+                incident,
+                decision,
+                actor,
+                verdict=verdict,
+                retry_partial=retry_partial,
+            )
         reason = self.h.get("_REMOTE_CHECKPOINT_REASON")
         reason_token = reason.set("protection") if reason is not None else None
         token = deferred.set(True)
         try:
-            return await self._decide(bot, incident, decision, actor, verdict=verdict)
+            return await self._decide(
+                bot,
+                incident,
+                decision,
+                actor,
+                verdict=verdict,
+                retry_partial=retry_partial,
+            )
         finally:
             deferred.reset(token)
             if not deferred.get():
@@ -1529,16 +1554,36 @@ class GroupProtection:
             if reason is not None:
                 reason.reset(reason_token)
 
-    async def _decide(self, bot, incident, decision, actor, *, verdict=None):
+    async def _decide(
+        self, bot, incident, decision, actor, *, verdict=None, retry_partial=False
+    ):
         started = time.perf_counter()
         iid, cid = incident["id"], incident["chat_id"]
         expected_proof = incident["proof"]
+        prior_decision = incident.get("decision")
+        results = incident.setdefault("results", {})
+        required_results = ["delete", "restrict", "knowledge"]
+        if incident.get("command_message_id") or incident.get("command_message_ids"):
+            required_results.append("command")
+        retryable = (
+            decision == "violation"
+            and bool(actor)
+            and retry_partial
+            and prior_decision == "violation"
+            and incident.get("status") not in (
+                "restricted_deleted",
+                "deleted_existing_restriction",
+                "safe_no_action",
+                "protected_account_no_action",
+            )
+            and any(results.get(key) is not True for key in required_results)
+        )
         lock = self.decision_locks.setdefault(iid, asyncio.Lock())
-        if lock.locked() or incident.get("decision") or self.mode(cid) == "OFF":
+        if lock.locked() or (prior_decision and not retryable) or self.mode(cid) == "OFF":
             return False
         async with lock:
             if (
-                incident.get("decision")
+                (incident.get("decision") and not retryable)
                 or self.h["_release_locked"]()
                 or self.mode(cid) == "OFF"
             ):
@@ -1552,7 +1597,7 @@ class GroupProtection:
             ):
                 return False
             if (
-                incident.get("decision")
+                (incident.get("decision") and not retryable)
                 or self.mode(cid) == "OFF"
                 or incident["proof"] != expected_proof
             ):
@@ -1569,7 +1614,7 @@ class GroupProtection:
                     incident["status"] = "protected_account_no_action"
                     return False
             if (
-                incident.get("decision")
+                (incident.get("decision") and not retryable)
                 or self.mode(cid) == "OFF"
                 or incident["proof"] != expected_proof
             ):
@@ -1577,22 +1622,30 @@ class GroupProtection:
             current = self.sources.get(f"{cid}:{incident['message_id']}")
             if current and current["proof"] == incident["proof"]:
                 incident["source"] = copy.deepcopy(current)
-            incident.update(
-                decision=decision,
-                actor_id=actor,
-                decided_at=time.time(),
-                status="processing",
-                claim_generation=self.generation,
-                mode_at_decision=self.mode(cid),
-                manual_authorized=bool(actor),
-                actor_name=self.actor_name(actor),
-            )
-            results = incident.setdefault("results", {})
+            if not retryable:
+                incident.update(
+                    decision=decision,
+                    actor_id=actor,
+                    decided_at=time.time(),
+                    status="processing",
+                    claim_generation=self.generation,
+                    mode_at_decision=self.mode(cid),
+                    manual_authorized=bool(actor),
+                    actor_name=self.actor_name(actor),
+                )
+            else:
+                incident.update(status="processing", claim_generation=self.generation)
             for name in ("delete", "restrict", "command", "knowledge"):
                 results.setdefault(name, None)
+            if retryable and incident.get("command_message_id"):
+                command_ids = incident.setdefault(
+                    "command_message_ids", [incident["command_message_id"]]
+                )
+                if incident["command_message_id"] not in command_ids:
+                    command_ids.append(incident["command_message_id"])
             if not await self.persist(bot, wait_remote=False):
                 incident["status"] = "decision_checkpoint_failed_no_action"
-                return True
+                return not retryable
             if not self.execution_enabled(incident, incident["claim_generation"]):
                 incident["status"] = "cancelled_no_action"
             elif decision == "safe":
@@ -1601,21 +1654,24 @@ class GroupProtection:
                 )
                 incident["status"] = "safe_no_action"
             else:
-                incident["model"] = (
-                    verdict.model
-                    if verdict and verdict.model
-                    else self.learn_exact(sample, cid, actor, trusted=bool(actor))
-                )
-                learned = (
-                    self.learn_context(incident, "violation", actor)
-                    if actor
-                    else bool(incident["model"])
-                )
-                results["knowledge"] = bool(learned)
+                if not incident.get("model"):
+                    incident["model"] = (
+                        verdict.model
+                        if verdict and verdict.model
+                        else self.learn_exact(sample, cid, actor, trusted=bool(actor))
+                    )
+                if results.get("knowledge") is not True:
+                    learned = (
+                        self.learn_context(incident, "violation", actor)
+                        if actor
+                        else bool(incident["model"])
+                    )
+                    results["knowledge"] = bool(learned)
                 if not incident["model"]:
                     incident["status"] = "model_capacity_no_action"
+                elif results.get("knowledge") is not True:
+                    incident["status"] = "learning_checkpoint_failed_no_action"
                 elif not await self.persist(bot, wait_remote=False):
-                    results["knowledge"] = False
                     incident["status"] = "learning_checkpoint_failed_no_action"
                 elif self.mode(cid) == "MONITOR" and not actor:
                     incident["status"] = "monitor_no_action"
@@ -1970,19 +2026,52 @@ class GroupProtection:
             kind="manual",
             source=source,
         )
-        # Closed decisions are immutable. A replay after restore/unrestrict is
-        # not a fresh violation; a genuinely new Telegram message gets a new ID.
+        # A completed incident is never punished twice. Failed/uncertain
+        # operations remain retryable for this exact source and retain their
+        # per-operation completion markers.
         if incident.get("decision"):
-            return
-        if not incident.get("decision"):
+            done = incident.get("results", {})
+            required = ("delete", "restrict", "knowledge")
+            if incident.get("command_message_id") or incident.get("command_message_ids"):
+                required += ("command",)
+            if all(done.get(key) is True for key in required):
+                if message.message_id not in set(
+                    incident.get("command_deleted_ids", [])
+                ):
+                    try:
+                        await context.bot.delete_message(
+                            chat_id=chat.id, message_id=message.message_id
+                        )
+                    except Exception:
+                        pass
+                return
+            if incident.get("decision") != "violation":
+                return
+            ids = incident.setdefault(
+                "command_message_ids",
+                [incident["command_message_id"]]
+                if incident.get("command_message_id")
+                else [],
+            )
+            if message.message_id not in ids:
+                ids.append(message.message_id)
+            incident["command_message_id"] = ids[0]
+        else:
             incident["command_message_id"] = message.message_id
+            incident["command_message_ids"] = [message.message_id]
         # A duplicate /x arriving while the same incident is being committed is
         # neither a failed moderation nor a new request.  Keep it silent and do
         # not send a misleading private partial-result message.
         active_lock = self.decision_locks.get(incident["id"])
         if active_lock and active_lock.locked():
             return
-        fresh = await self.decide(context.bot, incident, "violation", actor.id)
+        fresh = await self.decide(
+            context.bot,
+            incident,
+            "violation",
+            actor.id,
+            retry_partial=bool(incident.get("decision")),
+        )
         self.measurements.add("x_command", (time.perf_counter() - started) * 1000)
         if fresh and all(
             incident.get("results", {}).get(key) is True
@@ -2799,10 +2888,32 @@ class GroupProtection:
                 results["restrict"] = True
             else:
                 defaults = getattr(chat, "permissions", None)
-                previous = {name: getattr(defaults, name, None) for name in PERMISSIONS}
-                if any(type(value) is not bool for value in previous.values()):
+                if defaults is None:
                     incident["status"] = "previous_permissions_unavailable"
+                    self.trace(
+                        "permissions_unavailable",
+                        cid,
+                        mid,
+                        member_status=member.status,
+                        source="get_chat.permissions",
+                    )
                     return
+                raw_previous = {name: getattr(defaults, name, None) for name in PERMISSIONS}
+                if any(value is not None and type(value) is not bool for value in raw_previous.values()):
+                    incident["status"] = "previous_permissions_unavailable"
+                    self.trace(
+                        "permissions_unavailable",
+                        cid,
+                        mid,
+                        member_status=member.status,
+                        source="get_chat.permissions_invalid",
+                    )
+                    return
+                # Telegram exposes group defaults on ChatFullInfo.permissions.
+                # A permission is granted only when its wire value is True;
+                # null/omitted optional permissions are therefore conservatively
+                # stored as denied, never as an invented grant.
+                previous = {name: value is True for name, value in raw_previous.items()}
                 restriction_history = state.setdefault("restriction_history", [])
                 if record and record.get("status") in (
                     "restored",
@@ -2814,6 +2925,8 @@ class GroupProtection:
                     "user_id": uid,
                     "message_id": mid,
                     "previous": previous,
+                    "previous_api_values": raw_previous,
+                    "previous_source": "chat_default_permissions",
                     "previous_until": 0,
                     "previous_status": member.status,
                     "status": "pending",
@@ -2899,15 +3012,46 @@ class GroupProtection:
                             use_independent_chat_permissions=True,
                             until_date=0,
                         )
-                    else:
+                    elif operation == "delete":
                         ok = await self.api(
                             bot.delete_message,
                             guard,
                             chat_id=cid,
-                            message_id=mid
-                            if operation == "delete"
-                            else incident["command_message_id"],
+                            message_id=mid,
                         )
+                    else:
+                        command_ids = incident.get("command_message_ids") or [
+                            incident["command_message_id"]
+                        ]
+                        deleted_ids = set(incident.get("command_deleted_ids", []))
+                        for command_mid in command_ids:
+                            if command_mid in deleted_ids:
+                                continue
+                            try:
+                                command_ok = await self.api(
+                                    bot.delete_message,
+                                    guard,
+                                    chat_id=cid,
+                                    message_id=command_mid,
+                                )
+                            except Exception as exc:
+                                if (
+                                    exc.__class__.__name__ == "BadRequest"
+                                    and "message to delete not found" in str(exc).lower()
+                                ):
+                                    command_ok = True
+                                else:
+                                    raise
+                            if command_ok is not True:
+                                ok = False
+                                break
+                            deleted_ids.add(command_mid)
+                            incident["command_deleted_ids"] = sorted(deleted_ids)
+                            if not await self.persist(bot, wait_remote=False):
+                                ok = False
+                                break
+                        else:
+                            ok = True
                     results[operation] = ok is True
                     self.trace(
                         "action",
@@ -2915,6 +3059,7 @@ class GroupProtection:
                         mid,
                         operation=operation,
                         result="confirmed" if ok else "not_confirmed",
+                        duration_ms=round((time.perf_counter() - started) * 1000, 1),
                     )
                     if operation == "restrict" and ok:
                         record["restriction_confirmed"] = True
@@ -2929,6 +3074,16 @@ class GroupProtection:
                         if operation != "delete" or incident.get("command_message_id"):
                             break
                 except Exception as exc:
+                    if (
+                        operation == "delete"
+                        and exc.__class__.__name__ == "BadRequest"
+                        and "message to delete not found" in str(exc).lower()
+                    ):
+                        # A timed-out delete may have succeeded remotely. The
+                        # exact-target response confirms it is already absent.
+                        results[operation] = True
+                        incident["delete_confirmed_absent"] = True
+                        continue
                     results[operation] = None
                     incident["status"] = "action_uncertain"
                     incident["failure_reason"] = api_failure(exc)
@@ -3013,12 +3168,14 @@ class GroupProtection:
             if record.get("previous_status") == "member" or (
                 until and until < time.time()
             ):
-                permissions = {key: getattr(defaults, key, None) for key in PERMISSIONS}
+                permissions = {
+                    key: getattr(defaults, key, None) is True for key in PERMISSIONS
+                }
                 until = 0
             else:
                 # Never exceed the group's current default rights.
                 permissions = {
-                    key: bool(value and getattr(defaults, key, False))
+                    key: bool(value and getattr(defaults, key, None) is True)
                     for key, value in permissions.items()
                 }
             if any(type(value) is not bool for value in permissions.values()):

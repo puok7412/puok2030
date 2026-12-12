@@ -20,7 +20,7 @@ import hashlib
 import poll_options
 import telegram_state_files as state_files
 from bot_reports import BotReports
-from group_protection import GroupProtection
+from group_protection import GroupProtection, api_failure
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple, Set, Any
@@ -942,10 +942,15 @@ async def _edit_voting_keyboard(bot, chat_id, message_id, markup_factory):
                     chat_id=chat_id, message_id=message_id, reply_markup=kb
                 )
             except BadRequest as exc:
-                if "message to edit not found" in str(exc).lower():
+                error = str(exc).lower()
+                if (
+                    "message to edit not found" in error
+                    or "chat not found" in error
+                ):
                     _UNAVAILABLE_KEYBOARDS.add(pair)
+                    _KEYBOARD_DEFERRED.pop(pair, None)
                     return True
-                if "message is not modified" not in str(exc).lower():
+                if "message is not modified" not in error:
                     failure = _KEYBOARD_DEFERRED.get(pair, {}).get("attempts", 0) + 1
                     _KEYBOARD_DEFERRED[pair] = {
                         "attempts": failure,
@@ -4242,7 +4247,11 @@ async def _safe_send_one(
                 and not isinstance(exc, BadRequest)
             ) or cid in getattr(sess, "_delivery_incomplete_chats", set()):
                 sess._publication_uncertain = True
-            logger.warning("Post delivery rejected/incomplete for %s", cid)
+            logger.warning(
+                "\u0641\u0634\u0644 \u0625\u0631\u0633\u0627\u0644 \u0627\u0644\u0646\u0634\u0631 | \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0629=%s | \u0627\u0644\u0633\u0628\u0628=%s",
+                cid,
+                api_failure(exc),
+            )
             return None
         except Exception:
             sess._publication_uncertain = True
@@ -4258,6 +4267,7 @@ async def publish_to_chats(
     is_rebroadcast: bool,
     hide_links: bool,
 ):
+    publish_started = time.perf_counter()
     sess._published_chat_ids = []
     sess._delivery_incomplete_chats = set()
     sess._publication_uncertain = False
@@ -4370,6 +4380,14 @@ async def publish_to_chats(
     errors.extend(skip_msgs)
 
     save_state()
+    logger.info(
+        "\u0646\u0647\u0627\u064a\u0629 \u0627\u0644\u0646\u0634\u0631 | \u0627\u0644\u0645\u0631\u0633\u0644=%s | \u0627\u0644\u0648\u062c\u0647\u0627\u062a=%s | \u0627\u0644\u0646\u0627\u062c\u062d=%s | \u0627\u0644\u0645\u062a\u0639\u0630\u0631=%s | \u0627\u0644\u0645\u062f\u0629_ms=%.1f",
+        user_id,
+        len(target_chats),
+        sent_count,
+        len(errors),
+        (time.perf_counter() - publish_started) * 1000,
+    )
     return sent_count, errors
 
 
@@ -5251,11 +5269,27 @@ async def webhook_handler(secret: str, request: Request):
     await application.update_queue.put(update)
     message, chat = update.effective_message, update.effective_chat
     if message and chat and chat.type in ("group", "supergroup"):
-        logger.debug(
-            "webhook_group_update chat=%s mid=%s kind=%s",
-            chat.id,
-            message.message_id,
-            "edited" if getattr(message, "edit_date", None) else "message",
+        command_text = getattr(message, "text", "") or ""
+        if command_text.startswith("/"):
+            command = command_text.split(maxsplit=1)[0].split("@", 1)[0][:32]
+            logger.info(
+                "\u0627\u0633\u062a\u0642\u0628\u0627\u0644 \u0623\u0645\u0631 | \u0627\u0644\u0623\u0645\u0631=%s | \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0629=%s | \u0631\u0633\u0627\u0644\u0629=%s",
+                command,
+                chat.id,
+                message.message_id,
+            )
+        else:
+            logger.debug(
+                "webhook_group_update chat=%s mid=%s kind=%s",
+                chat.id,
+                message.message_id,
+                "edited" if getattr(message, "edit_date", None) else "message",
+            )
+    elif message and (getattr(message, "text", "") or "").startswith("/"):
+        command = message.text.split(maxsplit=1)[0].split("@", 1)[0][:32]
+        logger.info(
+            "\u0627\u0633\u062a\u0642\u0628\u0627\u0644 \u0623\u0645\u0631 \u062e\u0627\u0635 | \u0627\u0644\u0623\u0645\u0631=%s",
+            command,
         )
     return {"ok": True}
 
@@ -7633,86 +7667,29 @@ async def _send_checkpoint_document(bot, payload, name, caption):
             else float(seconds)
         )
         _BACKUP_SEND_AT = time.monotonic() + max(3.1, seconds)
+        logger.warning(
+            "\u0645\u0646\u0635\u0629 \u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645 \u0623\u062e\u0631\u062a \u0627\u0644\u0646\u0633\u062e\u0629 | \u0627\u0646\u062a\u0638\u0627\u0631_retry_after_s=%.1f",
+            float(seconds),
+        )
         raise  # Existing bounded backup job retries; no second upload worker.
     finally:
         _BACKUP_SEND_AT = max(_BACKUP_SEND_AT, time.monotonic() + 3.1)
 
 
 async def _checkpoint_payload(bot, snapshot, automatic, *, flat=False):
-    """Only automatic checkpoints use domain deltas. Explicit backups stay portable."""
-    tracker = _backup_tracking()
-    if not automatic or flat:
-        return state_files.encode(snapshot), {}, True
-    meta = snapshot["_state_meta"]
-    heads = copy.deepcopy(tracker.get("domain_heads", {}))
-    full = bool(
-        tracker.get("full_due")
-        or not heads
-        or tracker.get("last_success_lineage") != meta["lineage"]
-    )
-    result = {}
-    staged = tracker.setdefault("domain_staging", {})
-    for domain, state in state_files.split(snapshot).items():
-        previous = heads.get(domain) if not full else None
-        previous_state = None
-        if previous:
-            previous_state = await state_files.read_domain(
-                previous,
-                domain,
-                meta["lineage"],
-                lambda fid: _download_file_bytes(bot, fid),
-                cache=_DOMAIN_CACHE,
-            )
-        doc = state_files.document(domain, state, meta, previous, previous_state, full)
-        if doc is None:
-            result[domain] = previous
-            continue
-        raw = state_files.encode(doc)
-        sha = hashlib.sha256(raw).hexdigest()
-        pending = staged.get(domain, {})
-        if pending.get("sha256") == sha and pending.get("file_id"):
-            result[domain] = copy.deepcopy(pending)
-            continue
-        if pending and not pending.get("file_id"):
-            raise RuntimeError(
-                "Domain upload outcome uncertain; explicit full backup required"
-            )
-        reference = {
-            "sha256": sha,
-            "state_sha256": doc["state_sha256"],
-            "depth": doc["depth"],
-        }
-        staged[domain] = reference
-        if not save_state(sync=True):
-            raise RuntimeError("Domain upload intent not persisted")
-        try:
-            message = await _send_checkpoint_document(
-                bot,
-                raw,
-                f"puok-{domain}.json",
-                f"checkpoint-part|{domain}|{meta['lineage']}:{meta['revision']}",
-            )
-        except TelegramError as exc:
-            if not isinstance(exc, NetworkError) or isinstance(exc, BadRequest):
-                staged.pop(domain, None)
-            save_state(sync=True)
-            raise
-        reference["file_id"] = message.document.file_id
-        reference["message_id"] = message.message_id
-        staged[domain] = copy.deepcopy(reference)
-        if not save_state(sync=True):
-            raise RuntimeError("Domain upload reference not persisted")
-        result[domain] = reference
-        if len(_DOMAIN_CACHE) >= 4:
-            _DOMAIN_CACHE.clear()
-        _DOMAIN_CACHE[(reference["file_id"], sha)] = copy.deepcopy(state)
-    root = {"format": state_files.FORMAT, "_state_meta": meta, "domains": result}
-    return state_files.encode(root), result, full
+    """Upload one self-contained JSON checkpoint per confirmed state revision.
+
+    Restore continues to accept historical domain manifests. New checkpoints
+    are deliberately atomic single documents so a revision cannot fan out into
+    several Telegram uploads or be only partially represented remotely.
+    """
+    return state_files.encode(snapshot), {}, True
 
 
 async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
     """The sole manual/automatic upload path, with persistent deduplication."""
     global _LAST_BACKUP_RESULT
+    backup_started = time.perf_counter()
     if not TG_BACKUP_CHAT_ID:
         _LAST_BACKUP_RESULT = {"ok": False, "reason": "backup_group_unset"}
         return False
@@ -7804,7 +7781,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 me = await bot.get_me()
                 snap["_state_meta"]["bot_id"] = me.id
                 payload, domain_heads, full_checkpoint = await _checkpoint_payload(
-                    bot, snap, automatic, flat=reason == "protection"
+                    bot, snap, automatic, flat=True
                 )
                 caption = (
                     f"backup|{meta['captured_at']}|reason:{reason}"
@@ -7927,6 +7904,13 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                     _schedule_backup_failure(application)
                 return False
             _LAST_BACKUP_RESULT["dirty_after"] = _backup_tracking()["dirty"]
+            logger.info(
+                "\u062a\u0623\u0643\u064a\u062f \u0646\u0633\u062e\u0629 \u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645 | \u0627\u0644\u0633\u0628\u0628=%s | \u0627\u0644\u062d\u062c\u0645_bytes=%s | \u0627\u0644\u0645\u062f\u0629_ms=%.1f | \u062a\u063a\u064a\u064a\u0631\u0627\u062a_\u0645\u0639\u0644\u0642\u0629=%s",
+                reason,
+                sent["bytes"],
+                (time.perf_counter() - backup_started) * 1000,
+                _backup_tracking().get("dirty", True),
+            )
             if globals().get("protection"):
                 try:
                     protection.checkpoint_ack(bot, sent["lineage"], sent["revision"])
@@ -7940,7 +7924,9 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             return True
         except Exception as exc:
             logger.error(
-                "Telegram backup failed (%s); dirty state retained", type(exc).__name__
+                "\u0641\u0634\u0644 \u0627\u0644\u0646\u0633\u062e \u0625\u0644\u0649 Telegram | \u0627\u0644\u0633\u0628\u0628=%s | \u0627\u0644\u0645\u062f\u0629_ms=%.1f | \u0628\u0642\u064a\u062a \u0627\u0644\u062a\u063a\u064a\u064a\u0631\u0627\u062a \u0645\u0639\u0644\u0642\u0629",
+                type(exc).__name__,
+                (time.perf_counter() - backup_started) * 1000,
             )
             _LAST_BACKUP_RESULT["ok"] = False
             if reason != "automatic" and _STARTED:
