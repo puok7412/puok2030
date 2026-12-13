@@ -22,6 +22,7 @@ import telegram_state_files as state_files
 from bot_reports import BotReports
 from group_protection import GroupProtection, api_failure
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple, Set, Any
 from telegram.error import TelegramError
@@ -52,7 +53,7 @@ from telegram.ext import (
 # =============================
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s UTC - %(levelname)s - %(name)s - %(message)s",
+    format="%(asctime)s +03:00 | %(levelname)s | %(name)s | %(message)s",
     datefmt="%Y-%m-%dT%H:%M:%S",
     stream=sys.stdout,
 )
@@ -160,7 +161,11 @@ for _log_target in [
         if type(_old_filter).__name__ == "_SafeOperationalLog":
             _log_target.removeFilter(_old_filter)
     _log_target.addFilter(_SAFE_LOG_FILTER)
-logging.Formatter.converter = time.gmtime
+def _riyadh_log_time(timestamp):
+    return datetime.fromtimestamp(timestamp, ZoneInfo("Asia/Riyadh")).timetuple()
+
+
+logging.Formatter.converter = _riyadh_log_time
 for _library_log in ("telegram", "httpx", "httpcore", "apscheduler"):
     logging.getLogger(_library_log).setLevel(logging.WARNING)
 
@@ -288,8 +293,9 @@ except Exception:
 # مسار الحفظ (قابل للكتابة على Render)
 STATE_PATH = os.getenv("STATE_PATH", "/tmp/publisher_state.json")
 
-# مكان ظهور أزرار التفاعل للحملات: "prompt_only" أو "base_only" أو "both"
-REACTIONS_ATTACH_MODE = "both"
+# Voting controls are attached to the publication itself. Legacy prompt mappings
+# remain readable so old backups and historical message associations are safe.
+REACTIONS_ATTACH_MODE = "base_only"
 
 # باكِتات تستخدم مفاتيح tuple وتحتاج تحويلًا خاصًا وقت الحفظ/التحميل
 _TUPLEKEY_BUCKETS = {
@@ -1054,11 +1060,8 @@ async def _sync_single_keyboard(context, chat_id, message_id):
     if lock.locked():
         return
     async with lock:
-        targets = {
-            mid: REACTIONS_ATTACH_MODE in ("prompt_only", "both")
-            for mid in reaction_prompt_messages.get(key, [])
-        }
-        targets[message_id] = REACTIONS_ATTACH_MODE in ("base_only", "both")
+        targets = {mid: False for mid in reaction_prompt_messages.get(key, [])}
+        targets[message_id] = True
         before = copy.deepcopy(reactions_counters.get(key))
         for mid, attach in targets.items():
             try:
@@ -2682,36 +2685,6 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     msg = update.effective_message  # أكثر أماناً من update.message
     saved_type: Optional[str] = None
 
-    # --- حفظ نص الدعوة من لوحة التحكم (يُسمح حتى أثناء الصيانة) ---
-    state = panel_state.get(user_id)
-    if state == PANEL_WAIT_REACTION_PROMPT and msg and msg.text is not None:
-        if not await _can_use_admin_panel(context.bot, user_id):
-            panel_state.pop(user_id, None)
-            await msg.reply_text("🔒 تعديل الإعدادات متاح لمالك البوت فقط.")
-            return
-        txt = msg.text.strip()
-        if txt:
-            if not await _commit_admin_change(
-                context,
-                msg,
-                global_settings,
-                actor_id=user_id,
-                reaction_prompt_text=txt,
-            ):
-                return
-            panel_state.pop(user_id, None)
-            save_state()
-            try:
-                await msg.reply_text("💾 تم حفظ نص الدعوة للتفاعلات.")
-            except Exception:
-                pass
-        else:
-            try:
-                await msg.reply_text("⛔ النص فارغ. أرسل نصًا صحيحًا.")
-            except Exception:
-                pass
-        return
-
     # --- سلوك ok / ok25s في الخاص (لهما هاندلرات مخصصة) ---
     if msg and msg.text:
         raw = msg.text.strip().lower()
@@ -3676,8 +3649,16 @@ async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # A campaign voter can change from ANY destination. Move the existing
     # attributed selection in its original per-chat ledger, never duplicate it.
     locals_before = {}
+    user_key = str(query.from_user.id)
+    thank_voter_once = False
     try:
         changed = poll_options.select(primary, query.from_user.id, action)
+        thanks_sent = primary.get("thanks_sent", {})
+        thank_voter_once = bool(changed) and user_key not in thanks_sent
+        if thank_voter_once:
+            # Persist the send intent with the vote before calling Telegram so
+            # a repeated callback or restart cannot duplicate the message.
+            primary.setdefault("thanks_sent", {})[user_key] = True
         if changed and campaign_id is not None:
             for (camp, cid), base in list(campaign_base_msg.items()):
                 if camp != campaign_id:
@@ -3700,7 +3681,7 @@ async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     key, {"like": 0, "dislike": 0, "voters": {}}
                 )
                 poll_options.select(local, query.from_user.id, action)
-        if (changed or prompt_added) and not save_state(sync=True):
+        if (changed or prompt_added or thank_voter_once) and not save_state(sync=True):
             raise ValueError("Local checkpoint failed")
     except (ValueError, KeyError, TypeError):
         primary.clear()
@@ -3730,11 +3711,52 @@ async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _sync_campaign_keyboards(context, campaign_id)
     else:
         await _sync_single_keyboard(context, chat_id, message_id)
-    # Results live in the existing message. No per-vote group messages/jobs.
+    if thank_voter_once:
+        try:
+            user = query.from_user
+            mention = getattr(user, "mention_html", None)
+            name = (
+                mention()
+                if callable(mention)
+                else html.escape(getattr(user, "full_name", "صديقنا"))
+            )
+            option = config["options"][poll_options.KEYS.index(action)]
+            reaction = option.get("emoji") or option.get("text") or action
+            thank = await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"🙏 شكرًا {name} على تفاعلك {html.escape(str(reaction))}!",
+                # For campaign repetitions, quote the canonical original post
+                # in this destination, not the repeated copy that carried the
+                # button. Individual polls resolve to their own post above.
+                reply_to_message_id=message_id,
+                parse_mode="HTML",
+            )
+            queue = getattr(context.application, "job_queue", None)
+            if queue is not None:
+                queue.run_once(
+                    _delete_vote_thank,
+                    when=60,
+                    data={"chat_id": chat_id, "message_id": thank.message_id},
+                    name=f"vote_thanks_{chat_id}_{thank.message_id}",
+                    job_kwargs={"misfire_grace_time": 300},
+                )
+        except TelegramError:
+            logger.info("تعذر إرسال رسالة شكر التصويت؛ تم حفظ الصوت دون تكرار المحاولة")
+
+
+async def _delete_vote_thank(context):
+    job = getattr(context, "job", None)
+    data = getattr(job, "data", None) or {}
+    try:
+        await context.bot.delete_message(
+            chat_id=data["chat_id"], message_id=data["message_id"]
+        )
+    except TelegramError:
+        logger.debug("تعذر حذف رسالة شكر التصويت بعد انتهاء مدتها")
 
 
 async def _sync_campaign_keyboards(context, campaign_id):
-    """One aggregate and one paced transport for originals, repeats and prompts."""
+    """Pace synchronization; voting stays on publications, never legacy prompts."""
     _DIRTY_CAMPAIGNS.add(campaign_id)
     lock = _CAMPAIGN_SYNC_LOCKS.setdefault(campaign_id, asyncio.Lock())
     if lock.locked():
@@ -3754,15 +3776,8 @@ async def _sync_campaign_keyboards(context, campaign_id):
             }
             bases.update(originals)
             prompts = set(campaign_prompt_msgs.get(campaign_id, []))
-            targets = {
-                pair: REACTIONS_ATTACH_MODE in ("base_only", "both") for pair in bases
-            }
-            targets.update(
-                {
-                    pair: REACTIONS_ATTACH_MODE in ("prompt_only", "both")
-                    for pair in prompts
-                }
-            )
+            targets = {pair: False for pair in prompts}
+            targets.update({pair: True for pair in bases})
             for cid, mid in sorted(
                 targets, key=lambda pair: (pair not in originals, pair[1], pair[0])
             ):
@@ -4125,64 +4140,11 @@ async def send_post_one_chat(
 
     if sess.campaign_id is None and sess.poll is not None:
         rec.setdefault("poll", copy.deepcopy(sess.poll))
-    kb = _voting_keyboard(chat_id, base_id_for_buttons, sess.campaign_id)
+    # Voting controls stay attached to the publication itself.
+    # Do not create a separate prompt message: the sole voting keyboard belongs
+    # directly on the original publication (including repeats and schedules).
+    attach_to_base = True
 
-    # === أين نضع الأزرار؟ حسب الوضع المختار
-    mode = globals().get("REACTIONS_ATTACH_MODE", "prompt_only")
-    attach_to_prompt = mode in ("prompt_only", "both")
-    attach_to_base = mode in ("base_only", "both")
-
-    # Keep prompts associated after unchanged/transient edit responses.
-    ensure_prompt = attach_to_prompt
-    if attach_to_prompt and sess.campaign_id is not None and is_rebroadcast:
-        existing = [
-            (cid, mid)
-            for cid, mid in campaign_prompt_msgs.get(sess.campaign_id, [])
-            if cid == chat_id
-        ]
-        valid_prompt = False
-        for cid, mid in existing:
-            try:
-                valid_prompt = (
-                    await _edit_voting_keyboard(
-                        context.bot,
-                        cid,
-                        mid,
-                        lambda: _voting_keyboard(
-                            chat_id, base_id_for_buttons, sess.campaign_id
-                        ),
-                    )
-                    or (cid, mid) not in _UNAVAILABLE_KEYBOARDS
-                )
-            except BadRequest as exc:
-                if "message to edit not found" not in str(exc).lower():
-                    valid_prompt = True
-            except TelegramError:
-                valid_prompt = True
-        ensure_prompt = not valid_prompt
-    if ensure_prompt:
-        try:
-            prompt_msg = await _send_with_retry(
-                context.bot.send_message,
-                chat_id=chat_id,
-                text=reaction_prompt,
-                reply_markup=kb,
-            )
-            if sess.campaign_id is not None:
-                message_to_campaign[(chat_id, base_id_for_buttons)] = sess.campaign_id
-                message_to_campaign[(chat_id, prompt_msg.message_id)] = sess.campaign_id
-                pairs = campaign_prompt_msgs.setdefault(sess.campaign_id, [])
-                if (chat_id, prompt_msg.message_id) not in pairs:
-                    pairs.append((chat_id, prompt_msg.message_id))
-            else:
-                reaction_prompt_messages.setdefault(
-                    (chat_id, base_id_for_buttons), []
-                ).append(prompt_msg.message_id)
-            save_state(sync=True)
-        except TelegramError:
-            logger.warning(
-                "Post sent but reaction prompt failed for %s", chat_id, exc_info=True
-            )
     if attach_to_base:
         try:
             await _edit_voting_keyboard(
@@ -6656,11 +6618,6 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                     callback_data="panel:react_toggle",
                 )
             ],
-            [
-                InlineKeyboardButton(
-                    "✏️ تعديل نص الدعوة", callback_data="panel:reactions:edit"
-                )
-            ],
             [InlineKeyboardButton("⬅️ رجوع", callback_data="panel:back")],
         ]
         try:
@@ -6694,11 +6651,6 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                     callback_data="panel:react_toggle",
                 )
             ],
-            [
-                InlineKeyboardButton(
-                    "✏️ تعديل نص الدعوة", callback_data="panel:reactions:edit"
-                )
-            ],
             [InlineKeyboardButton("⬅️ رجوع", callback_data="panel:back")],
         ]
         try:
@@ -6707,17 +6659,6 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 f"✅ تم {'تشغيل' if now else 'إيقاف'} التفاعلات.\n\n👍 الحالة: *{'مفعّلة' if on else 'معطّلة'}*",
                 reply_markup=InlineKeyboardMarkup(rows),
                 parse_mode="Markdown",
-            )
-        except Exception:
-            pass
-        return
-
-    if data == "panel:reactions:edit":
-        panel_state[user_id] = PANEL_WAIT_REACTION_PROMPT
-        save_state()
-        try:
-            await context.bot.send_message(
-                chat_id=user_id, text="أرسل الآن نص دعوة التفاعل الجديد."
             )
         except Exception:
             pass
@@ -7836,7 +7777,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                     )
                 )
             except TelegramError:
-                logger.warning("Backup uploaded; pin update failed")
+                logger.warning("?? ??? ??????? ??? ???? ????? ?????? ?? ????????")
             description = _backup_description(
                 getattr(chat, "description", ""),
                 sent["file_id"],
@@ -7916,7 +7857,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                     protection.checkpoint_ack(bot, sent["lineage"], sent["revision"])
                 except Exception as exc:
                     logger.warning(
-                        "Protection checkpoint display refresh failed (%s)",
+                        "???? ????? ???? ??? ??????? (%s)",
                         type(exc).__name__,
                     )
             if _STARTED:
@@ -7933,7 +7874,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 try:
                     _schedule_backup_failure(application)
                 except Exception:
-                    logger.error("Backup retry could not be durably scheduled")
+                    logger.error("???? ????? ????? ?????? ????? ?????????")
             return False
 
 
@@ -8087,7 +8028,7 @@ async def restore_state_from_tg(bot) -> bool:
         chat = await bot.get_chat(TG_BACKUP_CHAT_ID)
     except TelegramError:
         _LAST_RESTORE_RESULT = {"status": "unavailable"}
-        logger.warning("Telegram backup references unavailable; no state replaced")
+        logger.warning("\u062a\u0639\u0630\u0631 \u0627\u0644\u0648\u0635\u0648\u0644 \u0625\u0644\u0649 \u0645\u0631\u0627\u062c\u0639 \u0627\u0644\u0646\u0633\u062e \u0627\u0644\u0627\u062d\u062a\u064a\u0627\u0637\u064a \u0641\u064a \u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645\u061b \u0644\u0645 \u064a\u062a\u0645 \u0627\u0633\u062a\u0628\u062f\u0627\u0644 \u0627\u0644\u062d\u0627\u0644\u0629")
         return False
     references = []
     pinned = getattr(chat, "pinned_message", None)
@@ -8273,7 +8214,7 @@ async def restore_state_from_tg(bot) -> bool:
         "legacy": not bool(meta),
         "legacy_missing_buckets": _STATE_META.get("legacy_missing_buckets", []),
     }
-    logger.info("Telegram backup recovered and persisted; original document retained")
+    logger.info("\u062a\u0645 \u0627\u0633\u062a\u0639\u0627\u062f\u0629 \u0627\u0644\u062d\u0627\u0644\u0629 \u0645\u0646 \u0646\u0633\u062e\u0629 \u0627\u0644\u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645 \u0628\u0646\u062c\u0627\u062d")
     return True
 
 

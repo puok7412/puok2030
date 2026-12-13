@@ -223,6 +223,13 @@ CATEGORIES = {
 }
 _AR = str.maketrans("أإآٱىؤئةکیکل", "اااايويهكيكل")
 _HOMO = str.maketrans("аАеЕоОсСрРхХіІ", "aaeeooccppxxii")
+_HOMO_EXTRA = str.maketrans({
+    "у": "y", "У": "y", "к": "k", "К": "k", "м": "m", "М": "m",
+    "т": "t", "Т": "t", "в": "b", "В": "b", "Α": "a", "α": "a",
+    "Β": "b", "β": "b", "Ε": "e", "ε": "e", "Ι": "i", "ι": "i",
+    "Κ": "k", "κ": "k", "Μ": "m", "μ": "m", "Ν": "n", "ν": "n",
+    "Ο": "o", "ο": "o", "Τ": "t", "τ": "t", "Χ": "x", "χ": "x",
+})
 _DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 _ARABIZI = dict(zip("2356789", "ءعخطحقص"))
 _MIXED = str.maketrans("aieobtmhksrdnfly", "اييوبتمهكسردنفلي")
@@ -234,6 +241,7 @@ def normalized(text):
         unicodedata.normalize("NFKC", text[:8192])
         .translate(_AR)
         .translate(_HOMO)
+        .translate(_HOMO_EXTRA)
         .translate(_DIGITS)
         .lower()
     )
@@ -257,6 +265,63 @@ def normalized(text):
 
 def dense(text):
     return re.sub(r"(.)\1+", r"\1", normalized(text).replace(" ", ""))
+
+
+@lru_cache(maxsize=4096)
+def campaign_signature(text):
+    """Short-lived review-clustering key; never an independent block rule."""
+    value = re.sub(r"\d+", " ", normalized(text))
+    tokens = []
+    singleton_run = ""
+    for token in value.split():
+        if len(token) == 1 and token.isascii() and token.isalpha():
+            singleton_run += token
+            continue
+        if singleton_run:
+            tokens.append(singleton_run)
+            singleton_run = ""
+        if len(token) > 1:
+            tokens.append(token)
+    if singleton_run:
+        tokens.append(singleton_run)
+    value = " ".join(tokens)
+    if len(value) < 5 or len(tokens) < 2:
+        return ""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def coded_ad_pattern(text):
+    """Weak multilingual promotion cue; requires a repeated campaign too."""
+    value = normalized(text)
+    has_amount = bool(re.search(r"\d", text)) and bool(
+        re.search(r"(?:\d\s*[kK]|[$€£¥]|\b(?:usd|sar|aed)\b)", text, re.I)
+        or "\u4ec5\u9700" in value
+        or "\u53ea\u9700" in value
+    )
+    has_offer = any(
+        marker in value
+        for marker in (
+            "\u4ec5\u9700", "\u53ea\u9700", "\u9650\u65f6", "\u4f18\u60e0",
+            "only", "offer", "sale", "deal", "limited", "\u0644\u0644\u0628\u064a\u0639",
+            "\u0639\u0631\u0636", "\u0628\u0633\u0639\u0631", "\u062e\u0635\u0645",
+        )
+    )
+    has_contact = bool(re.search(r"(?<!\w)(?:pm|dm)(?!\w)", value)) or any(
+        marker in value
+        for marker in (
+            "\u79c1\u804a", "\u8054\u7cfb", "\u062e\u0627\u0635", "\u0631\u0627\u0633\u0644",
+        )
+    )
+    if not (has_amount and has_offer and has_contact):
+        return False
+    # Prices and part numbers are common in automotive groups.
+    words = set(value.split())
+    automotive = words & {
+        "car", "cars", "part", "parts", "spare", "spares", "brake", "brakes",
+        "engine", "toyota", "honda", "nissan", "\u0642\u0637\u0639", "\u063a\u064a\u0627\u0631",
+        "\u0633\u064a\u0627\u0631\u0629", "\u0635\u064a\u0627\u0646\u0629", "\u0641\u0631\u0627\u0645\u0644",
+    }
+    return not (automotive or "cars" in features(text).get("signals", ()))
 
 
 COMPILED = {
@@ -287,6 +352,83 @@ def features(text):
         if name != "question"
         if any(phrase in compacted for phrase in phrases)
     }
+    # Context phrase expansion targets unseen phrasings, but each cue remains
+    # non-punitive by itself. Categories below still require multiple related
+    # signals; only repeated, independently approved contexts can confirm.
+    contextual_phrases = {
+        "money": (
+            "\u062f\u062e\u0644 \u064a\u0648\u0645\u064a",
+            "\u062f\u062e\u0644 \u0625\u0636\u0627\u0641\u064a",
+            "\u0639\u0627\u0626\u062f \u064a\u0648\u0645\u064a",
+            "\u0631\u0627\u062a\u0628 \u062b\u0627\u0628\u062a",
+            "\u0641\u0644\u0648\u0633",
+        ),
+        "effortless": (
+            "\u0645\u0646 \u0627\u0644\u0628\u064a\u062a",
+            "\u0645\u0646 \u0627\u0644\u062c\u0648\u0627\u0644",
+            "\u0645\u0646 \u062c\u0648\u0627\u0644\u0643",
+            "\u0628\u062f\u0648\u0646 \u062e\u0628\u0631\u0629",
+            "\u0648\u0623\u0646\u062a \u062c\u0627\u0644\u0633",
+            "\u0648\u0623\u0646\u062a \u0645\u0631\u062a\u0627\u062d",
+        ),
+        "guarantee": (
+            "\u0631\u0628\u062d \u0645\u0636\u0645\u0648\u0646",
+            "\u0623\u0631\u0628\u0627\u062d \u0645\u0636\u0645\u0648\u0646\u0629",
+            "\u0639\u0627\u0626\u062f \u0645\u0636\u0645\u0648\u0646",
+            "\u0628\u062f\u0648\u0646 \u0645\u062e\u0627\u0637\u0631\u0629",
+            "\u0623\u0631\u0628\u0627\u062d \u064a\u0648\u0645\u064a\u0629",
+        ),
+        "offer": (
+            "\u0648\u0638\u064a\u0641\u0629 \u0645\u0646 \u0627\u0644\u0628\u064a\u062a",
+            "\u0641\u0631\u0635\u0629 \u0627\u0633\u062a\u062b\u0645\u0627\u0631",
+            "\u0623\u0648\u0641\u0631 \u0644\u0643",
+            "\u0623\u0637\u0644\u0639 \u0644\u0643",
+            "\u0623\u0633\u062a\u062e\u0631\u062c \u0644\u0643",
+            "\u0623\u0633\u0648\u064a \u0644\u0643",
+        ),
+        "contact": (
+            "\u0639\u0644\u0649 \u0627\u0644\u062e\u0627\u0635",
+            "\u062e\u0627\u0635 \u0644\u0644\u062a\u0648\u0627\u0635\u0644",
+            "\u0643\u0644\u0645\u0646\u064a \u062e\u0627\u0635",
+            "\u0631\u0627\u0633\u0644\u0646\u064a \u062e\u0627\u0635",
+            "\u0627\u0631\u0633\u0644 \u0644\u064a \u062e\u0627\u0635",
+            "\u062a\u0648\u0627\u0635\u0644 \u062e\u0627\u0635",
+            "\u0648\u0627\u062a\u0633\u0627\u0628 \u062e\u0627\u0635",
+        ),
+        "document": (
+            "\u062a\u0642\u0631\u064a\u0631 \u0645\u0631\u0636\u064a",
+            "\u062a\u0642\u0631\u064a\u0631 \u0637\u0628\u064a",
+            "\u0625\u062c\u0627\u0632\u0629 \u0645\u0631\u0636\u064a\u0629",
+            "\u0633\u0643\u0644\u064a\u0641",
+            "\u0639\u0630\u0631 \u0637\u0628\u064a",
+            "\u0634\u0647\u0627\u062f\u0629 \u0645\u0631\u0636\u064a\u0629",
+        ),
+        "bypass": (
+            "\u0628\u062f\u0648\u0646 \u0643\u0634\u0641",
+            "\u0628\u062f\u0648\u0646 \u0645\u0631\u0627\u062c\u0639\u0629",
+            "\u0628\u062f\u0648\u0646 \u062d\u0636\u0648\u0631",
+            "\u0628\u062f\u0648\u0646 \u0641\u062d\u0635",
+        ),
+    }
+    for name, phrases in contextual_phrases.items():
+        if any(
+            re.search(r"(?<!\w)" + re.escape(normalized(phrase)) + r"(?!\w)", cleaned)
+            for phrase in phrases
+        ):
+            signals.add(name)
+    solicitation_phrases = (
+        "\u0627\u0631\u0633\u0644 \u0635\u0648\u0631\u0643 \u062e\u0627\u0635",
+        "\u0635\u0648\u0631 \u062c\u0631\u064a\u0626\u0629",
+        "\u0645\u0642\u0627\u0637\u0639 \u062e\u0627\u0635\u0629",
+        "\u0639\u0644\u0627\u0642\u0629 \u062c\u0646\u0633\u064a\u0629",
+        "\u062a\u0639\u0627\u0631\u0641 \u062c\u0646\u0633\u064a",
+    )
+    sexual_solicitation = any(
+        re.search(r"(?<!\w)" + re.escape(normalized(phrase)) + r"(?!\w)", cleaned)
+        for phrase in solicitation_phrases
+    )
+    if sexual_solicitation:
+        signals.update(("sexual", "sexual_solicitation", "contact"))
     if any(
         re.search(r"(?<!\w)" + re.escape(normalized(phrase)) + r"(?!\w)", cleaned)
         for phrase in REFERENCE["question"]
@@ -343,6 +485,8 @@ def features(text):
         ("sexual" in signals and bool(signals & {"body", "offer", "sexual_symbols"}))
         or ("body" in signals and "sexual_symbols" in signals)
     ):
+        categories.add("sexual")
+    if sexual_solicitation and contact:
         categories.add("sexual")
     if (
         "secret" in signals

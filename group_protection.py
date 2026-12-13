@@ -1,7 +1,8 @@
-"""Isolated, opt-in moderation. Never opens URLs, downloads or executes media.
+"""Isolated, opt-in moderation. Never opens URLs or executes attachments.
 
 Only an exact, substantial approved example plus corroborating context can be
-confirmed. Similarity, repetition and general phrases are review signals only.
+confirmed. Bounded local media downloads are temporary; similarity, repetition
+and general phrases are review signals only.
 State lives inside the bot's existing global_settings/Telegram checkpoint.
 """
 
@@ -11,11 +12,13 @@ import html
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+import os
 import time
 import unicodedata
 import re
 from functools import lru_cache
 import adaptive_protection as adaptive
+import media_analysis
 
 
 PERMISSIONS = (
@@ -56,6 +59,7 @@ HUMAN_LABELS = {
     "restricted_deleted": "تأكد الحذف وتقييد الإرسال",
     "restricted": "تأكد تقييد الإرسال",
     "restricted_delete_unconfirmed": "تأكد التقييد ولم يتأكد الحذف",
+    "deleted_restriction_unavailable": "\u062d\u0630\u0641\u062a \u0627\u0644\u0631\u0633\u0627\u0644\u0629\u060c \u0648\u062a\u0639\u0630\u0631 \u062a\u0642\u064a\u064a\u062f \u0627\u0644\u062d\u0633\u0627\u0628 \u0644\u0639\u062f\u0645 \u062a\u0623\u0643\u062f \u0635\u0644\u0627\u062d\u064a\u0627\u062a\u0647 \u0627\u0644\u0633\u0627\u0628\u0642\u0629",
     "deleted_existing_restriction": "تأكد الحذف مع إبقاء القيد السابق",
     "action_uncertain": "نتيجة الإجراء غير مؤكدة",
     "missing_bot_rights": "صلاحيات البوت غير كافية",
@@ -96,7 +100,7 @@ def human(value):
 
 
 def api_failure(exc):
-    # Fixed diagnostic codes, never Telegram's potentially sensitive raw body.
+    # Stable internal reason code; never return an arbitrary exception body.
     text = str(exc).lower()
     for fragment, code in (
         ("blocked by", "recipient_blocked_bot"),
@@ -109,6 +113,17 @@ def api_failure(exc):
         if fragment in text:
             return code
     return type(exc).__name__
+
+
+def api_diagnostic(exc):
+    """Sanitized bounded Telegram response for operational logs only."""
+    raw = str(exc)[:512]
+    raw = re.sub(r"https?://\S+", "[url]", raw, flags=re.I)
+    raw = re.sub(r"/bot\d+:[A-Za-z0-9_-]+", "/bot[redacted]", raw, flags=re.I)
+    raw = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b", "[redacted]", raw)
+    raw = re.sub(r"(?<!\d)-?\d{7,}(?!\d)", "[id]", raw)
+    raw = " ".join("".join(ch for ch in raw if ch.isprintable()).split())[:180]
+    return f"{api_failure(exc)} | telegram_response={raw}" if raw else api_failure(exc)
 
 
 def normalize(text):
@@ -220,9 +235,22 @@ def content(message):
         item = getattr(message, kind, None)
         if isinstance(item, (list, tuple)):
             item = item[-1] if item else None
+        if kind == "sticker" and not text:
+            text = str(getattr(item, "emoji", None) or "")[:32]
         unique = getattr(item, "file_unique_id", None)
         if unique:
             attachments.append(f"{kind}:{unique}")
+    # Bot API exposes a forwarded story as a reference, not its underlying
+    # media. Keep a non-reversible reference fingerprint; do not imply OCR or
+    # story-body access when the API has not supplied that content.
+    story = getattr(message, "story", None)
+    story_chat = getattr(story, "chat", None) if story else None
+    story_id = getattr(story, "id", None) if story else None
+    if story_chat is not None and story_id is not None:
+        story_key = hashlib.sha256(
+            f"{getattr(story_chat, 'id', '')}:{story_id}".encode()
+        ).hexdigest()
+        attachments.append(f"story_ref:{story_key}")
     normalized = compact(text)
     fingerprint = hashlib.sha256(
         (normalized + "|" + "|".join(attachments)).encode()
@@ -266,7 +294,8 @@ class Verdict:
 
 def classify(sample, models, chat_id, repeated=False, knowledge=None):
     knowledge = knowledge or {}
-    profile = adaptive.features(sample["text"])
+    analysis_text = sample.get("analysis_text") or sample.get("text", "")
+    profile = adaptive.features(analysis_text)
     entries = knowledge.get("entries", {})
     positive = adaptive.positive_match(sample, profile, entries)
     if profile["protected"]:
@@ -316,7 +345,7 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
             f"corroborated learned {category} context",
             model_key if model_key in models else "",
         )
-    flags = indicators(sample["text"])
+    flags = indicators(analysis_text)
     advertising = "cars" not in flags and (
         ("income" in flags and ("contact" in flags or bool(sample.get("links"))))
         or ("medical" in flags and bool({"sale", "contact"} & flags))
@@ -329,7 +358,7 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
         or {"deception", "contact"} <= flags
     )
     model_match = False
-    words = set(sample.get("terms") or normalize(sample["text"]).split())
+    words = set(sample.get("terms") or normalize(analysis_text).split())
     for key, model in list(models.items())[:MAX_MODELS]:
         learned = model.get("exact_chats", {}).get(str(chat_id), {})
         if (
@@ -367,10 +396,10 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
             bool(model.get("attachments"))
             and model["attachments"] == sample["attachments"]
         )
-        substantial = (
-            len(model.get("normalized", "")) >= 32
-            and len(normalize(model.get("text", "")).split()) >= 6
-        )
+        model_text = model.get("analysis_text") or model.get("text", "")
+        substantial = len(model.get("normalized", "")) >= 32 and len(
+            normalize(model_text).split()
+        ) >= 6
         identical_links = model.get("links", []) == sample.get("links", [])
         if (
             exact
@@ -386,6 +415,15 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
                     key,
                 )
         if exact or media:
+            model_match = True
+        sample_visuals = sample.get("visual_hashes", ())
+        model_visuals = model.get("visual_hashes", ())
+        if sample_visuals and model_visuals and any(
+            media_analysis.visual_distance(left, right) <= 6
+            for left in sample_visuals
+            for right in model_visuals
+        ):
+            # Approximate image resemblance may request review only.
             model_match = True
         # Bounded token overlap is a REVIEW signal only, never a confidence score
         # or a basis for deletion. Do not expand examples into independent words.
@@ -428,8 +466,16 @@ class GroupProtection:
         self.generation = 0
         self.queue = asyncio.Queue(maxsize=128)
         self.worker = None
+        # Media is deliberately isolated from the fast text queue. One worker,
+        # bounded queue and strict byte/pixel/time limits keep the 512 MB tier safe.
+        self.media_queue = asyncio.Queue(maxsize=32)
+        self.media_worker = None
         self.seen = OrderedDict()
         self.fingerprints = OrderedDict()
+        # Ten-minute, in-memory campaign cluster: hashes and actor/chat IDs
+        # only. It is not persisted, backed up, or used as an enforcement rule.
+        self.campaign_patterns = OrderedDict()
+        self.safe_diagnostics = {}
         self.pending = {}  # Per-admin short-lived confirmations; never persisted.
         self.lock = asyncio.Lock()
         self.next_api_at = 0.0
@@ -721,7 +767,7 @@ class GroupProtection:
             if len(entries) >= 1000 or issued >= 20:
                 return False
             analysis_text = "\n".join(sample.get("context", [])) or sample.get(
-                "text", ""
+                "analysis_text", sample.get("text", "")
             )
             profile = adaptive.features(analysis_text)
             categories = profile["categories"]
@@ -847,24 +893,47 @@ class GroupProtection:
             self.h["known_chats_admins"].setdefault(cid, {})[actor.id] = str(name)[:80]
 
     def trace(self, stage, cid, mid=0, **fields):
-        # Only fixed operational labels/IDs; never samples, URLs or private text.
+        # Bounded operational diagnostics only: no message bodies, usernames or URLs.
         labels = {
-            "decision": "قرار حماية",
-            "action": "تنفيذ إجراء",
-            "notification": "إشعار مراجعة",
-            "notification_summary": "ملخص الإشعارات",
-            "analysis": "تحليل رسالة",
-            "intake": "استقبال رسالة",
+            "decision": "\u0642\u0631\u0627\u0631 \u0627\u0644\u062d\u0645\u0627\u064a\u0629",
+            "action": "\u062a\u0646\u0641\u064a\u0630 \u0625\u062c\u0631\u0627\u0621",
+            "notification": "\u0625\u0634\u0639\u0627\u0631 \u0645\u0631\u0627\u062c\u0639\u0629",
+            "notification_summary": "\u0645\u0644\u062e\u0635 \u0627\u0644\u0625\u0634\u0639\u0627\u0631\u0627\u062a",
+            "analysis": "\u062a\u062d\u0644\u064a\u0644 \u0631\u0633\u0627\u0644\u0629",
+            "classification": "\u062a\u0635\u0646\u064a\u0641 \u0631\u0633\u0627\u0644\u0629",
+            "intake": "\u0627\u0633\u062a\u0642\u0628\u0627\u0644 \u0631\u0633\u0627\u0644\u0629",
+            "permissions_unavailable": "\u062a\u0639\u0630\u0631 \u0642\u0631\u0627\u0621\u0629 \u0627\u0644\u0635\u0644\u0627\u062d\u064a\u0627\u062a",
         }
         self.h["logger"].info(
-            "protection_%s | %s | المجموعة=%s | رسالة=%s | الوضع=%s | %s",
+            "\u062d\u0645\u0627\u064a\u0629_%s | %s | \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0629=%s | \u0627\u0644\u0631\u0633\u0627\u0644\u0629=%s | \u0627\u0644\u0648\u0636\u0639=%s | %s",
             stage,
-            labels.get(stage, "حدث حماية"),
+            labels.get(stage, "\u062d\u062f\u062b \u062d\u0645\u0627\u064a\u0629"),
             cid,
             mid,
             self.mode(cid),
             " ".join(f"{key}={value}" for key, value in fields.items()),
         )
+
+    def diagnose_safe(self, cid, mid, sample):
+        """Optional rate-limited explanation for messages classified safe."""
+        if os.getenv("PROTECTION_DIAGNOSTICS", "0") != "1":
+            return
+        profile = adaptive.features(sample.get("text", ""))
+        now = time.monotonic()
+        item = self.safe_diagnostics.setdefault(
+            cid, {"count": 0, "signals": set(), "last": now}
+        )
+        item["count"] += 1
+        item["signals"].update(profile.get("signals", ()))
+        if item["count"] >= 100 or now - item["last"] >= 60:
+            self.h["logger"].info(
+                "حماية_تجاوز_آمن | المجموعة=%s | حتى_رسالة=%s | عدد=%s | مؤشرات=%s | السبب=لا_توجد_قرائن_سياقية_مركبة",
+                cid,
+                mid,
+                item["count"],
+                ",".join(sorted(item["signals"])[:12]) or "none",
+            )
+            item.update(count=0, signals=set(), last=now)
 
     def cleanup_enabled(self, cid):
         state = self.state()
@@ -1056,6 +1125,36 @@ class GroupProtection:
         self._schedule_security_expiry()
         while len(self.sources) > SECURITY_INDEX_LIMIT:
             self.sources.popitem(last=False)
+
+    def observe_coded_campaign(self, sample, cid, uid, sender_id=None):
+        if not adaptive.coded_ad_pattern(sample.get("text", "")):
+            return False
+        signature = adaptive.campaign_signature(sample.get("text", ""))
+        if not signature:
+            return False
+        now = time.monotonic()
+        identity = f"user:{uid}" if uid else f"sender:{sender_id or 0}"
+        record = self.campaign_patterns.get(signature)
+        if not record or now - record["first"] > 600:
+            record = {"first": now, "count": 0, "actors": set(), "chats": set(), "per_actor": {}}
+        record["count"] += 1
+        if identity in record["actors"] or len(record["actors"]) < 32:
+            record["actors"].add(identity)
+            record["per_actor"][identity] = record["per_actor"].get(identity, 0) + 1
+        if cid in record["chats"] or len(record["chats"]) < 64:
+            record["chats"].add(cid)
+        self.campaign_patterns[signature] = record
+        self.campaign_patterns.move_to_end(signature)
+        while self.campaign_patterns and (
+            len(self.campaign_patterns) > 2048
+            or now - next(iter(self.campaign_patterns.values()))["first"] > 600
+        ):
+            self.campaign_patterns.popitem(last=False)
+        same_actor_repeat = any(value >= 3 for value in record["per_actor"].values())
+        cross_actor_repeat = len(record["actors"]) >= 3 or (
+            len(record["chats"]) >= 2 and len(record["actors"]) >= 2
+        )
+        return same_actor_repeat or cross_actor_repeat
 
     def _unindex_security_record(self, key, record):
         sample = record.get("sample", {})
@@ -1607,10 +1706,31 @@ class GroupProtection:
                 incident["status"] = "source_capture_required"
                 return False
             if decision == "violation" and incident.get("user_id"):
-                target = await bot.get_chat_member(cid, incident["user_id"])
-                if target.status not in ("member", "restricted") or self.h[
-                    "_is_bot_owner"
-                ](incident["user_id"]):
+                try:
+                    target = await bot.get_chat_member(cid, incident["user_id"])
+                except Exception as exc:
+                    target = None
+                    incident["target_member_lookup_error"] = api_failure(exc)
+                    incident["target_member_lookup_diagnostic"] = api_diagnostic(exc)
+                    self.trace(
+                        "permissions_unavailable",
+                        cid,
+                        incident["message_id"],
+                        source="get_chat_member_target",
+                        reason=incident["target_member_lookup_diagnostic"],
+                    )
+                if self.h["_is_bot_owner"](incident["user_id"]) or (
+                    target
+                    and target.status in ("creator", "administrator", "owner")
+                ):
+                    incident["status"] = "protected_account_no_action"
+                    return False
+                if target and target.status not in (
+                    "member",
+                    "restricted",
+                    "left",
+                    "kicked",
+                ):
                     incident["status"] = "protected_account_no_action"
                     return False
             if (
@@ -1772,7 +1892,7 @@ class GroupProtection:
                     + (": تأكد" if results[name] is True else ": لم ينفذ أو لم يتأكد")
                 )
         return (
-            f"{prefix}🛡️ نتيجة البلاغ\nالمجموعة: {self.group_title(incident.get('chat_id'))}\nالقرار: {human(incident.get('decision', 'pending'))} · المشرف: {self.actor_name(incident.get('actor_id'))}\n"
+            f"⚠️ OK | إجراء غير مكتمل\n{prefix}المجموعة: {self.group_title(incident.get('chat_id'))}\nالقرار: {human(incident.get('decision', 'pending'))} · المشرف: {self.actor_name(incident.get('actor_id'))}\n"
             + descriptions.get(status, f"لم يُؤكد اكتمال الإجراء؛ {human(status)}.")
             + corrected
             + ("\n" + "\n".join(details) if details else "")
@@ -1788,7 +1908,7 @@ class GroupProtection:
         iid, cid = request["id"], request["chat_id"]
         group = html.escape(self.group_title(cid))
         token = request["proof"][:10]
-        divider = "━━━━━━━━━━━━━━"
+        divider = ""
         if request.get("decision"):
             actor = html.escape(
                 request.get("actor_name") or self.actor_name(request.get("actor_id"))
@@ -1801,7 +1921,7 @@ class GroupProtection:
                 results = {"delete": True, "restrict": True}
             if request["decision"] == "safe":
                 lines = [
-                    "<b>🛡️ تمت مراجعة الرسالة</b>",
+                    "<b>✅ OK | تم التحقق الأمني</b>",
                     divider,
                     f"المجموعة: {group}",
                     "القرار: رسالة سليمة",
@@ -1821,9 +1941,9 @@ class GroupProtection:
                     for key in ("delete", "restrict", "knowledge")
                 )
                 lines = [
-                    "<b>🛡️ تمت معالجة المخالفة</b>"
+                    "<b>🛡️ OK | تم ضبط المخالفة</b>"
                     if full
-                    else "<b>🛡️ نتيجة المعالجة | إجراء غير مكتمل</b>",
+                    else "<b>⚠️ OK | إجراء غير مكتمل</b>",
                     divider,
                     f"المجموعة: {group}",
                     f"تمت المعالجة بواسطة: {actor}",
@@ -1870,7 +1990,7 @@ class GroupProtection:
             value = value.replace("@", "＠")
             return html.escape(value[:limit]) + ("…" if len(value) > limit else "")
 
-        body = sample.get("text") or (
+        body = sample.get("analysis_text") or sample.get("text") or sample.get("ocr_text") or (
             "مرفق أو وسائط؛ لم يفحص محتواها الداخلي."
             if sample.get("attachments")
             else "المحتوى غير متاح؛ لا تخمين أو عقوبة."
@@ -1882,7 +2002,7 @@ class GroupProtection:
         if request.get("review_reason") == "fragmented_sender_context":
             reason = "مؤشرات متكاملة في رسائل متتابعة من المرسل نفسه داخل هذه المجموعة."
         lines = [
-            "<b>🛡️ تنبيه أمني | مراجعة مطلوبة</b>",
+            "<b>🛡️ OK | تنبيه أمني</b>",
             divider,
             f"المجموعة: {group}",
             f"المرسل: {html.escape(request.get('sender_name', 'الاسم غير متاح'))}",
@@ -1909,55 +2029,60 @@ class GroupProtection:
         if self.mode(cid) != "OFF":
             rows.append(
                 [
-                    ("اعتماد ومعالجة", f"protect:decision:{iid}:violation:{token}"),
+                    ("تسجيل مخالفة", f"protect:decision:{iid}:violation:{token}"),
                     ("رسالة سليمة", f"protect:decision:{iid}:safe:{token}"),
                 ]
             )
         return "\n".join(lines), self.markup(rows)
 
     async def refresh_reviews(self, bot, incident):
+        """Keep the result for the deciding moderator and retire peers' cards."""
+        notices = list(incident.get("notices", {}).items())
+        executor = str(incident.get("actor_id") or "") if incident.get("decision") else ""
+        changed = False
+
         async def update(uid, record):
+            nonlocal changed
             try:
-                if not await self.authorized(
-                    bot, int(uid), incident["chat_id"], group_only=True
-                ):
-                    await bot.edit_message_reply_markup(
-                        chat_id=int(uid),
-                        message_id=record["message_id"],
-                        reply_markup=None,
-                    )
+                recipient = int(uid)
+                if incident.get("decision") and uid != executor:
+                    try:
+                        await bot.delete_message(chat_id=recipient, message_id=record["message_id"])
+                    except Exception:
+                        # Telegram may reject deletion of an old card; remove controls
+                        # and replace its content with a short closed-state notice.
+                        try:
+                            await bot.edit_message_text(
+                                chat_id=recipient,
+                                message_id=record["message_id"],
+                                text="🛡️ OK | تم إغلاق البلاغ\nسبق التعامل مع هذا التنبيه.\nالمشرف: " + html.escape(incident.get("actor_name") or self.actor_name(incident.get("actor_id"))) + "\nالقرار: " + human(incident.get("decision")) + "\nوقت المعالجة: " + self.saudi_time(incident.get("executed_at") or incident.get("decided_at")),
+                                reply_markup=None,
+                                parse_mode="HTML",
+                            )
+                        except Exception as exc:
+                            self.trace("review_retire", incident["chat_id"], result="failed", error=api_failure(exc))
+                    incident.get("notices", {}).pop(uid, None)
+                    changed = True
                     return
-
-                async def edit(**kwargs):
-                    if not await self.authorized(
-                        bot, int(uid), incident["chat_id"], group_only=True
-                    ):
-                        return None
-                    text, keyboard = self.review_message([incident["id"]])
-                    return await bot.edit_message_text(
-                        message_id=record["message_id"],
-                        text=text,
-                        reply_markup=keyboard,
-                        disable_web_page_preview=True,
-                        parse_mode="HTML",
-                        **kwargs,
-                    )
-
-                await self.private_request(bot, int(uid), edit)
-            except Exception as exc:
-                self.trace(
-                    "review_refresh",
-                    incident["chat_id"],
-                    result="failed",
-                    error=api_failure(exc),
+                if not incident.get("decision") and not await self.authorized(bot, recipient, incident["chat_id"], group_only=True):
+                    await bot.edit_message_reply_markup(chat_id=recipient, message_id=record["message_id"], reply_markup=None)
+                    return
+                text, keyboard = self.review_message([incident["id"]])
+                await bot.edit_message_text(
+                    chat_id=recipient,
+                    message_id=record["message_id"],
+                    text=text,
+                    reply_markup=keyboard,
+                    disable_web_page_preview=True,
+                    parse_mode="HTML",
                 )
+            except Exception as exc:
+                self.trace("review_refresh", incident["chat_id"], result="failed", error=api_failure(exc))
 
-        await asyncio.gather(
-            *(
-                update(uid, record)
-                for uid, record in list(incident.get("notices", {}).items())
-            )
-        )
+        await asyncio.gather(*(update(uid, record) for uid, record in notices))
+        if changed:
+            # Private-card cleanup is UI housekeeping; do not upload a checkpoint.
+            self.h["save_state"](sync=True)
 
     def queue_review_refresh(self, bot, incident):
         if not incident.get("notices"):
@@ -2014,6 +2139,11 @@ class GroupProtection:
             return
         self.remember_actor(actor, chat.id)
         sample = content(target)
+        indexed = self.security_index.get(f"{chat.id}:{target.message_id}")
+        if indexed and indexed.get("sample", {}).get("visual_hashes"):
+            # Reuse the already inspected, bounded sample for explicit /x reports.
+            # The temporary media bytes and Telegram file identifier are absent.
+            sample = copy.deepcopy(indexed["sample"])
         self.remember_source(target, chat.id, user, sender, sample)
         source = self.sources.get(f"{chat.id}:{target.message_id}")
         if not source:
@@ -2541,7 +2671,6 @@ class GroupProtection:
                             text=text,
                             reply_markup=keyboard,
                             disable_web_page_preview=True,
-                            disable_notification=True,
                             parse_mode="HTML",
                             **kwargs,
                         )
@@ -2651,6 +2780,11 @@ class GroupProtection:
             while len(self.seen) > 2048:
                 self.seen.popitem(last=False)
             sample = content(message)
+            sample["coded_ad_pattern"] = adaptive.coded_ad_pattern(sample.get("text", ""))
+            sample["repeated_coded_campaign"] = self.observe_coded_campaign(
+                sample, chat.id, user.id if user else 0,
+                getattr(sender, "id", None),
+            )
             self.remember_source(message, chat.id, user, sender, sample)
             sample["sender_kind"] = (
                 "channel"
@@ -2668,6 +2802,20 @@ class GroupProtection:
                     time.monotonic(),
                 )
             )
+            media_refs = media_analysis.file_refs(message)
+            if media_refs:
+                try:
+                    self.media_queue.put_nowait(
+                        (chat.id, user.id if user and not sender else 0,
+                         message.message_id, sample, self.generation,
+                         time.monotonic(), media_refs[0])
+                    )
+                    if self.media_worker is None or self.media_worker.done():
+                        self.media_worker = self.h["_background_task"](
+                            self.drain_media(context.bot), service=True
+                        )
+                except asyncio.QueueFull:
+                    self.h["logger"].info("حماية_وسائط | النتيجة=تجاوز_حد_الانتظار | المجموعة=%s", chat.id)
             if self.worker is None or self.worker.done():
                 self.worker = self.h["_background_task"](
                     self.drain(context.bot), service=True
@@ -2697,6 +2845,89 @@ class GroupProtection:
             batch = [self.queue.get_nowait() for _ in range(min(4, self.queue.qsize()))]
             await asyncio.gather(*(work(item) for item in batch))
             self.sender_work.clear()
+            await asyncio.sleep(0)
+
+    async def drain_media(self, bot):
+        """Slow, fail-open media path; never blocks publishing or text moderation."""
+        while not self.media_queue.empty():
+            cid, uid, mid, sample, generation, received, ref = self.media_queue.get_nowait()
+            started = time.perf_counter()
+            try:
+                if (generation != self.generation or self.mode(cid) == "OFF"
+                        or self.h["_release_locked"]()):
+                    continue
+                remote = await bot.get_file(ref["file_id"])
+                size = getattr(remote, "file_size", None)
+                if size is not None and size > media_analysis.MAX_DOWNLOAD_BYTES:
+                    continue
+                payload = await remote.download_as_bytearray()
+                if len(payload) > media_analysis.MAX_DOWNLOAD_BYTES:
+                    continue
+                result = await asyncio.to_thread(
+                    media_analysis.analyze_bytes, bytes(payload), ref["kind"], ref["mime_type"]
+                )
+                # Do not retain bytes or Telegram file identifiers in the index.
+                ocr = result.get("ocr_text", "")[:8192]
+                enriched = copy.deepcopy(sample)
+                enriched["ocr_text"] = ocr
+                enriched["media_analysis_status"] = result.get("status", "unknown")
+                enriched["analysis_text"] = "\n".join(
+                    x for x in (sample.get("text", ""), ocr) if x
+                )[:8192]
+                enriched["visual_hashes"] = list(result.get("visual_hashes", ()))[:3]
+                enriched["normalized"] = compact(enriched["analysis_text"])
+                enriched["terms"] = sorted(set(normalize(enriched["analysis_text"]).split()))[:128]
+                enriched["links"] = sorted(set(
+                    list(enriched.get("links", ())) +
+                    re.findall(r"https?://[^\s<>]+|@[A-Za-z0-9_]{3,}", ocr, re.I)
+                ))
+                # Recompute the content identity with normalized extracted text and
+                # perceptual hash; IDs and the sender are excluded from matching.
+                enriched["attachments"] = [
+                    item for item in enriched.get("attachments", ())
+                    if not item.startswith(("photo:", "video:", "animation:", "document:", "sticker:", "video_note:"))
+                ] + ["visual:" + value for value in enriched["visual_hashes"]]
+                enriched["fingerprint"] = hashlib.sha256(
+                    (compact(enriched["analysis_text"]) + "|" + "|".join(enriched["attachments"])).encode()
+                ).hexdigest()
+                enriched["exact_fingerprint"] = hashlib.sha256(json_bytes([
+                    enriched["normalized"], enriched["attachments"], enriched["links"]
+                ])).hexdigest()
+                enriched["source_fingerprint"] = hashlib.sha256(json_bytes([
+                    enriched["text"], enriched["ocr_text"], enriched["attachments"], enriched["links"]
+                ])).hexdigest()
+                key = f"{cid}:{mid}"
+                record = self.security_index.get(key)
+                if record:
+                    self._unindex_security_record(key, record)
+                    indexed = copy.deepcopy(enriched)
+                    indexed["text"] = indexed.get("text", "")[:4096]
+                    record["sample"] = indexed
+                    record["source"]["proof"] = enriched["source_fingerprint"]
+                    profile = adaptive.features(enriched["analysis_text"])
+                    record["topics"] = sorted(set(profile.get("categories", ())) | set(profile.get("signals", ())))
+                    self.security_exact.setdefault(enriched["exact_fingerprint"], set()).add(key)
+                    for topic in record["topics"]:
+                        self.security_topics.setdefault(topic, set()).add(key)
+                self.trace("media_analysis", cid, mid,
+                           status=result.get("status", "unknown"),
+                           frames=result.get("frames", 0),
+                           ocr=bool(ocr), visual_hashes=len(enriched["visual_hashes"]))
+                if result.get("status") == "analyzed":
+                    # Text/caption may already have closed this exact incident
+                    # before OCR completed. Enrichment must never create a second
+                    # penalty for the same Telegram message.
+                    base = self.incident_id(cid, mid)
+                    state = self.state() or {}
+                    iid = state.get("message_incidents", {}).get(base, base)
+                    closed = state.get("incidents", {}).get(iid, {})
+                    if not closed.get("decision"):
+                        await self.process(bot, cid, uid, mid, enriched, generation, received)
+            except Exception as exc:
+                self.h["logger"].warning("حماية_وسائط_فشل_مفتوح | المجموعة=%s | السبب=%s", cid, api_failure(exc))
+            finally:
+                self.measurements.add("media_analysis", (time.perf_counter() - started) * 1000)
+                self.media_queue.task_done()
             await asyncio.sleep(0)
 
     async def eligible(self, bot, cid, uid, generation, incident=None):
@@ -2772,6 +3003,8 @@ class GroupProtection:
         verdict = await asyncio.to_thread(
             classify, sample, rules, cid, repeated, knowledge
         )
+        if verdict.level == "safe" and sample.get("repeated_coded_campaign") is True:
+            verdict = Verdict("suspect", "repeated_cross_sender_coded_promotion")
         fragment_key = (cid, actor)
         fragments = [
             (stamp, msg, body)
@@ -2798,6 +3031,7 @@ class GroupProtection:
                 }
         self.measurements.add("analysis", (time.perf_counter() - analysed) * 1000)
         if verdict.level == "safe":
+            self.diagnose_safe(cid, mid, sample)
             return
         self.trace(
             "classification",
@@ -2808,21 +3042,44 @@ class GroupProtection:
         )
         if sample.get("sender_kind") == "bot" and uid == (await bot.get_me()).id:
             return
+        member = None
+        member_lookup_error = None
         if sample.get("sender_kind") != "channel":
             permission_started = time.perf_counter()
-            member = await bot.get_chat_member(cid, uid)
-            self.measurements.add(
-                "member_lookup", (time.perf_counter() - permission_started) * 1000
-            )
-            if member.status not in ("member", "restricted"):
+            try:
+                member = await bot.get_chat_member(cid, uid)
+            except Exception as exc:
+                member_lookup_error = api_failure(exc)
+                self.trace(
+                    "permissions_unavailable",
+                    cid,
+                    mid,
+                    source="get_chat_member_target",
+                    reason=member_lookup_error,
+                    decision="continue_classification_only",
+                )
+            finally:
+                self.measurements.add(
+                    "member_lookup",
+                    (time.perf_counter() - permission_started) * 1000,
+                )
+            if member and member.status not in ("member", "restricted"):
                 return
         if generation != self.generation or self.mode(cid) == "OFF":
             return
         incident = self.incident(cid, uid, mid, sample, kind="automatic")
+        if member_lookup_error:
+            incident["target_member_lookup_error"] = member_lookup_error
         incident["category"] = (
             verdict.reason if verdict.reason in adaptive.CATEGORIES else "unsolicited"
         )
         incident["review_reason"] = verdict.reason
+        if member_lookup_error and incident.get("kind") == "automatic":
+            # Unknown member status must never trigger automatic punishment;
+            # keep the incident visible for human review. Manual, authorized
+            # decisions can still delete the exact reported message safely.
+            verdict = Verdict("suspect", "member_status_unavailable")
+            incident["review_reason"] = verdict.reason
         incident.setdefault("timing_ms", {})["processing"] = (
             time.perf_counter() - started
         ) * 1000
@@ -2847,97 +3104,144 @@ class GroupProtection:
             incident["status"] = "stale_source_no_action"
             return
         async with self.lock:
-            member = await self.eligible(bot, cid, uid, generation, incident)
-            if member is None:
-                incident["status"] = "mode_changed_or_member_exempt"
+            if not self.execution_enabled(incident, generation):
+                incident["status"] = "mode_changed_or_stopped"
                 return
             current_source = self.sources.get(f"{cid}:{mid}")
             if not current_source or current_source["proof"] != incident["proof"]:
                 incident["status"] = "source_changed_no_action"
                 return
-            chat, me = await bot.get_chat(cid), await bot.get_me()
-            if getattr(chat, "type", "supergroup") != "supergroup":
-                incident["status"] = "supergroup_required"
+
+            # Read the target status only to protect privileged accounts and to
+            # decide whether restriction can be safely owned. A failed lookup
+            # must not block deletion of this exact, authorized incident.
+            member = None
+            restriction_reason = None
+            try:
+                member = await bot.get_chat_member(cid, uid)
+            except Exception as exc:
+                restriction_reason = "target_member_lookup_failed: " + api_failure(exc)
+                incident["target_member_lookup_error"] = api_failure(exc)
+                incident["target_member_lookup_diagnostic"] = api_diagnostic(exc)
+                self.trace(
+                    "permissions_unavailable", cid, mid,
+                    source="get_chat_member_target", reason=api_diagnostic(exc),
+                    action="delete_allowed_restriction_skipped",
+                )
+            if member and member.status in ("creator", "administrator", "owner"):
+                incident["status"] = "protected_account_no_action"
                 return
-            rights = await bot.get_chat_member(cid, me.id)
-            if (
-                rights.status != "administrator"
-                or not getattr(rights, "can_delete_messages", False)
-                or not getattr(rights, "can_restrict_members", False)
-            ):
-                incident["status"] = "missing_bot_rights"
-                return
-            key = f"{cid}:{uid}"
+
             state = self.state()
-            record = state["restrictions"].get(key)
-            until = getattr(member, "until_date", 0)
-            until = until.timestamp() if hasattr(until, "timestamp") else until
-            own_restriction = bool(
-                record
-                and record.get("restriction_confirmed") is True
-                and not record.get("external_change")
-                and member.status == "restricted"
-                and not until
-                and all(getattr(member, name, None) is False for name in PERMISSIONS)
-            )
-            existing_restriction = own_restriction
-            if member.status == "restricted" and not own_restriction:
-                incident["status"] = "previous_permissions_unavailable"
-                return  # Never take ownership of a restriction imposed elsewhere.
-            if own_restriction:
-                results["restrict"] = True
+            key = f"{cid}:{uid}"
+            stored_record = state["restrictions"].get(key)
+            record = None
+            own_restriction = False
+            restriction_ready = False
+            existing_restriction = False
+            if member and member.status == "restricted":
+                until = getattr(member, "until_date", 0)
+                until = until.timestamp() if hasattr(until, "timestamp") else until
+                own_restriction = bool(
+                    stored_record
+                    and stored_record.get("restriction_confirmed") is True
+                    and not stored_record.get("external_change")
+                    and not until
+                    and all(getattr(member, name, None) is False for name in PERMISSIONS)
+                )
+                if own_restriction:
+                    record = stored_record
+                    restriction_ready = True
+                    existing_restriction = True
+                    results["restrict"] = True
+                else:
+                    # Preserve a restriction installed or changed by a human or
+                    # another bot. It already prevents sending; never replace it.
+                    restriction_ready = True
+                    existing_restriction = True
+                    results["restrict"] = True
+                    restriction_reason = "external_restriction_preserved"
+            elif member and member.status == "member":
+                chat = None
+                try:
+                    chat = await bot.get_chat(cid)
+                except Exception as exc:
+                    restriction_reason = "get_chat_failed: " + api_failure(exc)
+                    incident["restriction_diagnostic"] = api_diagnostic(exc)
+                    self.trace(
+                        "permissions_unavailable", cid, mid,
+                        source="get_chat", reason=api_diagnostic(exc),
+                        action="delete_allowed_restriction_skipped",
+                    )
+                if chat and getattr(chat, "type", None) != "supergroup":
+                    restriction_reason = "restriction_requires_supergroup"
+                defaults = getattr(chat, "permissions", None) if chat else None
+                raw_previous = (
+                    {name: getattr(defaults, name, None) for name in PERMISSIONS}
+                    if defaults is not None else None
+                )
+                if raw_previous is None or any(type(value) is not bool for value in raw_previous.values()):
+                    restriction_reason = restriction_reason or "default_chat_permissions_missing_or_incomplete"
+                else:
+                    try:
+                        me = await bot.get_me()
+                        bot_rights = await bot.get_chat_member(cid, me.id)
+                    except Exception as exc:
+                        restriction_reason = "bot_rights_lookup_failed: " + api_failure(exc)
+                        incident["restriction_diagnostic"] = api_diagnostic(exc)
+                        self.trace(
+                            "permissions_unavailable", cid, mid,
+                            source="get_chat_member_bot", reason=api_diagnostic(exc),
+                            action="delete_allowed_restriction_skipped",
+                        )
+                    else:
+                        incident["bot_can_delete_messages"] = getattr(
+                            bot_rights, "can_delete_messages", None
+                        )
+                        if not (
+                            bot_rights.status == "administrator"
+                            and getattr(bot_rights, "can_restrict_members", False) is True
+                        ):
+                            restriction_reason = "bot_cannot_restrict_members"
+                        else:
+                            prior = state.setdefault("restriction_history", [])
+                            if stored_record and stored_record.get("status") in ("restored", "externally_changed"):
+                                prior.append(copy.deepcopy(stored_record))
+                            record = {
+                                "chat_id": cid,
+                                "user_id": uid,
+                                "message_id": mid,
+                                "previous": dict(raw_previous),
+                                "previous_api_values": dict(raw_previous),
+                                "previous_source": "getChatFullInfo.permissions",
+                                "previous_until": 0,
+                                "previous_status": "member",
+                                "status": "pending",
+                                "reason": verdict.reason,
+                                "model": verdict.model,
+                                "at": time.time(),
+                                "incident_id": incident["id"],
+                                "actor_id": incident.get("actor_id", 0),
+                                "restriction_confirmed": False,
+                            }
+                            state["restrictions"][key] = record
+                            restriction_ready = True
             else:
-                defaults = getattr(chat, "permissions", None)
-                if defaults is None:
-                    incident["status"] = "previous_permissions_unavailable"
-                    self.trace(
-                        "permissions_unavailable",
-                        cid,
-                        mid,
-                        member_status=member.status,
-                        source="get_chat.permissions",
-                    )
-                    return
-                raw_previous = {name: getattr(defaults, name, None) for name in PERMISSIONS}
-                if any(value is not None and type(value) is not bool for value in raw_previous.values()):
-                    incident["status"] = "previous_permissions_unavailable"
-                    self.trace(
-                        "permissions_unavailable",
-                        cid,
-                        mid,
-                        member_status=member.status,
-                        source="get_chat.permissions_invalid",
-                    )
-                    return
-                # Telegram exposes group defaults on ChatFullInfo.permissions.
-                # A permission is granted only when its wire value is True;
-                # null/omitted optional permissions are therefore conservatively
-                # stored as denied, never as an invented grant.
-                previous = {name: value is True for name, value in raw_previous.items()}
-                restriction_history = state.setdefault("restriction_history", [])
-                if record and record.get("status") in (
-                    "restored",
-                    "externally_changed",
-                ):
-                    restriction_history.append(copy.deepcopy(record))
-                record = {
-                    "chat_id": cid,
-                    "user_id": uid,
-                    "message_id": mid,
-                    "previous": previous,
-                    "previous_api_values": raw_previous,
-                    "previous_source": "chat_default_permissions",
-                    "previous_until": 0,
-                    "previous_status": member.status,
-                    "status": "pending",
-                    "reason": verdict.reason,
-                    "model": verdict.model,
-                    "at": time.time(),
-                    "incident_id": incident["id"],
-                    "actor_id": incident.get("actor_id", 0),
-                    "restriction_confirmed": False,
-                }
-                state["restrictions"][key] = record
+                restriction_reason = restriction_reason or (
+                    "target_status_unavailable" if member is None
+                    else "target_not_restrictable_status:" + str(member.status)
+                )
+
+            if not restriction_ready:
+                # None means not completed; an explicit /x retry may re-read
+                # current API state later. No fabricated permission record is made.
+                results["restrict"] = None
+                incident["restriction_failure"] = restriction_reason or "previous_permissions_unavailable"
+                self.trace(
+                    "permissions_unavailable", cid, mid,
+                    source="prior_permission_snapshot", reason=incident["restriction_failure"],
+                    action="delete_allowed_restriction_skipped",
+                )
             if not await self.persist(bot, wait_remote=False):
                 incident["status"] = "checkpoint_failed"
                 return
@@ -2950,48 +3254,58 @@ class GroupProtection:
                     not model
                     or not model.get("enabled")
                     or not self.execution_enabled(incident, generation)
+                    or (source and source["proof"] != incident["proof"])
                 ):
-                    return False
-                if source and source["proof"] != incident["proof"]:
                     return False
                 actor = incident.get("actor_id")
-                if (
-                    actor
-                    and not await self.authorized(bot, actor, cid, group_only=True)
-                    and not (
-                        incident.get("central_actor") and await self.central(bot, actor)
-                    )
+                if actor and not await self.authorized(bot, actor, cid, group_only=True) and not (
+                    incident.get("central_actor") and await self.central(bot, actor)
                 ):
                     return False
-                fresh = await self.eligible(bot, cid, uid, generation, incident)
-                if (
-                    operation == "restrict"
-                    and fresh
-                    and fresh.status == "restricted"
-                    and not record.get("restriction_confirmed")
-                ):
+                operation = incident.get("pending_operation")
+                if operation != "restrict":
+                    # Telegram remains the authority for delete permission; a
+                    # target-member permission lookup is intentionally not a
+                    # prerequisite for deleting an approved source message.
+                    return True
+                if not restriction_ready or not record or existing_restriction:
                     return False
-                bot_rights = await bot.get_chat_member(cid, me.id)
+                try:
+                    fresh = await bot.get_chat_member(cid, uid)
+                    me = await bot.get_me()
+                    bot_rights = await bot.get_chat_member(cid, me.id)
+                except Exception as exc:
+                    incident["restriction_failure"] = "restriction_guard_failed"
+                    incident["restriction_diagnostic"] = api_diagnostic(exc)
+                    return False
                 return bool(
-                    fresh
-                    and self.execution_enabled(incident, generation)
-                    and (
-                        not self.sources.get(f"{cid}:{mid}")
-                        or self.sources[f"{cid}:{mid}"]["proof"] == incident["proof"]
-                    )
+                    fresh.status == "member"
                     and bot_rights.status == "administrator"
-                    and getattr(bot_rights, "can_delete_messages", False)
-                    and getattr(bot_rights, "can_restrict_members", False)
+                    and getattr(bot_rights, "can_restrict_members", False) is True
+                    and self.execution_enabled(incident, generation)
                 )
 
             from telegram import ChatPermissions
 
             operations = (
                 ["delete", "command", "restrict"]
-                if incident.get("command_message_id")
+                if incident.get("command_message_id") or incident.get("command_message_ids")
                 else ["delete", "restrict"]
             )
             for operation in operations:
+                if operation == "restrict" and not restriction_ready:
+                    continue
+                if (
+                    operation == "delete"
+                    and incident.get("bot_can_delete_messages") is False
+                ):
+                    results[operation] = False
+                    incident["status"] = "missing_bot_rights"
+                    self.trace(
+                        "action", cid, mid, operation=operation,
+                        result="skipped", reason="bot_delete_permission_false",
+                    )
+                    break
                 if results.get(operation) is True:
                     continue
                 incident["pending_operation"] = operation
@@ -3002,43 +3316,26 @@ class GroupProtection:
                 try:
                     if operation == "restrict":
                         ok = await self.api(
-                            bot.restrict_chat_member,
-                            guard,
-                            chat_id=cid,
-                            user_id=uid,
-                            permissions=ChatPermissions(
-                                **dict.fromkeys(PERMISSIONS, False)
-                            ),
-                            use_independent_chat_permissions=True,
-                            until_date=0,
+                            bot.restrict_chat_member, guard,
+                            chat_id=cid, user_id=uid,
+                            permissions=ChatPermissions(**dict.fromkeys(PERMISSIONS, False)),
+                            use_independent_chat_permissions=True, until_date=0,
                         )
                     elif operation == "delete":
-                        ok = await self.api(
-                            bot.delete_message,
-                            guard,
-                            chat_id=cid,
-                            message_id=mid,
-                        )
+                        ok = await self.api(bot.delete_message, guard, chat_id=cid, message_id=mid)
                     else:
-                        command_ids = incident.get("command_message_ids") or [
-                            incident["command_message_id"]
-                        ]
+                        command_ids = incident.get("command_message_ids") or [incident["command_message_id"]]
                         deleted_ids = set(incident.get("command_deleted_ids", []))
                         for command_mid in command_ids:
                             if command_mid in deleted_ids:
                                 continue
                             try:
                                 command_ok = await self.api(
-                                    bot.delete_message,
-                                    guard,
-                                    chat_id=cid,
-                                    message_id=command_mid,
+                                    bot.delete_message, guard,
+                                    chat_id=cid, message_id=command_mid,
                                 )
                             except Exception as exc:
-                                if (
-                                    exc.__class__.__name__ == "BadRequest"
-                                    and "message to delete not found" in str(exc).lower()
-                                ):
+                                if exc.__class__.__name__ == "BadRequest" and "message to delete not found" in str(exc).lower():
                                     command_ok = True
                                 else:
                                     raise
@@ -3054,39 +3351,30 @@ class GroupProtection:
                             ok = True
                     results[operation] = ok is True
                     self.trace(
-                        "action",
-                        cid,
-                        mid,
-                        operation=operation,
+                        "action", cid, mid, operation=operation,
                         result="confirmed" if ok else "not_confirmed",
                         duration_ms=round((time.perf_counter() - started) * 1000, 1),
                     )
-                    if operation == "restrict" and ok:
+                    if operation == "restrict" and ok and record:
                         record["restriction_confirmed"] = True
                         record["status"] = "restricted"
                     if not ok:
                         incident["status"] = "action_incomplete"
-                        # A failed/uncertain delete must not prevent the
-                        # restriction attempt for an independently confirmed
-                        # violation. Re-run the policy/permission guard before
-                        # that next API operation; the final incident remains
-                        # partial unless both actions are confirmed.
                         if operation != "delete" or incident.get("command_message_id"):
                             break
                 except Exception as exc:
-                    if (
-                        operation == "delete"
-                        and exc.__class__.__name__ == "BadRequest"
-                        and "message to delete not found" in str(exc).lower()
-                    ):
-                        # A timed-out delete may have succeeded remotely. The
-                        # exact-target response confirms it is already absent.
+                    if operation in ("delete", "command") and exc.__class__.__name__ == "BadRequest" and "message to delete not found" in str(exc).lower():
                         results[operation] = True
                         incident["delete_confirmed_absent"] = True
                         continue
                     results[operation] = None
                     incident["status"] = "action_uncertain"
                     incident["failure_reason"] = api_failure(exc)
+                    incident["failure_diagnostic"] = api_diagnostic(exc)
+                    self.trace(
+                        "action", cid, mid, operation=operation,
+                        result="failed", reason=api_diagnostic(exc),
+                    )
                     if operation != "delete" or incident.get("command_message_id"):
                         break
                 finally:
@@ -3094,35 +3382,36 @@ class GroupProtection:
                     self.measurements.add(operation, duration)
                     incident.setdefault("timing_ms", {})[operation] = duration
                     await self.persist(bot, wait_remote=False)
-            if results.get("restrict") and results.get("delete"):
+
+            if results.get("delete") is True and results.get("restrict") is True:
                 incident["status"] = (
                     "action_incomplete"
-                    if incident.get("command_message_id")
-                    and not results.get("command")
+                    if incident.get("command_message_id") and not results.get("command")
                     else "deleted_existing_restriction"
                     if existing_restriction
                     else "restricted_deleted"
                 )
-            record["status"] = (
-                "restricted_deleted"
-                if results.get("restrict") and results.get("delete")
-                else "restricted_delete_unconfirmed"
-                if results.get("restrict")
-                else "action_uncertain"
-                if results.get("restrict") is None
-                else "not_confirmed"
-            )
+            elif results.get("delete") is True and results.get("restrict") is not True:
+                if incident.get("status") != "action_uncertain":
+                    incident["status"] = "deleted_restriction_unavailable"
+            elif results.get("delete") is None:
+                incident["status"] = "action_uncertain"
+
+            if record:
+                record["status"] = (
+                    "restricted_deleted" if results.get("restrict") and results.get("delete")
+                    else "restricted_delete_unconfirmed" if results.get("restrict")
+                    else "action_uncertain" if results.get("restrict") is None
+                    else "not_confirmed"
+                )
             incident.pop("pending_operation", None)
             incident["executed_at"] = time.time()
             self.event(
-                cid,
-                uid,
-                mid,
-                verdict,
-                incident["status"],
-                notify=not incident.get("actor_id")
-                and incident["status"]
-                not in ("restricted_deleted", "deleted_existing_restriction"),
+                cid, uid, mid, verdict, incident["status"],
+                notify=not incident.get("actor_id") and incident["status"] not in (
+                    "restricted_deleted", "deleted_existing_restriction",
+                    "deleted_restriction_unavailable",
+                ),
             )
             await self.persist(bot, wait_remote=False)
 
@@ -3696,15 +3985,14 @@ class GroupProtection:
             if (
                 record
                 and record["message_id"] == query.message.message_id
-                and await self.authorized(
-                    context.bot, uid, incident["chat_id"], group_only=True
-                )
             ):
                 await context.bot.delete_message(
                     chat_id=uid, message_id=record["message_id"]
                 )
                 incident["notices"].pop(str(uid), None)
-                await self.persist(context.bot, wait_remote=False)
+                # Card acknowledgement only closes this UI message; the incident
+                # audit and learned knowledge remain durable and untouched.
+                self.h["save_state"](sync=True)
             return
         if action == "decision":
             incident = (
@@ -3713,6 +4001,24 @@ class GroupProtection:
             if not incident or len(data) != 5 or data[4] != incident["proof"][:10]:
                 await query.message.reply_text(
                     "الطلب غير متاح أو تغير محتواه؛ لم يُتخذ إجراء."
+                )
+                return
+            if incident.get("decision"):
+                actor_name = html.escape(incident.get("actor_name") or self.actor_name(incident.get("actor_id")))
+                summary = (
+                    "<b>\U0001f6e1\ufe0f OK | \u062a\u0645 \u0625\u063a\u0644\u0627\u0642 \u0627\u0644\u0628\u0644\u0627\u063a</b>\n"
+                    "\u0633\u0628\u0642 \u0627\u0644\u062a\u0639\u0627\u0645\u0644 \u0645\u0639 \u0647\u0630\u0627 \u0627\u0644\u062a\u0646\u0628\u064a\u0647.\n"
+                    f"\u0627\u0644\u0645\u0634\u0631\u0641: {actor_name}\n"
+                    f"\u0627\u0644\u0642\u0631\u0627\u0631: {human(incident.get('decision'))}\n"
+                    f"\u0648\u0642\u062a \u0627\u0644\u0645\u0639\u0627\u0644\u062c\u0629: {self.saudi_time(incident.get('executed_at') or incident.get('decided_at'))}"
+                )
+                await query.edit_message_text(
+                    text=summary,
+                    reply_markup=self.markup([[ ("\u2713 \u062d\u0633\u0646\u0627", f"protect:ack:{incident['id']}:{incident['proof'][:10]}") ]]),
+                    parse_mode="HTML",
+                )
+                incident.setdefault("notices", {}).setdefault(
+                    str(uid), {"message_id": query.message.message_id, "ids": [incident["id"]]}
                 )
                 return
             if not await self.authorized(
@@ -3978,9 +4284,9 @@ class GroupProtection:
         elif action == "restore":
             ok = await self.restore(context.bot, uid, cid, int(data[3]))
             await query.message.reply_text(
-                "تم رفع قيد البوت وحفظ الصلاحيات المستعادة."
+                "🛡️ OK | استعادة صلاحيات\nتم رفع قيد البوت وحفظ الصلاحيات المستعادة."
                 if ok
-                else "لم يُؤكد رفع القيود؛ راجع الصلاحيات والسجل دون تكرار آلي."
+                else "⚠️ OK | إجراء غير مكتمل\nلم يُؤكد رفع القيود؛ راجع الصلاحيات والسجل دون تكرار آلي."
             )
         elif action == "help":
             await query.message.reply_text(
@@ -4069,7 +4375,7 @@ class GroupProtection:
                     rows.append(
                         [
                             (
-                                f"رفع قيد {name}",
+                                f"OK | استعادة صلاحيات {name}",
                                 f"protect:restore:{cid}:{record['user_id']}",
                             )
                         ]
