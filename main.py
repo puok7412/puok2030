@@ -18,6 +18,7 @@ import math
 import threading
 import hashlib
 import poll_options
+import media_analysis
 import telegram_state_files as state_files
 from bot_reports import BotReports
 from group_protection import GroupProtection, api_failure
@@ -769,7 +770,7 @@ def _stage_persist_snapshot(data: Dict[str, Any], *, verify_metadata=False):
                     if type(ui.get("revision")) is not int or ui["revision"] < 0:
                         raise ValueError("Invalid saved poll editor revision")
                     options = ui.get("options", [])
-                    if not isinstance(options, list) or len(options) > 4:
+                    if not isinstance(options, list) or len(options) > poll_options.MAX_OPTIONS:
                         raise ValueError("Invalid saved poll editor options")
                     for option in options:
                         if (
@@ -782,7 +783,7 @@ def _stage_persist_snapshot(data: Dict[str, Any], *, verify_metadata=False):
                         ):
                             raise ValueError("Invalid saved poll editor option")
                     if ui.get("count") is not None and (
-                        type(ui.get("count")) is not int or not 2 <= ui["count"] <= 4
+                        type(ui.get("count")) is not int or not 2 <= ui["count"] <= poll_options.MAX_OPTIONS
                     ):
                         raise ValueError("Invalid saved poll editor count")
                     if ui.get("display_mode") not in (None, "emoji", "text", "both"):
@@ -1927,7 +1928,10 @@ def _poll_ui_markup(sess, user_id=None):
             [button("رجوع", "back"), button("إلغاء", "cancel")],
         ]
     elif stage == "count":
-        rows = [[button(f"{n} خيارات", f"count:{n}") for n in (2, 3, 4)]]
+        rows = [
+            [button(f"{n} خيارات", f"count:{n}") for n in (2, 3, 4)],
+            [button(f"{n} خيارات", f"count:{n}") for n in (5, 6)],
+        ]
         rows.append([button("رجوع", "back"), button("إلغاء", "cancel")])
     elif stage == "format":
         rows = [
@@ -1953,7 +1957,7 @@ def _poll_ui_markup(sess, user_id=None):
                 controls.append(button("حذف", f"delete:{i}"))
             if controls:
                 rows.append(controls)
-        if len(options) < 4:
+        if len(options) < poll_options.MAX_OPTIONS:
             rows.append([button("إضافة خيار", "add")])
         rows.extend([
             [button("معاينة", "preview")],
@@ -2021,7 +2025,7 @@ def _poll_ui_status(sess):
         return f"تعديل الخيار رقم {int(ui.get('editing', 0)) + 1}. اختر الرمز أو أدخل النص."
     if stage == "input":
         field = ui.get("input_field")
-        prompt = "أرسل الرمز المطلوب." if field == "emoji" else "أرسل نص الخيار (حتى 48 حرفاً)."
+        prompt = "أرسل الرمز المطلوب." if field == "emoji" else f"أرسل نص الخيار (حتى {poll_options.MAX_NEW_OPTION_TEXT} حرفاً)."
         return (ui.get("notice", "") + "\n" if ui.get("notice") else "") + prompt
     if stage == "preview":
         config = ui.get("poll", {})
@@ -2110,7 +2114,7 @@ async def _handle_poll_ui_text(update, context, sess):
         value = (msg.text or "").strip()
         if field not in ("emoji", "text") or not isinstance(index, int) or not 0 <= index < len(ui.get("options", [])):
             return False
-        if not value or len(value) > (16 if field == "emoji" else 48):
+        if not value or len(value) > (16 if field == "emoji" else poll_options.MAX_NEW_OPTION_TEXT):
             ui["notice"] = "القيمة غير صالحة؛ أعد إدخال الخيار."
             ui["revision"] = int(ui.get("revision", 0)) + 1
             await _show_poll_ui(context, uid, sess)
@@ -2219,7 +2223,7 @@ async def _handle_poll_ui_callback(query, context, sess, action, revision):
             ui.update(stage="count", revision=revision + 1)
         elif action.startswith("count:") and ui.get("stage") == "count":
             count = int(action.split(":", 1)[1])
-            if count not in (2, 3, 4):
+            if count not in (2, 3, 4, 5, 6):
                 return
             options = copy.deepcopy(ui.get("options", []))[:count]
             options.extend({"emoji": "", "text": ""} for _ in range(count - len(options)))
@@ -2252,7 +2256,7 @@ async def _handle_poll_ui_callback(query, context, sess, action, revision):
             ui["revision"] = revision + 1
         elif action == "back_options" and ui.get("stage") in ("field", "input", "emoji_picker", "preview_options"):
             ui.update(stage="options", input_field=None, revision=revision + 1)
-        elif action == "add" and ui.get("stage") == "options" and len(ui["options"]) < 4:
+        elif action == "add" and ui.get("stage") == "options" and len(ui["options"]) < poll_options.MAX_OPTIONS:
             ui["options"].append({"emoji": "", "text": ""})
             ui["count"] = len(ui["options"])
             ui.update(revision=revision + 1)
@@ -2854,6 +2858,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "dislike:",
             "option2:",
             "option3:",
+            "option4:",
+            "option5:",
             "protect:",
             "panel:",
             "perm:",
@@ -8311,7 +8317,7 @@ def register_handlers():
     # ========= أزرار Callback =========
     application.add_handler(
         CallbackQueryHandler(
-            handle_reactions, pattern=r"^(like|dislike|option2|option3):", block=True
+            handle_reactions, pattern=r"^(like|dislike|option[2-5]):", block=True
         ),
         group=0,
     )
@@ -8332,7 +8338,7 @@ def register_handlers():
     application.add_handler(
         CallbackQueryHandler(
             on_button,
-            pattern=r"^(?!(?:like:|dislike:|option2:|option3:|protect:|report:|panel:|perm:|show_stats:|stop_rebroadcast:)).+",
+            pattern=r"^(?!(?:like:|dislike:|option[2-5]:|protect:|report:|panel:|perm:|show_stats:|stop_rebroadcast:)).+",
             block=True,
         ),
         group=0,
@@ -8506,6 +8512,13 @@ async def _startup():
         )
     protection.armed.clear()
     protection.generation += 1
+    media_status = media_analysis.runtime_tools_status()
+    logger.info(
+        "أدوات تحليل الوسائط | OCR=%s اللغات=%s FFmpeg=%s",
+        "متاح" if media_status["ocr_available"] else "غير متاح",
+        ",".join(media_status["ocr_languages"]) or "لا توجد",
+        "متاح" if media_status["ffmpeg_available"] else "غير متاح",
+    )
     register_handlers()
     await application.initialize()
     try:
@@ -8573,6 +8586,12 @@ async def _startup():
         _restore_rebroadcasts(application)
         _install_backup_check(application)
         await application.start()
+        if application.job_queue:
+            if not application.job_queue.get_jobs_by_name("resource_usage_summary"):
+                application.job_queue.run_repeating(
+                    _log_resource_usage, interval=300, first=60,
+                    name="resource_usage_summary",
+                )
         protection.restore_pending_notices()
         _STARTED = True
         _background_task(_auto_setup_and_warmup(), service=True)
@@ -8585,6 +8604,19 @@ async def _startup():
             await application.stop()
         await application.shutdown()
         raise
+
+
+def _log_resource_usage(context=None):
+    """Periodic compact runtime sample; optional dependency fails open."""
+    try:
+        import psutil
+
+        process = psutil.Process(os.getpid())
+        rss_mb = process.memory_info().rss / (1024 * 1024)
+        cpu_pct = process.cpu_percent(interval=None)
+        logger.info("موارد التشغيل | ذاكرة=%.1fMB | معالج=%.1f%%", rss_mb, cpu_pct)
+    except Exception as exc:
+        logger.warning("تعذر قياس موارد التشغيل | السبب=%s", type(exc).__name__)
 
 
 @app.on_event("shutdown")

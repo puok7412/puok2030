@@ -41,6 +41,27 @@ def configure_tesseract() -> bool:
         return False
 
 
+def runtime_tools_status() -> dict[str, Any]:
+    """Report local media tools without making media inspection a startup gate."""
+    status: dict[str, Any] = {
+        "ocr_available": False,
+        "ocr_languages": [],
+        "ffmpeg_available": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
+    }
+    try:
+        import pytesseract
+
+        if configure_tesseract():
+            languages = sorted(pytesseract.get_languages(config=""))
+            status["ocr_languages"] = [
+                language for language in ("ara", "eng") if language in languages
+            ]
+            status["ocr_available"] = len(status["ocr_languages"]) == 2
+    except Exception:
+        pass
+    return status
+
+
 def file_refs(message: Any) -> list[dict[str, str]]:
     """Return at most one Telegram media reference; caller queues it transiently."""
     for kind in ("photo", "video", "animation", "document", "video_note", "sticker"):

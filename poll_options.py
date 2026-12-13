@@ -3,7 +3,9 @@
 import unicodedata
 
 
-KEYS = ("like", "dislike", "option2", "option3")
+KEYS = ("like", "dislike", "option2", "option3", "option4", "option5")
+MAX_OPTIONS = 6
+MAX_NEW_OPTION_TEXT = 25
 
 
 def validate(config):
@@ -12,8 +14,8 @@ def validate(config):
     if set(config) - {"options", "percentages", "display_mode", "result_mode"}:
         raise ValueError("Invalid poll configuration")
     options = config["options"]
-    if not isinstance(options, list) or not 2 <= len(options) <= 4:
-        raise ValueError("Choose 2–4 options")
+    if not isinstance(options, list) or not 2 <= len(options) <= MAX_OPTIONS:
+        raise ValueError("Choose 2–6 options")
     if type(config["percentages"]) is not bool:
         raise ValueError("Invalid percentage setting")
     if config.get("display_mode", "both") not in ("emoji", "text", "both"):
@@ -80,11 +82,14 @@ def labels(record, config):
             label = option["text"]
         else:
             label = f"{option['emoji']} {option['text']}".strip()
+        result = []
         if result_mode in ("counts", "both"):
-            label = f"{label} {value}".strip()
+            result.append(f"{value} صوت")
         if result_mode in ("percentages", "both"):
             percent = value / total if total else 0
-            label = f"{label} · {percent:.0%}".strip()
+            result.append(f"{percent:.0%}")
+        if result:
+            label = " · ".join(result) + (f" — {label}" if label else "")
         labels_out.append(label or str(value))
     return labels_out
 

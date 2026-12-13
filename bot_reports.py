@@ -83,22 +83,63 @@ class BotReports:
                 allowed.append(cid)
         return central, sorted(allowed)
 
+    async def publication_scope(self, bot, uid, central=False):
+        """Destinations the current user may publish into; never grants report access."""
+        settings = self.h["get_settings"](uid)
+        if self.h["_publishing_restriction"](uid):
+            return []
+        temp = self.h.get("temp_grants", {}).get(uid)
+        temp_chat = None
+        if temp and self.h.get("_user_has_active_grant", lambda _uid: False)(uid):
+            temp_chat = int(temp.get("chat_id", 0))
+        allowed = []
+        for raw_cid, chat in list(self.h["known_chats"].items()):
+            cid = int(raw_cid)
+            if chat.get("type") not in ("group", "supergroup", "channel"):
+                continue
+            if self.h["_publishing_restriction"](uid, chat_id=cid):
+                continue
+            blocked = self.h.get("group_permissions", {}).get(cid, {}).get(
+                "blocked_admins", set()
+            )
+            if uid in blocked:
+                continue
+            if central or cid == temp_chat:
+                allowed.append(cid)
+                continue
+            try:
+                member = await bot.get_chat_member(cid, uid)
+            except Exception:
+                continue
+            if member.status in ("creator", "administrator"):
+                allowed.append(cid)
+        if settings.get("permissions_mode") == "whitelist" and uid not in settings.get("whitelist", set()):
+            return []
+        return sorted(set(allowed))
+
+    async def may_publish_to(self, bot, uid, cid, central=False):
+        return cid in await self.publication_scope(bot, uid, central)
+
     async def menu(self, update, context):
         if update.effective_chat.type != "private":
             return
         central, allowed = await self.scope(context.bot, update.effective_user.id)
-        if not central and not allowed:
+        public_allowed = await self.publication_scope(
+            context.bot, update.effective_user.id, central
+        )
+        if not public_allowed and not allowed:
             return
         await update.effective_message.reply_text(
             "التقارير والإحصائيات — تقارير الحماية خاصة فقط.",
-            reply_markup=self.home(central),
+            reply_markup=self.home(central, bool(public_allowed), bool(allowed)),
         )
 
-    def home(self, central):
-        rows = [
-            [("النشر والاستطلاعات", "report:groups:pub:0")],
-            [("الحماية والإدارة — خاص", "report:groups:admin:0")],
-        ]
+    def home(self, central, has_public=True, has_admin=True):
+        rows = []
+        if has_public:
+            rows.append([("النشر والاستطلاعات", "report:groups:pub:0")])
+        if has_admin:
+            rows.append([("الحماية والإدارة — خاص", "report:groups:admin:0")])
         if central:
             rows.extend(
                 [
@@ -136,7 +177,7 @@ class BotReports:
             f"المشاركون المسجلون: {len(record.get('voters', {}))}",
         ]
         for option, count in zip(config["options"], values):
-            label = (option["text"] or option["emoji"])[:48]
+            label = (option["text"] or option["emoji"])
             lines.append(
                 f"{label}: {count} · {count / total:.1%}"
                 if total
@@ -312,27 +353,32 @@ class BotReports:
             await query.answer("التقارير في الخاص فقط", show_alert=True)
             return
         central, allowed = await self.scope(context.bot, uid)
-        if not central and not allowed:
+        public_allowed = await self.publication_scope(context.bot, uid, central)
+        if not public_allowed and not allowed:
             await query.answer("غير مصرح", show_alert=True)
             return
         await query.answer()
         parts = query.data.split(":")
         try:
-            await self.control(query, context.bot, uid, central, allowed, parts)
+            await self.control(
+                query, context.bot, uid, central, allowed, public_allowed, parts
+            )
         except Exception:
             await query.message.reply_text(
                 "تعذر إتمام التقرير؛ لم يُعلن نجاح أو إرسال غير مؤكد."
             )
 
-    async def control(self, query, bot, uid, central, allowed, parts):
+    async def control(self, query, bot, uid, central, allowed, public_allowed, parts):
         action = parts[1]
         if action == "home":
             await self.h["_panel_replace"](
-                query, "التقارير والإحصائيات", reply_markup=self.home(central)
+                query, "التقارير والإحصائيات",
+                reply_markup=self.home(central, bool(public_allowed), bool(allowed)),
             )
             return
         if action == "groups":
             kind, page = parts[2], max(0, int(parts[3]))
+            destinations = public_allowed if kind == "pub" else allowed if kind == "admin" else []
             rows = [
                 [
                     (
@@ -340,12 +386,12 @@ class BotReports:
                         f"report:{kind}:{cid}:0",
                     )
                 ]
-                for cid in allowed[page * 10 : page * 10 + 10]
+                for cid in destinations[page * 10 : page * 10 + 10]
             ]
             nav = []
             if page:
                 nav.append(("◀", f"report:groups:{kind}:{page - 1}"))
-            if (page + 1) * 10 < len(allowed):
+            if (page + 1) * 10 < len(destinations):
                 nav.append(("▶", f"report:groups:{kind}:{page + 1}"))
             rows.extend(([nav] if nav else []) + [[("رجوع", "report:home")]])
             await self.h["_panel_replace"](
@@ -354,7 +400,8 @@ class BotReports:
             return
         if action in ("pub", "admin", "csv", "preview"):
             cid = int(parts[2])
-            if cid not in allowed:
+            permitted = public_allowed if action in ("pub", "preview") else allowed
+            if cid not in permitted:
                 return
             if action == "pub":
                 page = max(0, int(parts[3]))
@@ -432,10 +479,7 @@ class BotReports:
                 "cid": cid,
             }
             controls = [[("PDF عربي — معاينة خاصة", f"report:pdf:{token}")]]
-            if central:
-                controls.append(
-                    [("اختيار وجهات نشر التقرير", f"report:targets:{token}:0")]
-                )
+            controls.append([("نشر النتائج", f"report:targets:{token}:0")])
             controls.append([("رجوع", "report:home")])
             await self.h["_panel_replace"](
                 query, "\n".join(lines), reply_markup=self.markup(controls)
@@ -448,7 +492,7 @@ class BotReports:
             or preview["expires"] <= time.monotonic()
         ):
             return
-        if preview["cid"] not in allowed:
+        if preview["cid"] not in public_allowed:
             return
         if action == "pdf":
             async with self.pdf_lock:
@@ -458,11 +502,11 @@ class BotReports:
             await bot.send_document(
                 chat_id=uid, document=file, caption="معاينة تقرير النشر والاستطلاعات"
             )
-        elif central and action in ("targets", "select"):
+        elif action in ("targets", "select"):
             page = max(0, int(parts[-1]))
             if action == "select":
                 cid = int(parts[3])
-                if cid not in allowed:
+                if cid not in public_allowed:
                     return
                 selected = preview["selected"]
                 selected.symmetric_difference_update({cid})
@@ -474,11 +518,11 @@ class BotReports:
                         f"report:select:{preview['token']}:{cid}:{page}",
                     )
                 ]
-                for cid in allowed[page * 10 : page * 10 + 10]
+                for cid in public_allowed[page * 10 : page * 10 + 10]
             ]
             if page:
                 rows.append([("◀", f"report:targets:{preview['token']}:{page - 1}")])
-            if (page + 1) * 10 < len(allowed):
+            if (page + 1) * 10 < len(public_allowed):
                 rows.append([("▶", f"report:targets:{preview['token']}:{page + 1}")])
             rows.extend(
                 [
@@ -492,10 +536,10 @@ class BotReports:
                 f"الوجهات المحددة: {len(preview['selected'])}",
                 reply_markup=self.markup(rows),
             )
-        elif central and action == "send" and not self.h["_release_locked"]():
+        elif action == "send" and not self.h["_release_locked"]():
             # Consume before first await: concurrent/old buttons cannot republish.
             self.previews.pop(uid, None)
-            selected = sorted(preview["selected"] & set(allowed))
+            selected = sorted(preview["selected"] & set(public_allowed))
             if not selected:
                 await query.message.reply_text("لم تحدد وجهة؛ لم يُنشر التقرير.")
                 return
@@ -507,7 +551,7 @@ class BotReports:
             async with self.send_lock:
                 for cid in selected:
                     if (
-                        not await self.h["_can_use_admin_panel"](bot, uid)
+                        not await self.may_publish_to(bot, uid, cid, central)
                         or self.h["_release_locked"]()
                     ):
                         failed += len(selected) - succeeded - failed
