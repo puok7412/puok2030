@@ -498,6 +498,8 @@ def features(text):
     strong = (
         bool(signals & {"bypass", "secret"})
         or "sexual" in categories
+        or "medical" in categories
+        or "academic" in categories
         or {"money", "guarantee"} <= signals
     )
     if (
@@ -578,6 +580,51 @@ def learned_confirmed(profile, entries):
                 (entry.get("model") for entry in matches if entry.get("model")), ""
             )
             return category, model
+    return None
+
+
+def human_confirmed_variant(profile, sample, models):
+    """Match a tightly related variant of a human-confirmed exact example.
+
+    This is intentionally stricter than review similarity: the message must
+    independently form the same strong abuse category and retain several
+    content terms. Numeric IDs/phone numbers and punctuation do not identify a
+    campaign, but a shared category or a single word never suffices.
+    """
+    if profile.get("protected") or not profile.get("strong"):
+        return None
+    current_tokens = {
+        token for token in profile.get("tokens", ())
+        if not token.isdigit() and len(token) >= 3
+    }
+    if len(current_tokens) < 3:
+        return None
+    current_signals = set(profile.get("signals", ()))
+    for key, model in list(models.items())[:300]:
+        if (
+            not isinstance(model, dict)
+            or model.get("enabled") is not True
+            or model.get("blocked_learning")
+            or model.get("human_confirmed_exact") is not True
+        ):
+            continue
+        reference = features(model.get("analysis_text") or model.get("text", ""))
+        reference_tokens = {
+            token for token in reference.get("tokens", ())
+            if not token.isdigit() and len(token) >= 3
+        }
+        if len(reference_tokens) < 3:
+            continue
+        overlap = current_signals & set(reference.get("signals", ()))
+        for category in set(profile.get("categories", ())) & set(
+            reference.get("categories", ())
+        ):
+            if not _strong_category_context(category, overlap):
+                continue
+            shared = current_tokens & reference_tokens
+            union = current_tokens | reference_tokens
+            if len(shared) >= 3 and len(shared) / max(1, len(union)) >= 0.65:
+                return category, key
     return None
 
 

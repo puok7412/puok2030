@@ -322,8 +322,8 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
     ), None) if exact else None
     trusted_exact = bool(trusted_entry or trusted_model)
     substantial_exact = bool(sample.get("attachments")) or (
-        len(sample.get("normalized", "")) >= 32
-        and len(normalize(sample.get("text", "")).split()) >= 6
+        len(sample.get("normalized", "")) >= 16
+        and len({token for token in profile.get("tokens", ()) if not token.isdigit()}) >= 3
     )
     if trusted_exact and substantial_exact:
         return Verdict(
@@ -336,6 +336,14 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
                 if trusted_entry and trusted_entry.get("model") in models
                 else ""
             ),
+        )
+    learned_variant = adaptive.human_confirmed_variant(profile, sample, models)
+    if learned_variant and not positive:
+        category, model_key = learned_variant
+        return Verdict(
+            "confirmed",
+            f"high-context human-confirmed {category} variant",
+            model_key,
         )
     learned_rule = adaptive.learned_confirmed(profile, entries)
     if learned_rule and not positive:
@@ -1774,11 +1782,16 @@ class GroupProtection:
                 )
                 incident["status"] = "safe_no_action"
             else:
+                # A prior suspect classifier may already have attached a model
+                # to the incident. Explicit human approval must still promote
+                # this exact content fingerprint to durable trusted knowledge.
+                learned_model = self.learn_exact(
+                    sample, cid, actor, trusted=bool(actor)
+                ) if actor else None
                 if not incident.get("model"):
                     incident["model"] = (
-                        verdict.model
-                        if verdict and verdict.model
-                        else self.learn_exact(sample, cid, actor, trusted=bool(actor))
+                        (verdict.model if verdict else None)
+                        or learned_model
                     )
                 if results.get("knowledge") is not True:
                     learned = (
@@ -3635,13 +3648,12 @@ class GroupProtection:
                     (present and is_supergroup and not is_admin, "\u0627\u0644\u0628\u0648\u062a \u0644\u064a\u0633 \u0645\u0634\u0631\u0641\u0627\u064b"),
                     (is_admin and not can_delete, "\u0646\u0642\u0635 \u0635\u0644\u0627\u062d\u064a\u0629 \u062d\u0630\u0641 \u0627\u0644\u0631\u0633\u0627\u0626\u0644"),
                     (is_admin and can_delete and not can_restrict, "\u0646\u0642\u0635 \u0635\u0644\u0627\u062d\u064a\u0629 \u062a\u0642\u064a\u064a\u062f \u0627\u0644\u0623\u0639\u0636\u0627\u0621"),
-                    (is_admin and can_delete and can_restrict and not reviewed, "\u0644\u0645 \u062a\u0643\u062a\u0645\u0644 \u0645\u0631\u0627\u062c\u0639\u0629 \u0641\u062a\u0631\u0629 \u0627\u0644\u0645\u0631\u0627\u0642\u0628\u0629"),
                 )
                 reason = next((label for condition, label in reasons if condition), "\u0645\u0624\u0647\u0644")
                 return {
                     "cid": cid, "title": chat.get("title", str(cid)),
                     "excluded": excluded, "present": present, "monitor": present,
-                    "enforce": present and is_supergroup and is_admin and can_delete and can_restrict and reviewed,
+                    "enforce": present and is_supergroup and is_admin and can_delete and can_restrict,
                     "reason": reason, "mode": self.mode(cid), "reviewed": reviewed,
                 }
 
@@ -3664,10 +3676,6 @@ class GroupProtection:
             item for item in report
             if str(item["cid"]) not in excluded_now
             and item.get("monitor" if mode == "MONITOR" else "enforce")
-            and (
-                mode != "ENFORCE"
-                or latest.get("groups", {}).get(str(item["cid"]), {}).get("monitor_reviewed") is True
-            )
         ]
         if not eligible:
             return {"ok": True, "changed": 0, "skipped": len(report), "eligible": 0}
@@ -3681,10 +3689,6 @@ class GroupProtection:
             eligible = [
                 item for item in eligible
                 if str(item["cid"]) not in excluded_now
-                and (
-                    mode != "ENFORCE"
-                    or latest.get("groups", {}).get(str(item["cid"]), {}).get("monitor_reviewed") is True
-                )
             ]
             if not eligible:
                 return {"ok": True, "changed": 0, "skipped": len(report), "eligible": 0}
@@ -4201,11 +4205,6 @@ class GroupProtection:
             self.generation += 1
             operation_generation = self.generation
             group = state["groups"].setdefault(str(cid), {"mode": "OFF"})
-            if mode == "ENFORCE" and not group.get("monitor_reviewed"):
-                await query.message.reply_text(
-                    "فعّل المراقبة فقط أولاً، ثم افتح السجل واعتمد مراجعته قبل الحماية الفعلية."
-                )
-                return
             group["mode"] = mode
             if mode == "MONITOR":
                 group["monitor_reviewed"] = False

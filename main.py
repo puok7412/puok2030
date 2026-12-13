@@ -162,10 +162,15 @@ for _log_target in [
             _log_target.removeFilter(_old_filter)
     _log_target.addFilter(_SAFE_LOG_FILTER)
 def _riyadh_log_time(timestamp):
-    return datetime.fromtimestamp(timestamp, ZoneInfo("Asia/Riyadh")).timetuple()
+    # logging.Formatter.converter receives LogRecord.created (seconds), but a
+    # few wrappers pass the record itself. Coerce explicitly so Python 3.13
+    # cannot leak a TypeError into each formatted log entry.
+    if hasattr(timestamp, "created"):
+        timestamp = timestamp.created
+    return datetime.fromtimestamp(float(timestamp), ZoneInfo("Asia/Riyadh")).timetuple()
 
 
-logging.Formatter.converter = _riyadh_log_time
+logging.Formatter.converter = staticmethod(_riyadh_log_time)
 for _library_log in ("telegram", "httpx", "httpcore", "apscheduler"):
     logging.getLogger(_library_log).setLevel(logging.WARNING)
 
@@ -907,11 +912,16 @@ def _voting_keyboard(chat_id, message_id, campaign_id=None, attach=True):
         InlineKeyboardButton(label, callback_data=f"{action}:{chat_id}:{message_id}")
         for label, action in zip(poll_options.labels(rec, config), poll_options.KEYS)
     ]
-    # Long labels use one button/row; emoji-only options use a compact two-column grid.
-    width = 1 if any(option["text"] for option in config["options"]) else 2
-    return InlineKeyboardMarkup(
-        [buttons[i : i + width] for i in range(0, len(buttons), width)]
+    # Text labels need the full row. Emoji-only three-option polls fit evenly
+    # on one row; two/four-option polls remain balanced two-column grids.
+    width = 1 if any(option["text"] for option in config["options"]) else (
+        3 if len(buttons) == 3 else 2
     )
+    rows = [buttons[i : i + width] for i in range(0, len(buttons), width)]
+    # Telegram clients render button rows in visual left-to-right order even
+    # in Arabic chats. Reverse each row only so the negative choice is nearest
+    # the bot avatar on the left while every button keeps its original action.
+    return InlineKeyboardMarkup([list(reversed(row)) for row in rows])
 
 
 async def _edit_voting_keyboard(bot, chat_id, message_id, markup_factory):
@@ -1060,8 +1070,8 @@ async def _sync_single_keyboard(context, chat_id, message_id):
     if lock.locked():
         return
     async with lock:
-        targets = {mid: False for mid in reaction_prompt_messages.get(key, [])}
-        targets[message_id] = True
+        targets = {message_id: True}
+        targets.update({mid: False for mid in reaction_prompt_messages.get(key, [])})
         before = copy.deepcopy(reactions_counters.get(key))
         for mid, attach in targets.items():
             try:
@@ -1933,18 +1943,19 @@ def _poll_ui_markup(sess, user_id=None):
             complete = bool(option.get("emoji")) if mode == "emoji" else bool(option.get("text")) if mode == "text" else bool(option.get("emoji") and option.get("text"))
             mark = "✓" if complete else "…"
             value = (option.get("emoji", "") + " " + option.get("text", "")).strip()
-            row = [button(f"{i + 1}. {mark} {value or 'غير مكتمل'}", f"edit:{i}")]
-            if len(options) > 2:
-                row.append(button("حذف", f"delete:{i}"))
+            rows.append([button(f"{i + 1}. {mark} {value or 'غير مكتمل'}", f"edit:{i}")])
+            controls = []
             if i:
-                row.append(button("↑", f"move:{i}:up"))
+                controls.append(button("⬆️", f"move:{i}:up"))
             if i + 1 < len(options):
-                row.append(button("↓", f"move:{i}:down"))
-            rows.append(row)
+                controls.append(button("⬇️", f"move:{i}:down"))
+            if len(options) > 2:
+                controls.append(button("حذف", f"delete:{i}"))
+            if controls:
+                rows.append(controls)
         if len(options) < 4:
             rows.append([button("إضافة خيار", "add")])
         rows.extend([
-            [button("تغيير الترتيب", "reorder")],
             [button("معاينة", "preview")],
             [button("متابعة", "next")],
             [button("رجوع", "back"), button("إلغاء", "cancel")],
@@ -3698,17 +3709,27 @@ async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reactions_counters[local_key] = previous
         await query.answer("تعذر حفظ الاختيار بأمان؛ لم تُغير الأصوات.", show_alert=True)
         return
-    if not await _confirm_remote_state(context.bot):
-        await query.answer(
-            "⚠️ اختيارك محفوظ محلياً فقط؛ لم يتأكد نسخه إلى تيليجرام.", show_alert=True
-        )
-        return
     try:
         await query.answer("تم تسجيل اختيارك." if changed else "هذا اختيارك الحالي.")
     except BadRequest:
         pass
     if campaign_id is not None:
-        await _sync_campaign_keyboards(context, campaign_id)
+        # Reflect the new count on the publication the voter just tapped before
+        # syncing the rest of a potentially large campaign.
+        tapped_message_id = query.message.message_id
+        try:
+            await _edit_voting_keyboard(
+                context.bot,
+                chat_id,
+                tapped_message_id,
+                lambda: _voting_keyboard(chat_id, message_id, campaign_id),
+            )
+        except TelegramError:
+            pass
+        await _sync_campaign_keyboards(
+            context, campaign_id,
+            priority_pair=(chat_id, query.message.message_id),
+        )
     else:
         await _sync_single_keyboard(context, chat_id, message_id)
     if thank_voter_once:
@@ -3755,7 +3776,7 @@ async def _delete_vote_thank(context):
         logger.debug("تعذر حذف رسالة شكر التصويت بعد انتهاء مدتها")
 
 
-async def _sync_campaign_keyboards(context, campaign_id):
+async def _sync_campaign_keyboards(context, campaign_id, priority_pair=None):
     """Pace synchronization; voting stays on publications, never legacy prompts."""
     _DIRTY_CAMPAIGNS.add(campaign_id)
     lock = _CAMPAIGN_SYNC_LOCKS.setdefault(campaign_id, asyncio.Lock())
@@ -3779,7 +3800,13 @@ async def _sync_campaign_keyboards(context, campaign_id):
             targets = {pair: False for pair in prompts}
             targets.update({pair: True for pair in bases})
             for cid, mid in sorted(
-                targets, key=lambda pair: (pair not in originals, pair[1], pair[0])
+                targets,
+                key=lambda pair: (
+                    pair != priority_pair,
+                    pair not in originals,
+                    pair[1],
+                    pair[0],
+                ),
             ):
                 base_mid = campaign_base_msg.get((campaign_id, cid), mid)
                 try:
@@ -4425,18 +4452,6 @@ async def rebroadcast_job(ctx: ContextTypes.DEFAULT_TYPE):
         sent_count, delivery_errors = (
             result if isinstance(result, tuple) and len(result) == 2 else (0, [])
         )
-        delivered = (
-            getattr(tmp, "_published_chat_ids", list(data.get("chosen_chats", [])))
-            if sent_count
-            else []
-        )
-        for cid in delivered:
-            try:
-                await ctx.bot.send_message(
-                    chat_id=cid, text=f"🔁 إعادة النشر {done}/{total}"
-                )
-            except TelegramError:
-                logger.warning("Republication progress notice failed for %s", cid)
         if not sent_count or delivery_errors:
             try:
                 await ctx.bot.send_message(
