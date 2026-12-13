@@ -38,7 +38,9 @@ PERMISSIONS = (
     "can_manage_topics",
 )
 TRANSLATE = str.maketrans("أإآٱىؤئةکیکلАаОоЕеСсРрХх", "اااايويهكيكلAaOoEeCcPpXx")
-MAX_MODELS = 500
+MAX_MODELS = 1000
+MAX_KNOWLEDGE_ENTRIES = 2000
+MAX_DAILY_KNOWLEDGE_PER_ACTOR = 40
 SECURITY_INDEX_TTL = 48 * 60 * 60
 SECURITY_INDEX_LIMIT = 10_000
 MODE_LABELS = {
@@ -318,21 +320,43 @@ class Verdict:
     model: str = ""
 
 
-def classify(sample, models, chat_id, repeated=False, knowledge=None):
+def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_index=None):
     knowledge = knowledge or {}
     analysis_text = sample.get("analysis_text") or sample.get("text", "")
     profile = adaptive.features(analysis_text)
     entries = knowledge.get("entries", {})
-    positive = adaptive.positive_match(sample, profile, entries)
+    positive = adaptive.positive_match(sample, profile, entries, knowledge_index)
     # A human-confirmed violation is stored separately from member restrictions.
     # Its normalized identity is independent of language, sender, message ID,
     # and source group. Legacy exact fingerprints remain readable.
     exact = sample.get("exact_fingerprint")
     learned_fp = sample.get("learned_fingerprint") or learning_fingerprint(sample)
     template_fp = learning_template_fingerprint(sample)
+    if knowledge_index is not None:
+        entry_keys = set()
+        for bucket, fingerprint in (
+            ("entry_learned", learned_fp),
+            ("entry_exact", exact),
+            ("entry_template", template_fp),
+        ):
+            if fingerprint:
+                entry_keys.update(knowledge_index.get(bucket, {}).get(fingerprint, ()))
+        entry_candidates = (entries[key] for key in entry_keys if key in entries)
+        model_keys = set()
+        for bucket, fingerprint in (
+            ("model_learned", learned_fp),
+            ("model_exact", exact),
+            ("model_template", template_fp),
+        ):
+            if fingerprint:
+                model_keys.update(knowledge_index.get(bucket, {}).get(fingerprint, ()))
+        model_candidates = ((key, models[key]) for key in model_keys if key in models)
+    else:
+        entry_candidates = entries.values()
+        model_candidates = models.items()
     trusted_entry = next((
         entry
-        for entry in entries.values()
+        for entry in entry_candidates
         if isinstance(entry, dict)
         and entry.get("enabled") is True
         and entry.get("polarity") == "violation"
@@ -347,7 +371,7 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
     ), None) if exact else None
     trusted_model = next((
         (key, model)
-        for key, model in models.items()
+        for key, model in model_candidates
         if isinstance(model, dict)
         and model.get("enabled") is True
         and model.get("human_confirmed_exact") is True
@@ -363,9 +387,18 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
     trusted_campaign = None
     signature = adaptive.campaign_signature(analysis_text)
     if signature and adaptive.coded_ad_pattern(analysis_text):
+        campaign_keys = (
+            knowledge_index.get("model_campaign", {}).get(signature, ())
+            if knowledge_index is not None
+            else models
+        )
         trusted_campaign = next((
             (key, model)
-            for key, model in models.items()
+            for key, model in (
+                ((key, models[key]) for key in campaign_keys if key in models)
+                if knowledge_index is not None
+                else models.items()
+            )
             if isinstance(model, dict)
             and model.get("enabled") is True
             and model.get("human_confirmed_exact") is True
@@ -386,7 +419,16 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
         )
     if profile["protected"]:
         return Verdict("safe", "protective discussion context")
-    learned_variant = adaptive.human_confirmed_variant(profile, sample, models)
+    contextual_category = adaptive.confirmed_context(profile)
+    if contextual_category:
+        return Verdict(
+            "confirmed",
+            f"corroborated built-in {contextual_category} solicitation",
+            adaptive.context_model_key(contextual_category),
+        )
+    learned_variant = adaptive.human_confirmed_variant(
+        profile, sample, models, knowledge_index
+    )
     if learned_variant and not positive:
         category, model_key = learned_variant
         return Verdict(
@@ -394,7 +436,7 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
             f"high-context human-confirmed {category} variant",
             model_key,
         )
-    learned_rule = adaptive.learned_confirmed(profile, entries)
+    learned_rule = adaptive.learned_confirmed(profile, entries, knowledge_index)
     if learned_rule and not positive:
         category, model_key = learned_rule
         return Verdict(
@@ -416,7 +458,21 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None):
     )
     model_match = False
     words = set(sample.get("terms") or normalize(analysis_text).split())
-    for key, model in list(models.items())[:MAX_MODELS]:
+    if knowledge_index is not None:
+        indexed_keys = set()
+        for bucket, fingerprint in (
+            ("model_exact", sample.get("exact_fingerprint")),
+            ("model_learned", learned_fp),
+            ("model_template", template_fp),
+        ):
+            if fingerprint:
+                indexed_keys.update(knowledge_index.get(bucket, {}).get(fingerprint, ()))
+        for token in words:
+            indexed_keys.update(knowledge_index.get("model_terms", {}).get(token, ()))
+        model_items = ((key, models[key]) for key in indexed_keys if key in models)
+    else:
+        model_items = list(models.items())[:MAX_MODELS]
+    for key, model in model_items:
         learned = model.get("exact_chats", {}).get(str(chat_id), {})
         if (
             model.get("enabled")
@@ -560,6 +616,8 @@ class GroupProtection:
         self.measurements = adaptive.Measurements()
         self.arrivals = OrderedDict()
         self.fragments = OrderedDict()
+        self._durable_knowledge_index = None
+        self._durable_knowledge_index_key = None
         self.notice_limit = asyncio.Semaphore(3)
         self.notice_group_locks = {}
         self.recipient_locks = {}
@@ -637,7 +695,7 @@ class GroupProtection:
         if knowledge is not None:
             if (
                 type(knowledge.get("revision")) is not int
-                or len(knowledge["entries"]) > 1000
+                or len(knowledge["entries"]) > MAX_KNOWLEDGE_ENTRIES
                 or not isinstance(knowledge.get("history"), list)
                 or not isinstance(knowledge.get("reference_enabled"), dict)
             ):
@@ -768,6 +826,22 @@ class GroupProtection:
             state["knowledge_version"] = 1
         return data
 
+    def durable_knowledge_index(self, state=None, store=None):
+        state = state or self.state()
+        store = store or self.knowledge()
+        models = state.get("models", {})
+        entries = store.get("entries", {})
+        key = (
+            id(models), len(models), id(entries), len(entries),
+            store.get("revision", 0), self.generation,
+        )
+        if key != self._durable_knowledge_index_key:
+            self._durable_knowledge_index = adaptive.build_fingerprint_index(
+                models, entries
+            )
+            self._durable_knowledge_index_key = key
+        return self._durable_knowledge_index
+
     def prepare_permanent_knowledge(self):
         """Validate/migrate the durable knowledge envelope without clearing it."""
         raw = self.h["global_settings"].get("group_protection")
@@ -822,14 +896,15 @@ class GroupProtection:
         store = self.knowledge(create=True)
         key = adaptive.profile_key(sample, decision)
         entries = store["entries"]
+        created = False
         if key not in entries:
             today = int(time.time() // 86400)
-            issued = sum(
-                entry.get("actor_id") == actor
-                and int(entry.get("at", 0) // 86400) == today
-                for entry in entries.values()
-            )
-            if len(entries) >= 1000 or issued >= 20:
+            index = self.durable_knowledge_index(self.state(), store)
+            issued = index.get("daily_actor_entries", {}).get((actor, today), 0)
+            if (
+                len(entries) >= MAX_KNOWLEDGE_ENTRIES
+                or issued >= MAX_DAILY_KNOWLEDGE_PER_ACTOR
+            ):
                 return False
             analysis_text = "\n".join(sample.get("context", [])) or sample.get(
                 "analysis_text", sample.get("text", "")
@@ -856,10 +931,51 @@ class GroupProtection:
                 "source_incident": incident["id"],
                 "model": incident.get("model"),
                 "history": [],
+                "fingerprints": sorted(
+                    {
+                        value
+                        for value in (
+                            sample.get("exact_fingerprint"),
+                            learning_fingerprint(sample),
+                            learning_template_fingerprint(sample),
+                        )
+                        if value
+                    }
+                ),
+                "evidence": [],
             }
             store["revision"] += 1
+            self._durable_knowledge_index_key = None
+            created = True
+        entry = entries[key]
+        fingerprints = set(entry.get("fingerprints", ()))
+        fingerprints.update(
+            value
+            for value in (
+                sample.get("exact_fingerprint"),
+                learning_fingerprint(sample),
+                learning_template_fingerprint(sample),
+            )
+            if value
+        )
+        entry["fingerprints"] = sorted(fingerprints)
+        evidence = entry.setdefault("evidence", [])
+        incident_id = incident.get("id")
+        if incident_id and not any(item.get("incident_id") == incident_id for item in evidence):
+            evidence.append(
+                {
+                    "incident_id": incident_id,
+                    "chat_id": incident.get("chat_id"),
+                    "actor_id": actor,
+                    "actor_name": self.actor_name(actor),
+                    "at": incident.get("decided_at") or time.time(),
+                }
+            )
+            if not created:
+                store["revision"] += 1
+                self._durable_knowledge_index_key = None
         incident["knowledge_id"] = key
-        return entries[key].get("enabled") is True
+        return entry.get("enabled") is True
 
     def execution_enabled(self, incident, generation):
         cid = incident["chat_id"]
@@ -2003,6 +2119,7 @@ class GroupProtection:
                     "kind": "exact_learning",
                 }
             )
+        self._durable_knowledge_index_key = None
         return key
 
     def compact_samples(self):
@@ -2177,7 +2294,12 @@ class GroupProtection:
                 )
                 incident["status"] = "safe_no_action"
             else:
-                behavioral = bool(incident.get("behavioral_policy"))
+                # A moderator's explicit /x decision is content-level evidence,
+                # even when the incident was first discovered by the bounded
+                # flood detector. Persist its exact trusted fingerprint too;
+                # otherwise the behavioral-only branch would silently skip
+                # learn_exact and the same foreign-language ad could recur.
+                behavioral = bool(incident.get("behavioral_policy")) and not actor
                 if behavioral:
                     # This is a bounded behavioral decision, not a semantic
                     # knowledge rule. Never promote generic repetition into a
@@ -3475,22 +3597,20 @@ class GroupProtection:
         self.fingerprints[fpkey] = time.monotonic()
         while len(self.fingerprints) > 2048:
             self.fingerprints.popitem(last=False)
-        rules = {
-            key: value
-            for key, value in state["models"].items()
-            if value.get("scope") == "global"
-            and value.get("status") == "approved"
-            or value.get("exact_chats")
-            or value.get("human_confirmed_exact") is True
-        }
         knowledge = self.knowledge()
+        knowledge_index = self.durable_knowledge_index(state, knowledge)
+        rules = {
+            key: state["models"][key]
+            for key in knowledge_index["rule_keys"]
+            if key in state["models"]
+        }
         analysed = time.perf_counter()
         behavior = sample.get("behavioral_policy")
         if behavior:
             verdict = Verdict("confirmed", behavior["reason"])
         else:
             verdict = await asyncio.to_thread(
-                classify, sample, rules, cid, repeated, knowledge
+                classify, sample, rules, cid, repeated, knowledge, knowledge_index
             )
         if verdict.level == "safe" and sample.get("repeated_coded_campaign") is True:
             verdict = Verdict("suspect", "repeated_cross_sender_coded_promotion")
@@ -3509,7 +3629,7 @@ class GroupProtection:
             joined = "\n".join(body for _, _, body in fragments)
             combined = {**sample, "text": joined}
             context = await asyncio.to_thread(
-                classify, combined, {}, cid, False, knowledge
+                classify, combined, {}, cid, False, knowledge, knowledge_index
             )
             if context.level == "suspect":
                 verdict = Verdict("suspect", "fragmented_sender_context")
@@ -3827,9 +3947,17 @@ class GroupProtection:
                 active = self.state()
                 model = active["models"].get(verdict.model) if active else None
                 behavioral = bool(incident.get("behavioral_policy"))
+                builtin_context = verdict.model in {
+                    adaptive.context_model_key(category)
+                    for category in ("medical", "financial", "sexual")
+                }
                 source = self.sources.get(f"{cid}:{mid}")
                 if (
-                    (not behavioral and (not model or not model.get("enabled")))
+                    (
+                        not behavioral
+                        and not builtin_context
+                        and (not model or not model.get("enabled"))
+                    )
                     or not self.execution_enabled(incident, generation)
                     or (source and source["proof"] != incident["proof"])
                 ):
@@ -5369,6 +5497,20 @@ class GroupProtection:
                 "المرجع محلي بإصدار موثق؛ التصحيح الإداري للنماذج والبصمات من القوائم أدناه.",
             ],
         )
+        used = len(store["entries"])
+        model_used = len((self.state() or {}).get("models", {}))
+        lines.append(
+            f"السعة: النماذج {model_used}/{MAX_MODELS}، المعرفة {used}/{MAX_KNOWLEDGE_ENTRIES}."
+        )
+        if (
+            used >= int(MAX_KNOWLEDGE_ENTRIES * 0.8)
+            or model_used >= int(MAX_MODELS * 0.8)
+        ):
+            lines.append(
+                f"تنبيه اقتراب السعة: النماذج {model_used}/{MAX_MODELS}، "
+                f"المعرفة {used}/{MAX_KNOWLEDGE_ENTRIES}. "
+                "لن تُحذف المعرفة تلقائياً؛ راجع السعة والنسخة الخارجية."
+            )
         for index, (key, entry) in enumerate(
             entries[page * 10 : page * 10 + 10], page * 10 + 1
         ):

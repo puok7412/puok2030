@@ -235,6 +235,7 @@ _KEYBOARD_EDIT_LOCK = asyncio.Lock()
 _KEYBOARD_RESYNC_LOCK = asyncio.Lock()
 _KEYBOARD_CONFIRMED = {}
 _KEYBOARD_DEFERRED = {}
+_POLL_DISPLAY_CONFIRMED = {}
 _CAMPAIGN_KEYBOARD_RETRY_AT = {}
 _KEYBOARD_NEXT_AT = 0.0
 _KEYBOARD_CHAT_NEXT_AT = {}
@@ -879,6 +880,9 @@ def apply_persist_snapshot(data: Dict[str, Any], *, verify_metadata=False) -> No
         if bucket != "global_settings":
             globals()[bucket].clear()
         globals()[bucket].update(value)
+    # Older snapshots have no display preference; keep the compatibility
+    # default traditional without touching vote identities or option labels.
+    global_settings.setdefault("poll_display_enhanced", False)
     _PERSIST_EXTRAS = extras
     _STATE_META = metadata
     if not metadata:
@@ -897,6 +901,144 @@ def _poll_statistics(record, definition):
     return " | ".join(poll_options.labels(record, config))
 
 
+_POLL_TOTAL_FOOTER = re.compile(r"(?:\r?\n){0,2}\u2063إجمالي المشاركين: \d+\u2063$")
+
+
+def _poll_display_enhanced():
+    return global_settings.get("poll_display_enhanced", False) is True
+
+
+def _poll_option_text_limit():
+    return 20 if _poll_display_enhanced() else poll_options.MAX_NEW_OPTION_TEXT
+
+
+def _restore_telegram_objects(class_name, values):
+    if not values:
+        return []
+    module = sys.modules.get("telegram")
+    cls = getattr(module, class_name, None) if module else None
+    if cls is None:
+        return values
+    return [cls.de_json(value, None) if isinstance(value, dict) else value for value in values]
+
+
+def _poll_total_edit(message, record):
+    """Return a reversible text/caption edit; preserve the publisher body verbatim."""
+    source_data = message if isinstance(message, dict) else None
+    current_text = (
+        source_data.get("text") if source_data else getattr(message, "text", None)
+    )
+    current_caption = (
+        source_data.get("caption") if source_data else getattr(message, "caption", None)
+    )
+    if source_data:
+        kind = source_data.get("kind")
+        current = current_text if kind == "text" else (current_caption or "")
+        limit = 4096 if kind == "text" else 1024
+        entities = source_data.get("entities")
+    elif current_text is not None:
+        kind, current, limit = "text", current_text, 4096
+        entities = getattr(message, "entities", None)
+    else:
+        has_media = any(
+            getattr(message, field, None)
+            for field in ("photo", "video", "animation", "document", "audio")
+        )
+        if current_caption is None and not has_media:
+            return None
+        kind, current, limit = "caption", current_caption or "", 1024
+        entities = getattr(message, "caption_entities", None)
+    base = _POLL_TOTAL_FOOTER.sub("", current)
+    if _poll_display_enhanced():
+        config = poll_options.configuration(record, ("👍", "👎"))
+        total = sum(poll_options.counts(record, config))
+        footer = f"\n\n\u2063إجمالي المشاركين: {total}\u2063"
+        def telegram_length(value):
+            return len(value.encode("utf-16-le")) // 2
+
+        if telegram_length(base) + telegram_length(footer) <= limit:
+            base += footer
+    if base == current and not (source_data and not _poll_display_enhanced()):
+        return None
+    if source_data:
+        entities = _restore_telegram_objects("MessageEntity", entities)
+        preview = source_data.get("link_preview_options")
+        if preview:
+            preview = _restore_telegram_objects("LinkPreviewOptions", [preview])[0]
+        show_caption_above_media = source_data.get("show_caption_above_media")
+    else:
+        preview = getattr(message, "link_preview_options", None)
+        show_caption_above_media = getattr(message, "show_caption_above_media", None)
+    return {
+        "kind": kind,
+        "text": base,
+        "entities": entities,
+        "link_preview_options": preview,
+        "show_caption_above_media": show_caption_above_media,
+    }
+
+
+def _campaign_poll_source(message):
+    """Make a JSON-safe, reversible source snapshot for a published poll post."""
+    text = getattr(message, "text", None)
+    if text is not None:
+        kind, value, entities = "text", text, getattr(message, "entities", None)
+    else:
+        caption = getattr(message, "caption", None)
+        has_media = any(
+            getattr(message, field, None)
+            for field in ("photo", "video", "animation", "document", "audio")
+        )
+        if caption is None and not has_media:
+            return None
+        kind, value = "caption", caption or ""
+        entities = getattr(message, "caption_entities", None)
+    value = _POLL_TOTAL_FOOTER.sub("", value)
+    preview = getattr(message, "link_preview_options", None)
+    return {
+        "kind": kind,
+        "text": value if kind == "text" else None,
+        "caption": value if kind == "caption" else None,
+        "entities": [item.to_dict() for item in (entities or [])],
+        "link_preview_options": preview.to_dict() if preview else None,
+        "show_caption_above_media": getattr(
+            message, "show_caption_above_media", None
+        ),
+    }
+
+
+def _store_campaign_poll_source(record, chat_id, message_id, message):
+    source = _campaign_poll_source(message)
+    if not source:
+        return False
+    encoded = json.dumps(source, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    record.setdefault("poll_display_sources", {}).setdefault(digest, source)
+    record.setdefault("poll_display_posts", {})[f"{chat_id}:{message_id}"] = digest
+    return True
+
+
+def _get_campaign_poll_source(record, chat_id, message_id):
+    digest = record.get("poll_display_posts", {}).get(f"{chat_id}:{message_id}")
+    return record.get("poll_display_sources", {}).get(digest) if digest else None
+
+
+def _share_campaign_source_with_base_copies(record, campaign_id, source_chat, source_mid):
+    digest = record.get("poll_display_posts", {}).get(
+        f"{source_chat}:{source_mid}"
+    )
+    if not digest or digest not in record.get("poll_display_sources", {}):
+        return False
+    posts = record.setdefault("poll_display_posts", {})
+    changed = False
+    for (known_campaign, chat_id), message_id in campaign_base_msg.items():
+        key = f"{chat_id}:{message_id}"
+        if known_campaign == campaign_id and key not in posts:
+            posts[key] = digest
+            changed = True
+    return changed
+
+
 def _voting_keyboard(chat_id, message_id, campaign_id=None, attach=True):
     if campaign_id is None:
         rec = reactions_counters.get((chat_id, message_id))
@@ -911,7 +1053,10 @@ def _voting_keyboard(chat_id, message_id, campaign_id=None, attach=True):
     config = poll_options.configuration(rec, _get_reaction_pair(style))
     buttons = [
         InlineKeyboardButton(label, callback_data=f"{action}:{chat_id}:{message_id}")
-        for label, action in zip(poll_options.labels(rec, config), poll_options.KEYS)
+        for label, action in zip(
+            poll_options.labels(rec, config, enhanced=_poll_display_enhanced()),
+            poll_options.KEYS,
+        )
     ]
     # Text labels need the full row. Emoji-only three-option polls fit evenly
     # on one row; two/four-option polls remain balanced two-column grids.
@@ -925,7 +1070,9 @@ def _voting_keyboard(chat_id, message_id, campaign_id=None, attach=True):
     return InlineKeyboardMarkup([list(reversed(row)) for row in rows])
 
 
-async def _edit_voting_keyboard(bot, chat_id, message_id, markup_factory):
+async def _edit_voting_keyboard(
+    bot, chat_id, message_id, markup_factory, *, content_factory=None
+):
     global _KEYBOARD_NEXT_AT
     pair = (chat_id, message_id)
     if pair in _UNAVAILABLE_KEYBOARDS:
@@ -952,12 +1099,49 @@ async def _edit_voting_keyboard(bot, chat_id, message_id, markup_factory):
                 if kb
                 else None
             )
-            if pair in _KEYBOARD_CONFIRMED and _KEYBOARD_CONFIRMED[pair] == signature:
+            content_edit = content_factory() if content_factory else None
+            content_signature = (
+                (content_edit["kind"], content_edit["text"])
+                if content_edit else None
+            )
+            content_unchanged = (
+                content_factory is None
+                or _POLL_DISPLAY_CONFIRMED.get(pair) == content_signature
+            )
+            if (
+                pair in _KEYBOARD_CONFIRMED
+                and _KEYBOARD_CONFIRMED[pair] == signature
+                and content_unchanged
+            ):
                 return True
             try:
-                await bot.edit_message_reply_markup(
-                    chat_id=chat_id, message_id=message_id, reply_markup=kb
-                )
+                if content_edit:
+                    if content_edit["kind"] == "text":
+                        await bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            text=content_edit["text"],
+                            entities=content_edit.get("entities"),
+                            link_preview_options=content_edit.get(
+                                "link_preview_options"
+                            ),
+                            reply_markup=kb,
+                        )
+                    else:
+                        await bot.edit_message_caption(
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            caption=content_edit["text"],
+                            caption_entities=content_edit.get("entities"),
+                            show_caption_above_media=content_edit.get(
+                                "show_caption_above_media"
+                            ),
+                            reply_markup=kb,
+                        )
+                else:
+                    await bot.edit_message_reply_markup(
+                        chat_id=chat_id, message_id=message_id, reply_markup=kb
+                    )
             except BadRequest as exc:
                 error = str(exc).lower()
                 if (
@@ -1005,6 +1189,8 @@ async def _edit_voting_keyboard(bot, chat_id, message_id, markup_factory):
             _KEYBOARD_NEXT_AT = _KEYBOARD_NOW() + _KEYBOARD_EDIT_INTERVAL
             _KEYBOARD_CHAT_NEXT_AT[chat_id] = _KEYBOARD_NOW() + _KEYBOARD_CHAT_INTERVAL
             _KEYBOARD_CONFIRMED[pair] = signature
+            if content_factory is not None:
+                _POLL_DISPLAY_CONFIRMED[pair] = content_signature
             _KEYBOARD_DEFERRED.pop(pair, None)
             return True
     return False
@@ -1059,7 +1245,7 @@ async def _resync_all_keyboards(bot):
             await _sync_single_keyboard(ctx, cid, mid)
 
 
-async def _sync_single_keyboard(context, chat_id, message_id):
+async def _sync_single_keyboard(context, chat_id, message_id, display_message=None):
     key = (chat_id, message_id)
     _DIRTY_SINGLE_MESSAGES.add(key)
     if key not in reactions_counters:
@@ -1082,6 +1268,13 @@ async def _sync_single_keyboard(context, chat_id, message_id):
                     mid,
                     lambda attach=attach: _voting_keyboard(
                         chat_id, message_id, attach=attach
+                    ),
+                    content_factory=(
+                        lambda: _poll_total_edit(
+                            display_message, reactions_counters[key]
+                        )
+                        if display_message is not None and mid == message_id
+                        else None
                     ),
                 )
             except TelegramError:
@@ -1133,6 +1326,7 @@ global_settings = {
     "reactions_feature_enabled": True,
     "maintenance_mode": False,
     "default_reactions_enabled": True,
+    "poll_display_enhanced": False,
     "hide_links_default": False,
     "reaction_prompt_text": "✍️ شَارِكْنَا رَأْيَكَ عَبْرَ التَّفَاعُل أَدْنَاهُ 👇",  # ✅ الجديد
 }
@@ -2025,11 +2219,15 @@ def _poll_ui_status(sess):
         return f"تعديل الخيار رقم {int(ui.get('editing', 0)) + 1}. اختر الرمز أو أدخل النص."
     if stage == "input":
         field = ui.get("input_field")
-        prompt = "أرسل الرمز المطلوب." if field == "emoji" else f"أرسل نص الخيار (حتى {poll_options.MAX_NEW_OPTION_TEXT} حرفاً)."
+        prompt = "أرسل الرمز المطلوب." if field == "emoji" else f"أرسل نص الخيار (حتى {_poll_option_text_limit()} حرفاً)."
         return (ui.get("notice", "") + "\n" if ui.get("notice") else "") + prompt
     if stage == "preview":
         config = ui.get("poll", {})
-        labels = poll_options.labels({key: 0 for key in poll_options.KEYS}, config)
+        labels = poll_options.labels(
+            {key: 0 for key in poll_options.KEYS},
+            config,
+            enhanced=_poll_display_enhanced(),
+        )
         source = sess.text or ""
         if sess.media_list:
             source = (source + "\n" if source else "") + "[وسائط مرفقة]"
@@ -2114,7 +2312,7 @@ async def _handle_poll_ui_text(update, context, sess):
         value = (msg.text or "").strip()
         if field not in ("emoji", "text") or not isinstance(index, int) or not 0 <= index < len(ui.get("options", [])):
             return False
-        if not value or len(value) > (16 if field == "emoji" else poll_options.MAX_NEW_OPTION_TEXT):
+        if not value or len(value) > (16 if field == "emoji" else _poll_option_text_limit()):
             ui["notice"] = "القيمة غير صالحة؛ أعد إدخال الخيار."
             ui["revision"] = int(ui.get("revision", 0)) + 1
             await _show_poll_ui(context, uid, sess)
@@ -3656,6 +3854,13 @@ async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     key = (chat_id, message_id)
     before = copy.deepcopy(primary)
+    before_poll_sources = copy.deepcopy(
+        {
+            key: campaign_counters[campaign_id].get(key)
+            for key in ("poll_display_sources", "poll_display_posts")
+        }
+    ) if campaign_id is not None else None
+    poll_source_added = False
     previous_prompts = copy.deepcopy(reaction_prompt_messages.get(key))
     prompt_added = False
     if campaign_id is None and query.message.message_id != message_id:
@@ -3669,6 +3874,16 @@ async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_key = str(query.from_user.id)
     thank_voter_once = False
     try:
+        if campaign_id is not None:
+            if _get_campaign_poll_source(
+                primary, chat_id, query.message.message_id
+            ) is None:
+                poll_source_added = _store_campaign_poll_source(
+                    primary, chat_id, query.message.message_id, query.message
+                )
+            poll_source_added = _share_campaign_source_with_base_copies(
+                primary, campaign_id, chat_id, query.message.message_id
+            ) or poll_source_added
         changed = poll_options.select(primary, query.from_user.id, action)
         thanks_sent = primary.get("thanks_sent", {})
         thank_voter_once = bool(changed) and user_key not in thanks_sent
@@ -3698,11 +3913,18 @@ async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     key, {"like": 0, "dislike": 0, "voters": {}}
                 )
                 poll_options.select(local, query.from_user.id, action)
-        if (changed or prompt_added or thank_voter_once) and not save_state(sync=True):
+        if (
+            changed or prompt_added or thank_voter_once or poll_source_added
+        ) and not save_state(sync=True):
             raise ValueError("Local checkpoint failed")
     except (ValueError, KeyError, TypeError):
         primary.clear()
         primary.update(before)
+        if campaign_id is not None and poll_source_added:
+            for name in ("poll_display_sources", "poll_display_posts"):
+                primary.pop(name, None)
+                if before_poll_sources.get(name) is not None:
+                    primary[name] = before_poll_sources[name]
         if prompt_added:
             if previous_prompts is None:
                 reaction_prompt_messages.pop(key, None)
@@ -3720,24 +3942,15 @@ async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except BadRequest:
         pass
     if campaign_id is not None:
-        # Reflect the new count on the publication the voter just tapped before
-        # syncing the rest of a potentially large campaign.
-        tapped_message_id = query.message.message_id
-        try:
-            await _edit_voting_keyboard(
-                context.bot,
-                chat_id,
-                tapped_message_id,
-                lambda: _voting_keyboard(chat_id, message_id, campaign_id),
-            )
-        except TelegramError:
-            pass
         await _sync_campaign_keyboards(
             context, campaign_id,
             priority_pair=(chat_id, query.message.message_id),
+            display_message=query.message,
         )
     else:
-        await _sync_single_keyboard(context, chat_id, message_id)
+        await _sync_single_keyboard(
+            context, chat_id, message_id, display_message=query.message
+        )
     if thank_voter_once:
         try:
             user = query.from_user
@@ -3782,7 +3995,9 @@ async def _delete_vote_thank(context):
         logger.debug("تعذر حذف رسالة شكر التصويت بعد انتهاء مدتها")
 
 
-async def _sync_campaign_keyboards(context, campaign_id, priority_pair=None):
+async def _sync_campaign_keyboards(
+    context, campaign_id, priority_pair=None, display_message=None
+):
     """Pace synchronization; voting stays on publications, never legacy prompts."""
     _DIRTY_CAMPAIGNS.add(campaign_id)
     lock = _CAMPAIGN_SYNC_LOCKS.setdefault(campaign_id, asyncio.Lock())
@@ -3815,6 +4030,9 @@ async def _sync_campaign_keyboards(context, campaign_id, priority_pair=None):
                 ),
             ):
                 base_mid = campaign_base_msg.get((campaign_id, cid), mid)
+                display_source = _get_campaign_poll_source(
+                    campaign_counters[campaign_id], cid, mid
+                )
                 try:
                     ok = await _edit_voting_keyboard(
                         context.bot,
@@ -3822,6 +4040,23 @@ async def _sync_campaign_keyboards(context, campaign_id, priority_pair=None):
                         mid,
                         lambda cid=cid, base_mid=base_mid, attach=targets[cid, mid]: (
                             _voting_keyboard(cid, base_mid, campaign_id, attach)
+                        ),
+                        content_factory=(
+                            lambda source=display_source, cid=cid, mid=mid: (
+                                _poll_total_edit(
+                                    source, campaign_counters[campaign_id]
+                                )
+                                if source is not None
+                                else (
+                                    _poll_total_edit(
+                                        display_message,
+                                        campaign_counters[campaign_id],
+                                    )
+                                    if display_message is not None
+                                    and (cid, mid) == priority_pair
+                                    else None
+                                )
+                            )
                         ),
                     )
                 except TelegramError:
@@ -3995,10 +4230,11 @@ async def send_post_one_chat(
     publisher_id=None,
 ) -> Optional[int]:
     first_message_id: Optional[int] = None
+    first_message = None
     caption = sess.text
 
     async def send_content(method, **kwargs):
-        nonlocal first_message_id
+        nonlocal first_message_id, first_message
 
         def guard():
             if publisher_id is not None and _publishing_restriction(
@@ -4011,6 +4247,8 @@ async def send_post_one_chat(
         for message in messages:
             if message is not None:
                 first_message_id = first_message_id or message.message_id
+                if first_message is None:
+                    first_message = message
                 if not hasattr(sess, "_delivery_incomplete_chats"):
                     sess._delivery_incomplete_chats = set()
                 sess._delivery_incomplete_chats.add(chat_id)
@@ -4118,6 +4356,19 @@ async def send_post_one_chat(
     if not first_message_id:
         return None
 
+    # Persist one reversible source body for each published campaign post.
+    if (
+        sess.campaign_id is not None
+        and getattr(sess, "use_reactions", True)
+        and global_settings.get("reactions_feature_enabled", True)
+        and first_message is not None
+    ):
+        campaign_record = campaign_counters.get(sess.campaign_id)
+        if campaign_record is not None and _store_campaign_poll_source(
+            campaign_record, chat_id, first_message_id, first_message
+        ):
+            save_state()
+
     # توحيد رسالة الأساس للأزرار ضمن الحملة
     base_id_for_buttons = first_message_id
     if sess.campaign_id:
@@ -4186,6 +4437,16 @@ async def send_post_one_chat(
                 first_message_id,
                 lambda: _voting_keyboard(
                     chat_id, base_id_for_buttons, sess.campaign_id
+                ),
+                content_factory=(
+                    lambda: _poll_total_edit(
+                        first_message,
+                        campaign_counters[sess.campaign_id]
+                        if sess.campaign_id is not None
+                        else reactions_counters[(chat_id, base_id_for_buttons)],
+                    )
+                    if first_message is not None
+                    else None
                 ),
             )
         except TelegramError:
@@ -6639,12 +6900,19 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                     callback_data="panel:react_toggle",
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    "عرض التصويت: " + ("محسّن" if _poll_display_enhanced() else "تقليدي"),
+                    callback_data="panel:poll_display_toggle",
+                )
+            ],
             [InlineKeyboardButton("⬅️ رجوع", callback_data="panel:back")],
         ]
         try:
             await _panel_replace(
                 query,
-                f"👍 حالة التفاعلات: *{'مفعّلة' if on else 'معطّلة'}*",
+                f"👍 حالة التفاعلات: *{'مفعّلة' if on else 'معطّلة'}*\n"
+                f"العرض الحالي: *{'محسّن' if _poll_display_enhanced() else 'تقليدي'}*",
                 reply_markup=InlineKeyboardMarkup(rows),
                 parse_mode="Markdown",
             )
@@ -6672,12 +6940,57 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                     callback_data="panel:react_toggle",
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    "عرض التصويت: " + ("محسّن" if _poll_display_enhanced() else "تقليدي"),
+                    callback_data="panel:poll_display_toggle",
+                )
+            ],
             [InlineKeyboardButton("⬅️ رجوع", callback_data="panel:back")],
         ]
         try:
             await _panel_replace(
                 query,
                 f"✅ تم {'تشغيل' if now else 'إيقاف'} التفاعلات.\n\n👍 الحالة: *{'مفعّلة' if on else 'معطّلة'}*",
+                reply_markup=InlineKeyboardMarkup(rows),
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+        return
+
+    if data == "panel:poll_display_toggle":
+        enabled = not _poll_display_enhanced()
+        if not await _commit_admin_change(
+            context,
+            query.message,
+            global_settings,
+            actor_id=user_id,
+            poll_display_enhanced=enabled,
+        ):
+            return
+        add_log(
+            user_id,
+            "تغيير عرض التصويت إلى " + ("المحسّن" if enabled else "التقليدي"),
+        )
+        on = global_settings.get("reactions_feature_enabled", True)
+        rows = [
+            [InlineKeyboardButton(
+                f"{'⏹️ إيقاف' if on else '▶️ تشغيل'} التفاعلات",
+                callback_data="panel:react_toggle",
+            )],
+            [InlineKeyboardButton(
+                "عرض التصويت: " + ("محسّن" if enabled else "تقليدي"),
+                callback_data="panel:poll_display_toggle",
+            )],
+            [InlineKeyboardButton("⬅️ رجوع", callback_data="panel:back")],
+        ]
+        try:
+            await _panel_replace(
+                query,
+                "✅ تم حفظ إعداد عرض التصويت: *"
+                + ("محسّن" if enabled else "تقليدي")
+                + "*. يظهر التغيير على كل منشور عند تحديثه بالتصويت التالي.",
                 reply_markup=InlineKeyboardMarkup(rows),
                 parse_mode="Markdown",
             )

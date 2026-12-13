@@ -67,7 +67,7 @@ def counts(record, config):
     return values
 
 
-def labels(record, config):
+def labels(record, config, *, enhanced=False):
     values = counts(record, config)
     total = sum(values)
     result_mode = config.get("result_mode")
@@ -89,7 +89,10 @@ def labels(record, config):
             percent = value / total if total else 0
             result.append(f"{percent:.0%}")
         if result:
-            label = " · ".join(result) + (f" — {label}" if label else "")
+            if enhanced:
+                label = " │ ".join(result + ([label] if label else []))
+            else:
+                label = " · ".join(result) + (f" — {label}" if label else "")
         labels_out.append(label or str(value))
     return labels_out
 

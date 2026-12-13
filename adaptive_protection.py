@@ -105,7 +105,6 @@ REFERENCE = {
         "ربح يومي",
         "ارباح يوميه",
         "guaranteed",
-        "يومي",
     ),
     "effortless": (
         "من بيتك",
@@ -239,6 +238,9 @@ _MIXED = str.maketrans("aieobtmhksrdnfly", "اييوبتمهكسردنفلي")
 def normalized(text):
     text = (
         unicodedata.normalize("NFKC", text[:8192])
+        # U+FE73 ARABIC TAIL FRAGMENT survives NFKC and separates letters in
+        # the field evasion format. Remove it before token and context analysis.
+        .replace("\ufe73", "")
         .translate(_AR)
         .translate(_HOMO)
         .translate(_HOMO_EXTRA)
@@ -444,6 +446,92 @@ def features(text):
             signals.add(name)
     if re.search(r"https?\s*[:：]|www\.|t\s*\.\s*me/|[@＠]\s*[a-z0-9_]", text, re.I):
         signals.add("link")
+    # Contact channels support contextual decisions, but are never violations
+    # by themselves. Phone numbers are evaluated only with offer/document cues.
+    if re.search(r"(?<!\d)(?:\+?\d[\s().-]*){8,15}(?!\d)", cleaned):
+        signals.add("contact")
+    if re.search(r"[@＠]\s*[a-z0-9_]{3,}", text, re.I):
+        signals.add("contact")
+
+    # Health-platform references and availability language are common ways to
+    # advertise forged leave documents without using the literal word sickleave.
+    medical_context = any(
+        marker in compacted
+        for marker in (
+            dense("صحتي"), dense("سكليف"), dense("اجازة مرضية"),
+            dense("اعذار مرضية"), dense("عذر طبي"),
+        )
+    )
+    health_platform = dense("صحتي") in compacted
+    medical_service_intent = any(
+        dense(phrase) in compacted
+        for phrase in (
+            "\u062a\u0637\u0644\u0639 \u0633\u0643\u0644\u064a\u0641",
+            "\u062a\u0637\u0644\u0639 \u0627\u062c\u0627\u0632\u0629",
+            "\u062a\u0637\u0644\u0639 \u0639\u0630\u0631 \u0637\u0628\u064a",
+            "\u0627\u0633\u062a\u062e\u0631\u0627\u062c \u0633\u0643\u0644\u064a\u0641",
+            "\u0627\u0633\u062a\u062e\u0631\u0627\u062c \u0627\u062c\u0627\u0632\u0629",
+            "\u0646\u0637\u0644\u0639 \u0644\u0643",
+            "\u0646\u0633\u062a\u062e\u0631\u062c \u0644\u0643",
+            "\u0646\u0648\u0641\u0631 \u0644\u0643",
+            "\u0639\u0646\u062f\u0646\u0627 \u0633\u0643\u0644\u064a\u0641",
+            "\u0645\u062a\u0648\u0641\u0631 \u0633\u0643\u0644\u064a\u0641",
+        )
+    )
+    explicit_seller_offer = any(
+        dense(phrase) in compacted
+        for phrase in (
+            "\u0646\u0637\u0644\u0639 \u0644\u0643",
+            "\u0646\u0633\u062a\u062e\u0631\u062c \u0644\u0643",
+            "\u0646\u0648\u0641\u0631 \u0644\u0643",
+            "\u0627\u0639\u0645\u0644 \u0644\u0643",
+            "\u0627\u0633\u0648\u064a \u0644\u0643",
+        )
+    )
+    medical_procedure_question = (
+        "question" in signals
+        and bool(medical_context or health_platform)
+        and not explicit_seller_offer
+        and "bypass" not in signals
+    )
+    if health_platform and re.search(r"(?:عذر|اعذار|اجاز|مرض|سكليف)", compacted):
+        signals.add("document")
+    inventory_offer = any(
+        dense(phrase) in compacted
+        for phrase in (
+            "عندي اعذار", "عندها الاعذار", "معي اعذار", "متوفر عذر",
+            "نوفر اعذار", "عندي اجازه", "متوفر سكليف",
+        )
+    )
+    # A work-absence pitch plus duration and a contact invitation is itself a
+    # clear service solicitation, even when it omits medical terminology.
+    wants_absence = any(
+        dense(phrase) in compacted
+        for phrase in (
+            "تبي تغيب", "تبغى تغيب", "ودك تغيب", "تحتاج تغيب",
+            "تبي ترتاح من الدوام", "تبغى اجازه من الدوام",
+        )
+    )
+    has_work_duration = "دوام" in compacted and any(
+        dense(term) in compacted
+        for term in ("يومين", "يوم", "اسبوع", "اسبوعين", "كم يوم")
+    )
+    absence_pitch = wants_absence and has_work_duration and "contact" in signals
+    if absence_pitch:
+        signals.update(("document", "offer", "medical_solicitation"))
+    elif "document" in signals and "contact" in signals and "offer" in signals:
+        signals.add("medical_solicitation")
+    elif (
+        health_platform
+        and medical_service_intent
+        and "contact" in signals
+        and not medical_procedure_question
+    ):
+        signals.update(("document", "offer", "medical_solicitation"))
+    elif health_platform and inventory_offer and "contact" in signals:
+        signals.update(("document", "offer", "medical_solicitation"))
+    elif medical_context and inventory_offer and "contact" in signals:
+        signals.update(("document", "offer", "medical_solicitation"))
     if sum(symbol in text for symbol in ("🍆", "🍑", "💦", "🔞")) >= 2:
         signals.add("sexual_symbols")
     protective = any(
@@ -460,7 +548,7 @@ def features(text):
             "توعية",
         )
     )
-    protected = protective or (
+    protected = protective or medical_procedure_question or (
         "question" in signals and not signals & {"request", "offer", "contact", "link"}
     )
     categories = set()
@@ -474,6 +562,8 @@ def features(text):
     if "document" in signals and (
         ("bypass" in signals and contact) or ("offer" in signals and contact)
     ):
+        categories.add("medical")
+    if "medical_solicitation" in signals and contact:
         categories.add("medical")
     if (
         "academic" in signals
@@ -517,6 +607,126 @@ def features(text):
     }
 
 
+def confirmed_context(profile):
+    """Return only tightly corroborated, context-level automatic rules."""
+    if profile.get("protected"):
+        return ""
+    signals = set(profile.get("signals", ()))
+    categories = set(profile.get("categories", ()))
+    if "medical" in categories and "medical_solicitation" in signals:
+        return "medical"
+    if (
+        "financial" in categories
+        and {"money", "contact", "guarantee"} <= signals
+        and signals & {"offer", "effortless"}
+        and "cars" not in signals
+    ):
+        return "financial"
+    if (
+        "sexual" in categories
+        and "contact" in signals
+        and signals & {"sexual_solicitation", "sexual_symbols"}
+    ):
+        return "sexual"
+    return ""
+
+
+def context_model_key(category):
+    if category not in {"medical", "financial", "sexual"}:
+        return ""
+    return f"builtin_context:{category}:v1"
+
+
+def build_fingerprint_index(models, entries):
+    """Build a derived in-memory index from durable knowledge, never persisted.
+
+    The backing model/entry records remain authoritative in the Telegram
+    checkpoint. Rebuilding after restore keeps this cache disposable and avoids
+    index/schema drift overwriting learned records.
+    """
+    index = {
+        "rule_keys": set(),
+        "model_exact": {},
+        "model_learned": {},
+        "model_template": {},
+        "model_campaign": {},
+        "model_attachment": {},
+        "model_visual": {},
+        "model_terms": {},
+        "entry_exact": {},
+        "entry_learned": {},
+        "entry_template": {},
+        "safe_exact": {},
+        "entries_by_category": {},
+        "confirmed_by_category_signal": {},
+        "review_by_token": {},
+        "variant_by_token": {},
+        "variant_profiles": {},
+        "daily_actor_entries": {},
+    }
+
+    def add(bucket, value, key):
+        if value:
+            index[bucket].setdefault(value, set()).add(key)
+
+    for key, model in models.items():
+        if not isinstance(model, dict):
+            continue
+        if (
+            model.get("scope") == "global" and model.get("status") == "approved"
+        ) or model.get("exact_chats") or model.get("human_confirmed_exact") is True:
+            index["rule_keys"].add(key)
+        add("model_exact", model.get("exact_fingerprint"), key)
+        add("model_learned", model.get("learned_fingerprint"), key)
+        add("model_template", model.get("template_fingerprint"), key)
+        add("model_campaign", model.get("campaign_signature"), key)
+        for attachment in model.get("attachments", ()):
+            add("model_attachment", attachment, key)
+        for visual in model.get("visual_hashes", ()):
+            add("model_visual", visual, key)
+        terms = set(model.get("terms", ()))
+        if not terms:
+            terms.update(
+                normalized(model.get("analysis_text") or model.get("text", "")).split()
+            )
+        if model.get("human_confirmed_exact") is True and model.get("enabled") is True:
+            variant_tokens = {t for t in terms if len(t) >= 3 and not t.isdigit()}
+            for token in variant_tokens:
+                add("variant_by_token", token, key)
+        for term in terms:
+            add("model_terms", term, key)
+
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        add("entry_exact", entry.get("fingerprint"), key)
+        add("entry_learned", entry.get("learned_fingerprint"), key)
+        add("entry_template", entry.get("template_fingerprint"), key)
+        polarity = entry.get("polarity")
+        if polarity == "safe" and entry.get("enabled") is True:
+            add("safe_exact", entry.get("fingerprint"), key)
+        if entry.get("enabled") is True and polarity == "violation":
+            profile = entry.get("profile", {})
+            tokens = set(profile.get("tokens", ()))
+            signals = set(profile.get("signals", ()))
+            for token in tokens:
+                add("review_by_token", token, key)
+            category = entry.get("category")
+            if category:
+                index["entries_by_category"].setdefault(category, set()).add(key)
+                if entry.get("level") in ("acquired", "reference"):
+                    for signal in signals:
+                        add("confirmed_by_category_signal", (category, signal), key)
+        actor = entry.get("actor_id")
+        timestamp = entry.get("at")
+        if actor is not None and isinstance(timestamp, (int, float)):
+            bucket = (actor, int(timestamp // 86400))
+            index["daily_actor_entries"][bucket] = (
+                index["daily_actor_entries"].get(bucket, 0) + 1
+            )
+    return index
+
+
 def profile_key(sample, polarity):
     return hashlib.sha256(
         (polarity + ":" + sample["exact_fingerprint"]).encode()
@@ -548,7 +758,7 @@ def learned_review(profile, entries):
     return ""
 
 
-def learned_confirmed(profile, entries):
+def learned_confirmed(profile, entries, knowledge_index=None):
     """Return (category, model) only when two distinct human cases agree.
 
     This is a bounded rule, not a probability score. An exact learned fingerprint
@@ -560,7 +770,21 @@ def learned_confirmed(profile, entries):
     signals = set(profile.get("signals", ()))
     for category in profile.get("categories", ()):
         matches = []
-        for entry in entries.values():
+        candidate_keys = None
+        if knowledge_index is not None:
+            candidate_keys = set()
+            for signal in signals:
+                candidate_keys.update(
+                    knowledge_index.get("confirmed_by_category_signal", {}).get(
+                        (category, signal), ()
+                    )
+                )
+        candidates = (
+            (entries[key] for key in candidate_keys if key in entries)
+            if candidate_keys is not None
+            else entries.values()
+        )
+        for entry in candidates:
             if (
                 not isinstance(entry, dict)
                 or entry.get("enabled") is not True
@@ -583,7 +807,7 @@ def learned_confirmed(profile, entries):
     return None
 
 
-def human_confirmed_variant(profile, sample, models):
+def human_confirmed_variant(profile, sample, models, knowledge_index=None):
     """Match a tightly related variant of a human-confirmed exact example.
 
     This is intentionally stricter than review similarity: the message must
@@ -600,7 +824,16 @@ def human_confirmed_variant(profile, sample, models):
     if len(current_tokens) < 3:
         return None
     current_signals = set(profile.get("signals", ()))
-    for key, model in list(models.items())[:300]:
+    if knowledge_index is not None:
+        candidates = set()
+        for token in current_tokens:
+            candidates.update(
+                knowledge_index.get("variant_by_token", {}).get(token, ())
+            )
+        model_items = ((key, models[key]) for key in candidates if key in models)
+    else:
+        model_items = list(models.items())[:300]
+    for key, model in model_items:
         if (
             not isinstance(model, dict)
             or model.get("enabled") is not True
@@ -608,7 +841,13 @@ def human_confirmed_variant(profile, sample, models):
             or model.get("human_confirmed_exact") is not True
         ):
             continue
-        reference = features(model.get("analysis_text") or model.get("text", ""))
+        reference = (
+            knowledge_index.get("variant_profiles", {}).get(key)
+            if knowledge_index is not None
+            else None
+        )
+        if reference is None:
+            reference = features(model.get("analysis_text") or model.get("text", ""))
         reference_tokens = {
             token for token in reference.get("tokens", ())
             if not token.isdigit() and len(token) >= 3
@@ -643,14 +882,23 @@ def _strong_category_context(category, signals):
     )
 
 
-def positive_match(sample, profile, entries):
+def positive_match(sample, profile, entries, knowledge_index=None):
     # Exact accepted text may suppress weak review only; it is not an allow rule.
-    return not profile["strong"] and any(
+    if profile["strong"]:
+        return False
+    if knowledge_index is not None:
+        keys = knowledge_index.get("safe_exact", {}).get(
+            sample.get("exact_fingerprint"), ()
+        )
+        candidates = (entries[key] for key in keys if key in entries)
+    else:
+        candidates = entries.values()
+    return any(
         entry.get("enabled")
         and entry.get("polarity") == "safe"
         and entry.get("fingerprint") == sample["exact_fingerprint"]
         and entry.get("profile", {}).get("signals") == profile["signals"]
-        for entry in entries.values()
+        for entry in candidates
     )
 
 
