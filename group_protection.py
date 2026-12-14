@@ -330,6 +330,90 @@ class Verdict:
     model: str = ""
 
 
+# Bounded cues for common colloquial abuse. Explicit vulgar terms can
+# request review; ambiguous terms, contact and medical topics need context.
+# This fallback can request human review, never authorize enforcement itself.
+_COLLOQUIAL_SEXUAL_MARKER = re.compile(
+    r"(?<!\w)(?:قحبه|قحبات|قحاب|شرموطه|شرموطات|شراميط|متناكه|متناكات|متناك|عاهره|عاهرات|"
+    r"دعاره|سكس|اباحيه|اباحي|اباحيات|طيز|طيزها)(?!\w)"
+)
+# Ambiguous descriptors are review cues, not a prohibited-word blacklist.
+# Recognize isolated short pitches, or require independent contextual cues
+# for longer sentences; exempt clearly ordinary contexts.
+_SOFT_SEXUAL_PHRASE = re.compile(
+    r"(?<!\w)(?:(?:بيضا|بيضاء|بيضه)\s+(?:سمينه|ممتلئه)|(?:سمينه|ممتلئه)\s+(?:بيضا|بيضاء|بيضه)|"
+    r"(?:صدر|صدرها|صدور)\s+(?:كبير|كبيره)|(?:طيز|طيزها)\s+(?:كبير|كبيره)|"
+    r"(?:رقص|رقصه|ترقص)\s+(?:حلو|حلوه)|لحس|يلحس|تلحس|الحس|نيك)(?!\w)"
+)
+_SOFT_PERSON_CONTEXT = re.compile(
+    r"(?<!\w)(?:بنت|بنات|حرمه|حريم|صبيه|انثي|جسمها|جسم|صدرها|مؤخره|مؤخرتها|جريئه|عاريه|حميم|خاص)(?!\w)"
+)
+_BENIGN_SOFT_CONTEXT = re.compile(
+    r"(?<!\w)(?:سياره|سيارات|قير|مكينه|محرك|كفر|كفرات|قطع غيار|فلتر|قط|قطه|القط|القطه|كلب|الكلب|"
+    r"دجاج|دجاجه|الدجاج|طبخ|وصفه|وجبه|لحم|اكل|بطه|مطبخ|طبيب|عياده|مستشفي|اعراض|علاج|الم|"
+    r"عرس|حفل|حفله|مهرجان|فرقه|مسرح|مدرسه|عرض فني)(?!\w)"
+)
+_PRIVATE_INVITATION = re.compile(
+    r"(?<!\w)(?:يدخل(?:ون)?|ادخل|تعال(?:وا)?|يجي|كلمني|يكلمني|يكلم(?:ني)?|كلم|راسلني|يراسل(?:ني)?|راسل|"
+    r"ارسل|يرسل|تواصل(?:وا)?|يتواصل|يواصل|يطلب|اطلب|ابعث|ابعت|يبعث|يبعت)"
+    r"\s+(?:(?:معي|لي|في|علي|علي ال|علي الخاص|علي خاص)\s+)?(?:خاص|الخاص|خاصي|بالخاص|للخاص)(?!\w)"
+)
+_OFFER_INTENT = re.compile(
+    r"(?<!\w)(?:(?:الي|اللي|من|مين)\s+(?:يبي|يبيها|يبغي|يبغا|يبغى|يريد|حاب|يحتاج|يدور)|"
+    r"للراغبين|متوفر(?:ه)?|موجود(?:ه)?|عندي|عندنا|نوفر|نرتب|اقدر اوفر)(?!\w)"
+)
+_PRIVATE_CHANNEL = re.compile(r"(?<!\w)(?:خاص|الخاص|خاصي|بالخاص|للخاص)(?!\w)")
+_MEDICAL_DOCUMENT = re.compile(
+    r"(?<!\w)(?:اجازه مرضيه|اجازات مرضيه|سكليف|سكليفات|عذر طبي|اعذار طبيه|تقرير مرضي|تقارير مرضيه)(?!\w)"
+)
+_MEDICAL_SELLER = re.compile(
+    r"(?<!\w)(?:استخراج|نستخرج|استخرج|نطلع|اطلع|بيع|نوفر|توفير|اصدار|نصدر|تجهيز|متوفر|متوفره)(?!\w)"
+)
+_MEDICAL_FEE = re.compile(
+    r"(?<!\w)(?:مقابل مبلغ|مقابل رسوم|مقابل المال|برسوم|بمبلغ|بسعر|بفلوس|للبيع|مقابل دفع)(?!\w)"
+)
+_REPORT_OR_EXPLANATION = re.compile(
+    r"(?<!\w)(?:احذر|تحذير|ممنوع|توعيه|ابلغ|بلغوا|نبلغ|بلاغ عن|رساله مخالفه|رسائل مخالفه|"
+    r"معني كلمه|شرح كلمه|معناها|مثال علي|هل هذا|هل هذي|هل يجوز|هل يمكن|هل يعتبر|كيف|"
+    r"ما معني|ما المقصود|النظام الرسمي|اجراء رسمي|عن طريق المستشفي|من المستشفي|من المستوصف)(?!\w)"
+)
+
+
+def colloquial_review_category(text, profile, reference_enabled):
+    if profile.get("protected"):
+        return ""
+    cleaned = adaptive.normalized(text)
+    if not cleaned or _REPORT_OR_EXPLANATION.search(cleaned):
+        return ""
+    contact = bool(_PRIVATE_INVITATION.search(cleaned)) or (
+        bool(_OFFER_INTENT.search(cleaned))
+        and bool(_PRIVATE_CHANNEL.search(cleaned))
+    )
+    if reference_enabled.get("sexual", True):
+        # Explicit vulgar sexual terms can justify private human review even
+        # without an invitation. They never directly justify a punishment.
+        if _COLLOQUIAL_SEXUAL_MARKER.search(cleaned):
+            return "sexual"
+        soft_matches = list(_SOFT_SEXUAL_PHRASE.finditer(cleaned))
+        if soft_matches and not _BENIGN_SOFT_CONTEXT.search(cleaned) and (
+            _SOFT_SEXUAL_PHRASE.fullmatch(cleaned)
+            or contact
+            or bool(_OFFER_INTENT.search(cleaned))
+            or len(soft_matches) >= 2
+            or bool(_SOFT_PERSON_CONTEXT.search(cleaned))
+        ):
+            return "sexual"
+    if (
+        reference_enabled.get("medical", True)
+        and not re.match(r"^(?:هل|وش|ايش|كيف|متي|وين|كم|ماذا|ما هي|من وين)(?!\w)", cleaned)
+        and _MEDICAL_DOCUMENT.search(cleaned)
+        and _MEDICAL_SELLER.search(cleaned)
+        and _MEDICAL_FEE.search(cleaned)
+    ):
+        return "medical"
+    return ""
+
+
 def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_index=None):
     knowledge = knowledge or {}
     analysis_text = sample.get("analysis_text") or sample.get("text", "")
@@ -569,6 +653,11 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
         return Verdict("safe", "accepted exact weak context; no new danger")
     if categories or acquired:
         return Verdict("suspect", categories[0] if categories else acquired)
+    colloquial_category = colloquial_review_category(
+        analysis_text, profile, knowledge.get("reference_enabled", {})
+    )
+    if colloquial_category:
+        return Verdict("suspect", colloquial_category)
     if (
         advertising
         or model_match
