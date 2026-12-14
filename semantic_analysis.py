@@ -253,3 +253,220 @@ def corroborated_enforcement_overlay(level: str, reason: str, signal, text: str)
     except Exception:
         return None
     return None
+
+
+# Optional, event-driven FREE OpenAI moderation only. No generation endpoint,
+# no paid-model fallback, no external image/audio uploads, no API calls on idle.
+# Set OK_FREE_MODERATION_API_KEY in Render Environment to activate.
+import asyncio
+import hashlib
+import math
+import re
+import time
+from collections import OrderedDict, deque
+
+FREE_MODERATION_URL = "https://api.openai.com/v1/moderations"
+FREE_MODERATION_MODEL = "omni-moderation-latest"
+FREE_MODERATION_KEY = "OK_FREE_MODERATION_API_KEY"
+_FREE_SKIP_REASONS = frozenset((
+    "protective discussion context", "accepted exact weak context; no new danger",
+))
+_FREE_CATEGORIES = ("sexual", "sexual/minors", "harassment", "harassment/threatening",
+                    "hate", "hate/threatening", "illicit", "illicit/violent")
+_FREE_CACHE_MAX = 1024
+_FREE_CACHE_TTL = 600
+_FREE_RATE_WINDOW = 60
+_FREE_MAX_CALLS_PER_MINUTE = 120
+
+
+def free_moderation_enabled():
+    return bool(os.getenv(FREE_MODERATION_KEY, "").strip())
+
+
+def free_moderation_input(text):
+    """Minimize contact identifiers. Only message text, never Telegram metadata.
+
+    Do not send actual/suspected CSAM, images, or attachments. Text containing
+    recognizable minor-related sexual danger stays in the local review flow.
+    Redaction is not a guarantee of anonymity for names in free-form prose.
+    """
+    if not isinstance(text, str):
+        return ""
+    text = unicodedata.normalize("NFKC", text[:8192])
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf" and
+                   (unicodedata.category(ch) != "Cc" or ch in "\n\r\t"))
+    text = re.sub(r"https?://[^\s<>]+|\b(?:t\.me/|wa\.me/|www\.)[^\s<>]+", "[رابط]", text, flags=re.I)
+    text = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[بريد]", text)
+    text = re.sub(r"[@＠][\w.]{2,}", "[حساب]", text)
+    text = re.sub(r"(?<!\d)(?:\+?\d[\s().-]*){9,18}(?!\d)", "[رقم] ", text)
+    text = re.sub(r"\b(?:\d[ -]?){9,}\b", "[رقم] ", text)
+    text = " ".join(text.split())
+    return text if sum(ch.isalpha() for ch in text) >= 2 else ""
+
+
+def free_child_safety_hold(text):
+    """Conservative local hold on possible minor sexual exploitation; no upload."""
+    import adaptive_protection as adaptive
+    body = adaptive.dense(text)
+    minor = ("طفل","طفله","اطفال","قاصر","قاصره","قاصرين","صغيره","تحت18","دون18","minor","child","underage","under18","teenage")
+    sexual = ("جنس","اباح","عاري","عاريه","عارية","سكس","تحرش","اغتصاب","استغلال","حميم","صورجريئه","nude","sexual","sex","porn","rape","exploit")
+    return any(adaptive.dense(c) in body for c in minor) and any(adaptive.dense(c) in body for c in sexual)
+
+
+def free_moderation_candidate(level, reason, text):
+    if level == "confirmed" or reason in _FREE_SKIP_REASONS or not free_moderation_enabled():
+        return False
+    return not free_child_safety_hold(text) and bool(free_moderation_input(text))
+
+
+def parse_free_moderation(payload):
+    """Strictly read a single moderation response; flags are not guilt scores."""
+    try:
+        result = payload["results"]
+        if not isinstance(result, list) or len(result) != 1:
+            return None
+        entry = result[0]
+        categories, scores = entry["categories"], entry["category_scores"]
+        if not isinstance(categories, dict) or not isinstance(scores, dict):
+            return None
+        out = {}
+        for key in _FREE_CATEGORIES:
+            if categories.get(key) is not True:
+                continue
+            score = scores.get(key)
+            if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or not 0 <= score <= 1:
+                return None
+            out[key] = float(score)
+        # Require an actual provider result, including a valid sexual flag.
+        if type(categories.get("sexual")) is not bool:
+            return None
+        return out
+    except (KeyError, TypeError, IndexError):
+        return None
+
+
+def free_moderation_overlay(flags, text, profile, reference_enabled):
+    """A provider signal may advance to review. For automated enforcement,
+    require strong sexual flag AND independent policy-specific solicitation
+    cues, excluding legitimate questions, warnings and child-safety holds.
+    Other provider categories are review only, not proof of fraud/crime.
+    """
+    if not flags or profile.get("protected") or free_child_safety_hold(text):
+        return None
+    import adaptive_protection as adaptive
+    signals = set(profile.get("signals", ()))
+    compact = adaptive.dense(text)
+    contact = "contact" in signals or bool(re.search(r"https?://|@[A-Za-z0-9_]{3,}|\d{9,}", text))
+    # A contact invitation on its own is not an independent sexual cue.
+    # Keep questions, medical discussions, quotes and warnings conservative.
+    invite = any(adaptive.dense(word) in compact for word in
+                 ("ادخل خاص","يدخل خاص","تعال خاص","كلمني خاص","راسلني","يكلمني","واتساب","dm me","message me","private chat"))
+    sexual_cue = bool(signals & {"sexual", "sexual_solicitation", "sexual_symbols", "body"})
+    offer_cue = any(adaptive.dense(word) in compact for word in
+                    ("للراغبين","موجوده","متوفره","لقاء","سهره","للكبار","للتعارف","اللي يبي","الي يبي","مين يبي","من يبي","اعرض عليك","عندي بنت","available","meetup","adults only"))
+    warning = any(adaptive.dense(word) in compact for word in
+                  ("تحذير","احذر","انتبه","بلاغ","تبليغ","تحرش","ضحايا","هل هذا","كيف امنع","مثال على","warning","report abuse"))
+    if reference_enabled.get("sexual", True) and "sexual" in flags:
+        corroborated = ((contact or invite) and (sexual_cue or offer_cue))
+        if (flags["sexual"] >= .90 and corroborated and not warning
+                and not ("cars" in signals and not sexual_cue)
+                and "sexual/minors" not in flags):
+            return ("confirmed", "sexual", "free_ai_sexual_corroborated")
+        return ("suspect", "sexual", "free_ai_sexual_review")
+    if "sexual/minors" in flags:
+        return ("suspect", "sexual", "free_ai_minor_safety_review")
+    if any(k in flags for k in ("harassment","harassment/threatening","hate","hate/threatening")):
+        return ("suspect", "unsolicited", "free_ai_abuse_review")
+    if any(k in flags for k in ("illicit","illicit/violent")):
+        category = next((c for c in ("medical","financial","phishing","academic")
+                         if c in profile.get("categories", ()) and reference_enabled.get(c, True)), "unsolicited")
+        return ("suspect", category, "free_ai_illicit_review")
+    return None
+
+
+class FreeModeration:
+    """Bounded cache and rate budget. API HTTP calls are triggered by input,
+    never by a timer. No key/URLs/message text in logs or persisted storage.
+    """
+    def __init__(self):
+        self.cache = OrderedDict()
+        self.pending = {}
+        self.calls = deque()
+        self.cooldown_until = 0.0
+        self.last_status = "not_checked"
+
+    def status_label(self):
+        if not free_moderation_enabled():
+            return "غير مفعل (يلزم مفتاح الخدمة المجانية)"
+        if self.last_status == "ok":
+            return "متاح (نجح آخر فحص)"
+        if self.last_status == "not_checked":
+            return "بانتظار أول رسالة قابلة للفحص"
+        return "متعذر مؤقتاً؛ الرصد المحلي مستمر"
+
+    async def scan(self, raw_text):
+        if not free_moderation_enabled() or free_child_safety_hold(raw_text):
+            return "skipped", {}
+        text = free_moderation_input(raw_text)
+        if not text:
+            return "skipped", {}
+        key = hashlib.sha256(text.encode("utf-8")).digest()
+        now = time.monotonic()
+        cached = self.cache.get(key)
+        if cached and now - cached[0] < _FREE_CACHE_TTL:
+            self.cache.move_to_end(key)
+            return "cached", dict(cached[1])
+        if key in self.pending:
+            return await self.pending[key]
+        if now < self.cooldown_until:
+            return "cooldown", {}
+        while self.calls and now - self.calls[0] >= _FREE_RATE_WINDOW:
+            self.calls.popleft()
+        if len(self.calls) >= _FREE_MAX_CALLS_PER_MINUTE:
+            self.last_status = "local_rate_limit"
+            return "local_rate_limit", {}
+        self.calls.append(now)
+        task = asyncio.create_task(self._request(text))
+        self.pending[key] = task
+        try:
+            status, flags = await task
+            if status == "ok":
+                self.cache[key] = (time.monotonic(), dict(flags))
+                self.cache.move_to_end(key)
+                while len(self.cache) > _FREE_CACHE_MAX:
+                    self.cache.popitem(last=False)
+            return status, flags
+        finally:
+            if self.pending.get(key) is task:
+                self.pending.pop(key, None)
+
+    async def _request(self, text):
+        # httpx is already a required dependency of python-telegram-bot.
+        # Do not follow redirects, invoke Responses, Chat Completions, or
+        # honor any override of the fixed free endpoint / fixed model.
+        key = os.getenv(FREE_MODERATION_KEY, "").strip()
+        if not key:
+            return "skipped", {}
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=httpx.Timeout(3.5), follow_redirects=False,
+                                         trust_env=False) as client:
+                response = await asyncio.wait_for(
+                    client.post(FREE_MODERATION_URL,
+                                headers={"Authorization":"Bearer "+key},
+                                json={"model":FREE_MODERATION_MODEL,"input":text}), timeout=4)
+            if response.status_code != 200:
+                self.last_status = "http_unavailable"
+                self.cooldown_until = time.monotonic() + (300 if response.status_code in (401,402,403) else 60)
+                return f"http_{response.status_code}", {}
+            flags = parse_free_moderation(response.json())
+            if flags is None:
+                self.last_status = "invalid_response"
+                self.cooldown_until = time.monotonic() + 30
+                return "invalid_response", {}
+            self.last_status = "ok"
+            return "ok", flags
+        except Exception:
+            self.last_status = "unavailable"
+            self.cooldown_until = time.monotonic() + 15
+            return "unavailable", {}

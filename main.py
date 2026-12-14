@@ -20,7 +20,7 @@ import hashlib
 import poll_options
 import media_analysis
 import telegram_state_files as state_files
-from bot_reports import BotReports
+from bot_reports import BotReports, DailyProtectionReports
 from group_protection import GroupProtection, api_failure
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -8049,6 +8049,7 @@ async def _resume_after_release():
         global_settings["release_lock"] = previous
         raise RuntimeError("Resume was not persisted; release lock retained")
     _restore_rebroadcasts(application)
+    _background_task(protection.restore_configured_protection(application.bot), service=True)
 
 
 async def _find_referenced_upload(bot, chat, intent):
@@ -8746,6 +8747,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 protection = GroupProtection(globals())
 reports = BotReports(globals())
+daily_reports = DailyProtectionReports(globals(), protection)
 
 
 def register_handlers():
@@ -9003,6 +9005,7 @@ async def _startup():
     protection.armed.clear()
     protection.generation += 1
     media_status = media_analysis.runtime_tools_status()
+    logger.info("free_moderation status=%s endpoint=moderations-only", protection.free_ai.status_label())
     logger.info(
         "أدوات تحليل الوسائط | OCR=%s اللغات=%s FFmpeg=%s",
         "متاح" if media_status["ocr_available"] else "غير متاح",
@@ -9084,6 +9087,12 @@ async def _startup():
                 )
         protection.restore_pending_notices()
         _STARTED = True
+        _background_task(protection.restore_configured_protection(application.bot), service=True)
+        if application.job_queue:
+            try:
+                daily_reports.install(application)
+            except Exception as exc:
+                logger.warning("daily_protection_schedule_failed type=%s", type(exc).__name__)
         _background_task(_auto_setup_and_warmup(), service=True)
         _background_task(_webhook_watchdog(), service=True)
         _background_task(autosave_loop(), service=True)
