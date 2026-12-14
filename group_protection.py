@@ -5821,6 +5821,20 @@ class GroupProtection:
         self.arm_notice(cid)
         return "شكراً لمساهمتك في حماية المجموعة. سُجل البلاغ للمراجعة لدى المشرفين. لم يُعتمد كمعرفة أو تُفرض عقوبة تلقائياً."
 
+    def queue_member_forward(self, update, context):
+        # Cheap flags only; the bounded worker verifies origin, membership,
+        # group policy, quotas and duplicate reports before any review.
+        flags = self.h.get("global_settings", {}).get("group_protection", {})
+        if isinstance(flags, dict) and flags.get("enabled") is True and not flags.get("emergency_stop"):
+            groups = flags.get("groups", {})
+            if isinstance(groups, dict) and any(
+                isinstance(group, dict) and group.get("member_reports") is True
+                and group.get("mode") in ("MONITOR", "ENFORCE")
+                for group in groups.values()
+            ):
+                self.admit_member_report(update, context)
+        return True  # Do not fall through into publishing or scan other groups.
+
     async def private_input(self, update, context):
         uid = update.effective_user.id
         if update.effective_chat.type != "private" or uid in self.h["sessions"]:
@@ -5838,26 +5852,18 @@ class GroupProtection:
             uid in members or str(uid) in members
             for members in self.h.get("known_chats_admins", {}).values()
         )
-        if not self.h["_is_bot_owner"](uid) and not cached_admin and uid not in self.pending:
-            # Cheap read only: full schema/knowledge validation is done by the
-            # worker, not for every untrusted private update in a burst.
-            flags = self.h.get("global_settings", {}).get("group_protection", {})
-            if isinstance(flags, dict) and flags.get("enabled") is True and not flags.get("emergency_stop"):
-                groups = flags.get("groups", {})
-                if isinstance(groups, dict) and any(
-                    isinstance(group, dict) and group.get("member_reports") is True
-                    and group.get("mode") in ("MONITOR", "ENFORCE")
-                    for group in groups.values()
-                ):
-                    self.admit_member_report(update, context)
-            return True  # Never fall through into publishing or scan every group.
+        owner = self.h["_is_bot_owner"](uid)
+        if not owner and not cached_admin and uid not in self.pending:
+            return self.queue_member_forward(update, context)
         sample = content(message)
         source = self.resolve_forward(message, sample)
         if source is not None:
             if not await self.authorized(
                 context.bot, uid, source["chat_id"], group_only=True
             ):
-                return False
+                # An admin elsewhere is still an ordinary member here. The
+                # member worker rechecks membership and source-group policy.
+                return self.queue_member_forward(update, context)
             incident = self.incident(
                 source["chat_id"],
                 source["user_id"],
@@ -5877,8 +5883,13 @@ class GroupProtection:
             ):
                 await message.reply_text(self.outcome(incident, fresh))
             return True
-        # No content/name-only guess. Learn the exact sample only within groups
-        # where this reporter's current authority is proved, without a penalty.
+        # Without a proven origin, a non-owner's admin role in another group
+        # cannot authorize learning. Use the bounded report path (which will
+        # return one source-unverified status if admitted), not a group scan.
+        if not owner:
+            return self.queue_member_forward(update, context)
+        # Preserve the explicit global owner's legacy fingerprint-only path.
+        # No content/name-only guess, deletion or restriction for this path.
         authorized_groups = [
             cid
             for cid, chat in self.h["known_chats"].items()
