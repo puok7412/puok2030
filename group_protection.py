@@ -13,6 +13,7 @@ from collections import OrderedDict, deque
 from types import SimpleNamespace
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 import time
 import unicodedata
@@ -43,6 +44,14 @@ TRANSLATE = str.maketrans("أإآٱىؤئةکیکلАаОоЕеСсРрХх", "�
 MAX_MODELS = 1000
 MAX_KNOWLEDGE_ENTRIES = 2000
 MAX_DAILY_KNOWLEDGE_PER_ACTOR = 40
+# Hot profiles are bounded; immutable verified pages live in the existing backup chat.
+MAX_AUTO_KNOWLEDGE_ENTRIES = 1000
+AUTO_ARCHIVE_THRESHOLD = 768
+AUTO_ARCHIVE_BATCH = 256
+AUTO_ARCHIVE_CACHE_PAGES = 2
+AUTO_ARCHIVE_MAX_BYTES = 2 * 1024 * 1024
+AUTO_ARCHIVE_RETRY_SECONDS = 60
+_AUTO_CATEGORIES = frozenset({"medical", "financial", "sexual"})
 MEMBER_REPORT_QUEUE = 24
 MEMBER_REPORT_GLOBAL_PER_MINUTE = 30
 MEMBER_REPORT_USER_PER_HOUR = 5
@@ -328,6 +337,7 @@ class Verdict:
     level: str
     reason: str = ""
     model: str = ""
+    learning_id: str = ""
 
 
 # Bounded cues for common colloquial abuse. Explicit vulgar terms can
@@ -465,11 +475,147 @@ def contextual_arabic_verdict(text, profile, enabled):
     return None
 
 
+def auto_knowledge_key(sample):
+    # Match the entire normalized content, not a collection of independent words.
+    fp = learning_fingerprint(sample)
+    return "a" + fp[:24] if fp else ""
+
+
+def archive_page_for(knowledge, key):
+    if not key:
+        return None
+    needle = "|" + key + "|"
+    return next((page for page in reversed(knowledge.get("auto_archive_pages", ()))
+                 if needle in page["keys"]), None)
+
+
+def pack_archive_entries(entries):
+    """Share identical fields among same-category normalized template variants.
+
+    Preserve each exact identity and differences (including a safe correction).
+    Template resemblance is never a sufficient reason for punishment.
+    """
+    buckets = {}
+    for key, entry in entries.items():
+        bucket = (entry["category"], entry.get("template_fingerprint") or key)
+        buckets.setdefault(bucket, {})[key] = entry
+    groups = []
+    for variants in buckets.values():
+        first = next(iter(variants.values()))
+        shared = {k: v for k, v in first.items()
+                  if k != "id" and all(k in rec and rec[k] == v for rec in variants.values())}
+        groups.append({"shared": shared, "variants": {
+            key: {k: v for k, v in rec.items() if k not in shared and k != "id"}
+            for key, rec in variants.items()}})
+    return {"schema": "ok-auto-archive-v1", "groups": groups}
+
+
+def unpack_archive_entries(document):
+    if document.get("schema") != "ok-auto-archive-v1" or not isinstance(document.get("groups"), list):
+        raise ValueError("invalid archive envelope")
+    entries = {}
+    for group in document["groups"]:
+        shared, variants = group["shared"], group["variants"]
+        if not isinstance(shared, dict) or not isinstance(variants, dict) or "id" in shared:
+            raise ValueError("invalid archive group")
+        for key, variant in variants.items():
+            if key in entries or not isinstance(variant, dict) or "id" in variant or shared.keys() & variant.keys():
+                raise ValueError("duplicate archive variant")
+            entries[key] = {**copy.deepcopy(shared), **variant, "id": key}
+            if len(entries) > AUTO_ARCHIVE_BATCH:
+                raise ValueError("archive page overflow")
+    return entries
+
+
+def archive_template_match(knowledge, template):
+    if not template:
+        return False
+    needle = "|" + template[:24] + "|"
+    return any(needle in page.get("templates", "") for page in knowledge.get("auto_archive_pages", ()))
+
+
+def archive_override_verdict(sample, profile, knowledge):
+    key = auto_knowledge_key(sample)
+    override = knowledge.get("auto_archive_overrides", {}).get(key)
+    if override and override.get("safe"):
+        if override.get("signals") == profile.get("signals"):
+            return Verdict("safe", "accepted exact weak context; no new danger")
+        return Verdict("suspect", "archived correction requires review")
+    return None
+
+
+def auto_knowledge_match(sample, profile, knowledge, *, correction_only=False):
+    entries = knowledge.get("auto_entries", {})
+    key = auto_knowledge_key(sample)
+    override = knowledge.get("auto_archive_overrides", {}).get(key)
+    if override:
+        return archive_override_verdict(sample, profile, knowledge)
+    if not entries:
+        return None
+    entry = entries.get(key)
+    if entry and entry.get("corrected_safe") is True:
+        # Explicit correction of the same normalized message is not a blanket allowlist.
+        # Exclude new attachments and changes in the contextual indicators.
+        if entry.get("profile", {}).get("signals") == profile.get("signals"):
+            return Verdict("safe", "accepted exact weak context; no new danger")
+        return Verdict("suspect", "archived correction requires review")
+    if correction_only or profile.get("protected"):
+        return None
+    if not entry or entry.get("enabled") is not True:
+        entry = None
+    signals = set(profile.get("signals", ()))
+    if entry:
+        category = entry.get("category")
+        prior = set(entry.get("profile", {}).get("signals", ()))
+        # A previously corroborated AI decision can include one extracted
+        # local signal (e.g. private contact). Exact normalized replay may
+        # reuse that evidence, but never a new or merely similar message.
+        stable = len(signals - {"cars", "legitimate", "warning", "question"}) >= 2
+        if entry.get("reason") == "free_ai_sexual_corroborated" and category == "sexual":
+            stable = stable or bool(signals & {"contact", "link", "request"})
+        if (category in _AUTO_CATEGORIES
+                and knowledge.get("reference_enabled", {}).get(category, True)
+                and signals == prior and stable
+                and not (signals & {"warning", "question"})
+                and not semantic_analysis.free_child_safety_hold(sample.get("analysis_text") or sample.get("text", ""))):
+            return Verdict("confirmed", "automatic learned normalized content",
+                           adaptive.context_model_key(category), key)
+    # Similar examples may guide the next local/remote examination, never make
+    # an automatic sanction on similarity alone. Numbers/layout may vary.
+    if len(signals) < 3 or not signals & {"contact", "link", "request"}:
+        return None
+    template = learning_template_fingerprint(sample)
+    tokens = set(profile.get("tokens", ()))
+    for previous in tuple(entries.values()):
+        category = previous.get("category")
+        if (previous.get("enabled") is not True or previous.get("corrected_safe") is True
+                or category not in _AUTO_CATEGORIES
+                or not knowledge.get("reference_enabled", {}).get(category, True)):
+            continue
+        former = previous.get("profile", {})
+        overlap = signals & set(former.get("signals", ())) - {"cars", "legitimate", "warning", "question"}
+        if (len(overlap) >= 3 and signals & {"contact", "link", "request"}
+                and ((template and template == previous.get("template_fingerprint"))
+                     or len(tokens & set(former.get("tokens", ()))) >= 3)):
+            return Verdict("suspect", f"automatic learned {category} resemblance")
+    return None
+
+
 def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_index=None):
     knowledge = knowledge or {}
     analysis_text = sample.get("analysis_text") or sample.get("text", "")
     profile = adaptive.features(analysis_text)
     entries = knowledge.get("entries", {})
+    correction = auto_knowledge_match(sample, profile, knowledge, correction_only=True)
+    if correction:
+        return correction
+    # Synchronous callers (including cross-group sweeps) cannot accidentally
+    # enforce an archived, possibly corrected rule without its verified record.
+    archive_key = auto_knowledge_key(sample)
+    if (archive_key not in knowledge.get("auto_entries", {})
+            and archive_key not in knowledge.get("auto_archive_overrides", {})
+            and archive_page_for(knowledge, archive_key)):
+        return Verdict("suspect", "archived pattern requires verified recall")
     positive = adaptive.positive_match(sample, profile, entries, knowledge_index)
     # A human-confirmed violation is stored separately from member restrictions.
     # Its normalized identity is independent of language, sender, message ID,
@@ -564,6 +710,9 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
         )
     if profile["protected"]:
         return Verdict("safe", "protective discussion context")
+    automatic = auto_knowledge_match(sample, profile, knowledge) if not positive else None
+    if automatic and automatic.level == "confirmed":
+        return automatic
     contextual = contextual_arabic_verdict(analysis_text, profile, knowledge.get("reference_enabled", {}))
     if contextual and contextual.level == "confirmed" and not positive:
         return contextual
@@ -722,6 +871,8 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
         return contextual
     if categories or acquired:
         return Verdict("suspect", categories[0] if categories else acquired)
+    if automatic:
+        return automatic
     colloquial_category = colloquial_review_category(
         analysis_text, profile, knowledge.get("reference_enabled", {})
     )
@@ -735,6 +886,9 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
         or (repeated and signal_flags)
     ):
         return Verdict("suspect", "combined indicators; private review only")
+    if (not profile.get("protected") and not set(profile.get("signals", ())) & {"warning", "question"}
+            and archive_template_match(knowledge, learning_template_fingerprint(sample))):
+        return Verdict("suspect", "archived template resemblance")
     return Verdict("safe")
 
 
@@ -755,6 +909,12 @@ class GroupProtection:
         self.free_ai_serial = 0
         self.free_ai_seen = OrderedDict()
         self.free_ai_last_diagnostic = 0.0
+        self.auto_archive_cache = OrderedDict()
+        self.auto_archive_last_used = OrderedDict()
+        self.auto_archive_worker = None
+        self.auto_archive_read_lock = asyncio.Lock()
+        self.auto_archive_retry_at = 0.0
+        self.auto_archive_read_retry_at = 0.0
         # Media is deliberately isolated from the fast text queue. One worker,
         # bounded queue and strict byte/pixel/time limits keep the 512 MB tier safe.
         self.media_queue = asyncio.Queue(maxsize=32)
@@ -884,7 +1044,29 @@ class GroupProtection:
                 or not isinstance(knowledge.get("reference_enabled"), dict)
             ):
                 return None
-            for entry in knowledge["entries"].values():
+            automatic = knowledge.get("auto_entries", {})
+            if not isinstance(automatic, dict) or len(automatic) > MAX_AUTO_KNOWLEDGE_ENTRIES:
+                return None
+            pages = knowledge.get("auto_archive_pages", [])
+            overrides = knowledge.get("auto_archive_overrides", {})
+            if not isinstance(pages, list) or not isinstance(overrides, dict):
+                return None
+            for page in pages:
+                if (not isinstance(page, dict) or not isinstance(page.get("file_id"), str)
+                        or not isinstance(page.get("sha256"), str) or len(page["sha256"]) != 64
+                        or not isinstance(page.get("keys"), str)
+                        or not isinstance(page.get("templates", ""), str)
+                        or type(page.get("count")) is not int or not 1 <= page["count"] <= AUTO_ARCHIVE_BATCH
+                        or type(page.get("size")) is not int or not 1 <= page["size"] <= AUTO_ARCHIVE_MAX_BYTES
+                        or len(page["keys"]) != page["count"] * 26 + 1):
+                    return None
+            for entry in automatic.values():
+                if (not isinstance(entry, dict) or entry.get("category") not in _AUTO_CATEGORIES
+                        or entry.get("actor_id") != 0 or entry.get("polarity") != "violation"
+                        or type(entry.get("enabled")) is not bool
+                        or type(entry.get("corrected_safe", False)) is not bool):
+                    return None
+            for entry in list(knowledge["entries"].values()) + list(automatic.values()):
                 if (
                     not isinstance(entry, dict)
                     or type(entry.get("enabled")) is not bool
@@ -1000,6 +1182,7 @@ class GroupProtection:
             return
         eligible = {item["cid"] for item in checks if item.get("enforce") and not item.get("excluded")}
         self.armed.update(desired & eligible)
+        self.schedule_auto_archive(bot)
         self.h["logger"].info("protection_restore configured=%s armed=%s monitor=%s", len(desired), len(desired & eligible), len(desired - eligible))
 
     def mode_label(self, cid):
@@ -1029,6 +1212,179 @@ class GroupProtection:
             state["knowledge"] = data
             state["knowledge_version"] = 1
         return data
+
+    def auto_archive_touch(self, key):
+        self.auto_archive_last_used[key] = time.time()
+        self.auto_archive_last_used.move_to_end(key)
+        while len(self.auto_archive_last_used) > MAX_AUTO_KNOWLEDGE_ENTRIES:
+            self.auto_archive_last_used.popitem(last=False)
+
+    def auto_archive_cache_page(self, ref, entries):
+        self.auto_archive_cache[ref["sha256"]] = entries
+        self.auto_archive_cache.move_to_end(ref["sha256"])
+        while len(self.auto_archive_cache) > AUTO_ARCHIVE_CACHE_PAGES:
+            self.auto_archive_cache.popitem(last=False)
+
+    def cached_auto_entry(self, key):
+        store = self.knowledge()
+        if key in store.get("auto_archive_overrides", {}):
+            return {}
+        active = store.get("auto_entries", {}).get(key)
+        if active is not None:
+            return active
+        ref = archive_page_for(store, key)
+        return self.auto_archive_cache.get(ref["sha256"], {}).get(key, {}) if ref else {}
+
+    async def load_auto_archive_page(self, bot, ref):
+        digest = ref["sha256"]
+        if digest in self.auto_archive_cache:
+            self.auto_archive_cache.move_to_end(digest)
+            return self.auto_archive_cache[digest]
+        async with self.auto_archive_read_lock:
+            if digest in self.auto_archive_cache:
+                return self.auto_archive_cache[digest]
+            if time.monotonic() < self.auto_archive_read_retry_at:
+                return None
+            try:
+                payload = await asyncio.wait_for(self.h["_download_file_bytes"](bot, ref["file_id"]), timeout=12)
+                if len(payload) != ref["size"] or hashlib.sha256(payload).hexdigest() != digest:
+                    raise ValueError("archive checksum mismatch")
+                document = json.loads(payload)
+                entries = unpack_archive_entries(document)
+                if (len(entries) != ref["count"]
+                        or "|" + "|".join(sorted(entries)) + "|" != ref["keys"]):
+                    raise ValueError("archive index mismatch")
+                for key, entry in entries.items():
+                    if (entry.get("id") != key or entry.get("actor_id") != 0
+                            or entry.get("polarity") != "violation"
+                            or entry.get("category") not in _AUTO_CATEGORIES
+                            or type(entry.get("enabled")) is not bool
+                            or not isinstance(entry.get("profile"), dict)
+                            or not all(isinstance(entry["profile"].get(k), list) for k in ("signals","tokens","categories"))):
+                        raise ValueError("invalid archived entry")
+                self.auto_archive_cache_page(ref, entries)
+                return entries
+            except Exception as exc:
+                self.auto_archive_read_retry_at = time.monotonic() + 15
+                self.h["logger"].warning("protection_archive_read_unavailable type=%s", type(exc).__name__)
+                return None
+
+    async def auto_knowledge_view(self, bot, sample, store=None):
+        store = self.knowledge() if store is None else store
+        key = auto_knowledge_key(sample)
+        if key in store.get("auto_entries", {}):
+            self.auto_archive_touch(key)
+            return store
+        if key in store.get("auto_archive_overrides", {}):
+            return store
+        ref = archive_page_for(store, key)
+        if not ref:
+            return store
+        entries = await self.load_auto_archive_page(bot, ref)
+        # Re-read state after I/O; current human overrides take precedence.
+        store = self.knowledge()
+        if key in store.get("auto_entries", {}) or key in store.get("auto_archive_overrides", {}):
+            return store
+        current_ref = archive_page_for(store, key)
+        if entries is None or not current_ref or current_ref["sha256"] != ref["sha256"] or key not in entries:
+            return store
+        self.auto_archive_touch(key)
+        # No permanent rehydration, no duplicate pages. Only this one record
+        # is merged into a temporary view for exact recall.
+        return {**store, "auto_entries": {**store.get("auto_entries", {}), key: entries[key]}}
+
+    def archive_auto_override(self, key, decision, sample=None):
+        store = self.knowledge()
+        if not archive_page_for(store, key):
+            return False
+        override = {"safe": decision == "safe", "at": time.time(),
+                    "signals": adaptive.features(sample.get("analysis_text") or sample.get("text", "")).get("signals") if sample else None}
+        store.setdefault("auto_archive_overrides", {})[key] = override
+        store["revision"] += 1
+        return True
+
+    def schedule_auto_archive(self, bot):
+        if (not self.h.get("_upload_protection_archive") or self.h["_release_locked"]()
+                or time.monotonic() < self.auto_archive_retry_at
+                or (self.auto_archive_worker and not self.auto_archive_worker.done())):
+            return
+        raw = self.h.get("global_settings", {}).get("group_protection", {})
+        store = raw.get("knowledge", {}) if isinstance(raw, dict) else {}
+        hot = store.get("auto_entries", {}) if isinstance(store, dict) else {}
+        if not isinstance(hot, dict) or len(hot) < AUTO_ARCHIVE_THRESHOLD:
+            return
+        state = self.state()
+        if not state or state.get("emergency_stop"):
+            return
+        task = self.h.get("_background_task")
+        if task:
+            self.auto_archive_worker = task(self.archive_auto_entries(bot), service=True)
+
+    async def archive_auto_entries(self, bot):
+        """Upload and verify a cold page before dropping ANY hot profile.
+
+        A failed upload/save leaves originals intact. The previous verified
+        root also still contains the originals until the new root is confirmed.
+        """
+        store = self.knowledge()
+        hot = store.get("auto_entries", {})
+        if len(hot) < AUTO_ARCHIVE_THRESHOLD or self.h["_release_locked"]():
+            return False
+        # Least recently used first; original timestamps survive a restart.
+        ordered = sorted(hot, key=lambda k: (self.auto_archive_last_used.get(k, hot[k].get("at", 0)), k))
+        entries = {k: copy.deepcopy(hot[k]) for k in ordered[:AUTO_ARCHIVE_BATCH]}
+        # Deduplicate equivalent normalized messages by key; group related
+        # template variants and share their identical fields in cold storage.
+        templates = sorted({e["template_fingerprint"][:24] for e in entries.values()
+                            if e.get("template_fingerprint") and e.get("enabled") and not e.get("corrected_safe")})
+        payload = json_bytes(pack_archive_entries(entries))
+        try:
+            if len(payload) > AUTO_ARCHIVE_MAX_BYTES:
+                raise ValueError("archive page too large")
+            digest = hashlib.sha256(payload).hexdigest()
+            remote = await asyncio.wait_for(self.h["_upload_protection_archive"](bot, payload, digest), timeout=60)
+            if not remote or not remote.get("file_id"):
+                raise ValueError("archive upload not confirmed")
+            ref = {**remote, "sha256": digest, "size": len(payload), "count": len(entries),
+                   "keys": "|" + "|".join(sorted(entries)) + "|",
+                   "templates": "|" + "|".join(templates) + "|", "at": time.time()}
+            if self.knowledge() is not store or self.h["_release_locked"]() or not self.state() or self.state().get("emergency_stop"):
+                return False
+            # Do not prune entries that changed during upload (e.g. correction).
+            removed = {k: hot[k] for k, value in entries.items() if k in hot and hot[k] == value}
+            if not removed:
+                return False
+            pages = store.setdefault("auto_archive_pages", [])
+            pages.append(ref)
+            for key in removed:
+                hot.pop(key)
+            store["revision"] += 1
+            try:
+                if not await self.persist(bot, wait_remote=False):
+                    raise ValueError("archive manifest save failed")
+            except BaseException:
+                pages.pop()
+                hot.update(removed)
+                store["revision"] += 1
+                raise
+            self.auto_archive_cache_page(ref, entries)
+            # Confirm the new root using the EXISTING backup pipeline. Do not
+            # roll back a successful local journal if the root send is delayed:
+            # the immutable page is verified and the standard retry owns delivery.
+            root_confirmed = False
+            confirm = self.h.get("_confirm_remote_state")
+            if confirm:
+                try:
+                    root_confirmed = bool(await confirm(bot))
+                except Exception as exc:
+                    self.h["logger"].warning("protection_archive_root_pending type=%s", type(exc).__name__)
+            self.h["logger"].info("protection_archive_saved count=%s hot=%s pages=%s root=%s",
+                                  len(removed), len(hot), len(pages), "confirmed" if root_confirmed else "pending")
+            return True
+        except Exception as exc:
+            self.auto_archive_retry_at = time.monotonic() + AUTO_ARCHIVE_RETRY_SECONDS
+            self.h["logger"].warning("protection_archive_deferred type=%s hot=%s", type(exc).__name__, len(hot))
+            return False
 
     def durable_knowledge_index(self, state=None, store=None):
         state = state or self.state()
@@ -1098,6 +1454,18 @@ class GroupProtection:
         if not sample or not sample.get("text") and not sample.get("attachments"):
             return False
         store = self.knowledge(create=True)
+        # A verified moderator decision always supersedes the automatic memory
+        # of this same sample. A later human violation explicitly reverses a
+        # previous safe correction; automatic learning cannot do so.
+        auto_key = auto_knowledge_key(sample)
+        auto = store.get("auto_entries", {}).get(auto_key)
+        if actor:
+            self.archive_auto_override(auto_key, decision, sample)
+        if actor and auto is not None:
+            auto.update(enabled=False, level="disabled", corrected_safe=decision == "safe")
+            auto.setdefault("history", []).append({"action": "human_override", "by": actor, "at": time.time(), "decision": decision})
+            del auto["history"][:-20]
+            store["revision"] += 1
         key = adaptive.profile_key(sample, decision)
         entries = store["entries"]
         created = False
@@ -1181,6 +1549,82 @@ class GroupProtection:
                 self._durable_knowledge_index_key = None
         incident["knowledge_id"] = key
         return entry.get("enabled") is True
+
+    def learn_automatic(self, incident, verdict, sample):
+        """Capture independently confirmed content AFTER Telegram acknowledges deletion.
+
+        Store bounded normalized fingerprints and context, not raw media; existing
+        human knowledge and sanctions are untouched. A failed save never enables
+        a newly acquired rule. Replays cannot create more learned rules.
+        """
+        if not (verdict and verdict.level == "confirmed" and sample
+                and not incident.get("actor_id") and not incident.get("behavioral_policy")
+                and not incident.get("cross_group_child")
+                and not incident.get("corrected_decision") and not incident.get("cancelled")
+                and self.execution_enabled(incident, incident.get("claim_generation"))
+                and incident.get("results", {}).get("delete") is True
+                and not incident.get("delete_confirmed_absent")):
+            return None
+        if verdict.learning_id:
+            incident["knowledge_id"] = verdict.learning_id
+            incident["automatic_learning"] = "reused"
+            self.auto_archive_touch(verdict.learning_id)
+            return None
+        category = next((c for c in _AUTO_CATEGORIES if verdict.model == adaptive.context_model_key(c)), None)
+        if not category:
+            return None
+        reason = verdict.reason
+        if reason not in {category, "corroborated colloquial sexual solicitation", "free_ai_sexual_corroborated",
+                          f"corroborated built-in {category} solicitation", f"corroborated semantic {category} solicitation"}:
+            return None  # Never treat a previously learned/flood rule as independent evidence.
+        text = sample.get("analysis_text") or sample.get("text", "")
+        if not text or len(text.strip()) < 12 or semantic_analysis.free_child_safety_hold(text):
+            return None
+        profile = adaptive.features(text)
+        if profile.get("protected") or set(profile.get("signals", ())) & {"warning", "question"}:
+            return None
+        store = self.knowledge(create=True)
+        if not store.get("reference_enabled", {}).get(category, True):
+            return None
+        key = auto_knowledge_key(sample)
+        if not key:
+            return None
+        entries = store.setdefault("auto_entries", {})
+        if key in entries:
+            entry = entries[key]
+            if entry.get("enabled") and not entry.get("corrected_safe"):
+                incident["knowledge_id"] = key
+                incident["automatic_learning"] = "reused"
+            return None
+        # A moderator's explicit safe decision for this exact sample prevails.
+        exact = sample.get("exact_fingerprint")
+        learned = learning_fingerprint(sample)
+        if any(e.get("polarity") == "safe" and e.get("enabled") and
+               (e.get("fingerprint") == exact or e.get("learned_fingerprint") == learned)
+               for e in store.get("entries", {}).values()):
+            return None
+        if key in store.get("auto_archive_overrides", {}) or archive_page_for(store, key):
+            # Archive hits never create a second permanent copy.
+            return None
+        if len(entries) >= MAX_AUTO_KNOWLEDGE_ENTRIES:
+            incident["automatic_learning"] = "archive_pending_hot_limit"
+            return None
+        entries[key] = {
+            "id": key, "fingerprint": exact, "learned_fingerprint": learned,
+            "template_fingerprint": learning_template_fingerprint(sample),
+            "polarity": "violation", "profile": profile, "category": category,
+            "enabled": True, "level": "acquired", "actor_id": 0,
+            "actor_name": "الرصد التلقائي", "chat_id": incident["chat_id"],
+            "at": time.time(), "source_incident": incident["id"],
+            "model": verdict.model, "reason": reason, "history": [],
+            "excerpt": semantic_analysis.free_moderation_input(text)[:400],
+            "corrected_safe": False,
+        }
+        store["revision"] += 1
+        incident["knowledge_id"] = key
+        incident["automatic_learning"] = "stored_checkpoint_requested"
+        self.auto_archive_touch(key)
+        return key
 
     def execution_enabled(self, incident, generation):
         cid = incident["chat_id"]
@@ -2373,14 +2817,12 @@ class GroupProtection:
     ):
         deferred = self.h.get("_REMOTE_CHECKPOINT_DEFERRED")
         if deferred is None:
-            return await self._decide(
-                bot,
-                incident,
-                decision,
-                actor,
-                verdict=verdict,
-                retry_partial=retry_partial,
-            )
+            try:
+                return await self._decide(
+                    bot, incident, decision, actor, verdict=verdict, retry_partial=retry_partial,
+                )
+            finally:
+                self.schedule_auto_archive(bot)
         reason = self.h.get("_REMOTE_CHECKPOINT_REASON")
         reason_token = reason.set("protection") if reason is not None else None
         token = deferred.set(True)
@@ -2399,6 +2841,8 @@ class GroupProtection:
                 self.h["_request_remote_checkpoint"]()
             if reason is not None:
                 reason.reset(reason_token)
+            if not deferred.get():
+                self.schedule_auto_archive(bot)
 
     async def _decide(
         self, bot, incident, decision, actor, *, verdict=None, retry_partial=False
@@ -2593,9 +3037,16 @@ class GroupProtection:
                 incident["behavioral_fingerprint"] = incident.get("proof")
                 incident.pop("sample", None)
                 incident["sample_expired"] = True
+            new_auto_key = self.learn_automatic(incident, verdict, sample) if decision == "violation" else None
             self.compact_samples()
             committed = await self.persist(bot, wait_remote=False)
             if not committed:
+                if new_auto_key:
+                    store = self.knowledge()
+                    store.get("auto_entries", {}).pop(new_auto_key, None)
+                    store["revision"] += 1
+                    incident.pop("knowledge_id", None)
+                    incident["automatic_learning"] = "local_save_failed"
                 results["knowledge"] = False
                 incident["status"] = "checkpoint_failed"
                 self.pending_remote.pop(iid, None)
@@ -3056,9 +3507,11 @@ class GroupProtection:
             )
             parent["corrected_decision"] = decision
             if decision == "safe":
-                entry = (
-                    self.knowledge().get("entries", {}).get(parent.get("knowledge_id"))
-                )
+                store = self.knowledge()
+                key = parent.get("knowledge_id")
+                self.archive_auto_override(key, "safe", self.incident_sample(parent))
+                auto_entry = store.get("auto_entries", {}).get(key)
+                entry = auto_entry or store.get("entries", {}).get(key)
                 if entry:
                     entry.setdefault("history", []).append(
                         {
@@ -3073,6 +3526,8 @@ class GroupProtection:
                         }
                     )
                     entry.update(enabled=False, level="disabled")
+                    if auto_entry is not None:
+                        entry["corrected_safe"] = True
                     self.knowledge()["revision"] += 1
                 self.generation += 1
                 self.learn_context(parent, "safe", actor)
@@ -3891,6 +4346,10 @@ class GroupProtection:
             self.fingerprints.popitem(last=False)
         knowledge = self.knowledge()
         knowledge_index = self.durable_knowledge_index(state, knowledge)
+        knowledge = await self.auto_knowledge_view(bot, sample, knowledge)
+        if not self.current_proof(cid, mid, sample, generation):
+            return
+        self.schedule_auto_archive(bot)
         rules = {
             key: state["models"][key]
             for key in knowledge_index["rule_keys"]
@@ -3904,7 +4363,9 @@ class GroupProtection:
             verdict = await asyncio.to_thread(
                 classify, sample, rules, cid, repeated, knowledge, knowledge_index
             )
-        if verdict.level in ("safe", "suspect") and not behavior:
+        archive_hold = verdict.reason in ("archived pattern requires verified recall", "archived correction requires review",
+                                           "accepted exact weak context; no new danger")
+        if verdict.level in ("safe", "suspect") and not behavior and not archive_hold:
             semantic_text = sample.get("analysis_text") or sample.get("text", "")
             if semantic_analysis.should_analyze(
                 semantic_text, sample, verdict.reason, repeated
@@ -3940,7 +4401,7 @@ class GroupProtection:
         self.fragments.move_to_end(fragment_key)
         while len(self.fragments) > 256:
             self.fragments.popitem(last=False)
-        if verdict.level == "safe" and len(fragments) > 1:
+        if verdict.level == "safe" and len(fragments) > 1 and not archive_hold:
             joined = "\n".join(body for _, _, body in fragments)
             combined = content(SimpleNamespace(text=joined))
             context = await asyncio.to_thread(
@@ -3963,7 +4424,7 @@ class GroupProtection:
         else:
             await self._apply_classified(bot, cid, uid, mid, sample, generation, verdict, started)
         # Already-confirmed local violations never enter this queue.
-        if not behavior and semantic_analysis.free_moderation_candidate(verdict.level, verdict.reason, free_text):
+        if not behavior and not archive_hold and semantic_analysis.free_moderation_candidate(verdict.level, verdict.reason, free_text):
             self.enqueue_free_ai(bot, cid, uid, mid, sample, generation, received, verdict)
 
     def current_proof(self, cid, mid, sample, generation):
@@ -4056,6 +4517,10 @@ class GroupProtection:
     async def _apply_classified(self, bot, cid, uid, mid, sample, generation, verdict, started):
         if not self.current_proof(cid, mid, sample, generation):
             return
+        if verdict.learning_id:
+            current = self.cached_auto_entry(verdict.learning_id)
+            if current.get("enabled") is not True or current.get("corrected_safe") is True:
+                return
         behavior = sample.get("behavioral_policy")
         self.trace(
             "classification",
@@ -4110,6 +4575,8 @@ class GroupProtection:
                  "unsolicited")
         )
         incident["review_reason"] = verdict.reason
+        if verdict.learning_id:
+            incident["knowledge_id"] = verdict.learning_id
         if member_lookup_error and incident.get("kind") == "automatic":
             # Unknown member status must never trigger automatic punishment;
             # keep the incident visible for human review. Manual, authorized
@@ -4378,6 +4845,10 @@ class GroupProtection:
 
             async def guard():
                 active = self.state()
+                if verdict.learning_id:
+                    learned = self.cached_auto_entry(verdict.learning_id)
+                    if learned.get("enabled") is not True or learned.get("corrected_safe") is True:
+                        return False
                 model = active["models"].get(verdict.model) if active else None
                 behavioral = bool(incident.get("behavioral_policy"))
                 builtin_context = verdict.model in {
@@ -5997,13 +6468,67 @@ class GroupProtection:
             "pending": "تحتاج اعتماد الإدارة",
             "disabled": "متوقفة عن الرصد",
         }
+        if data[1] == "knowledge" and len(data) > 2 and data[2] == "archive":
+            pages = store.get("auto_archive_pages", [])
+            if not pages:
+                return await self.knowledge_control(query, bot, uid, ["protect", "knowledge", "0"], notice="الأرشيف فارغ.")
+            # Page IDs are stable even when newer pages are appended.
+            batch = min(max(0, int(data[3])), len(pages) - 1) if len(data) > 3 else len(pages) - 1
+            offset = max(0, int(data[4])) if len(data) > 4 else 0
+            ref = pages[batch]
+            records = await self.load_auto_archive_page(bot, ref)
+            back = [("↩️ رجوع إلى المخالفات", "protect:knowledge:0")]
+            if records is None:
+                await self.h["_panel_replace"](query, "تعذر قراءة الأرشيف مؤقتاً؛ لم تُحذف بياناته.",
+                    reply_markup=self.markup([[("إعادة المحاولة", f"protect:knowledge:archive:{batch}:{offset}")], back]))
+                return
+            items = sorted(records.values(), key=lambda e: (e.get("at", 0), e["id"]), reverse=True)
+            offset = min(offset, max(0, (len(items) - 1) // 5))
+            lines = [f"أرشيف الرصد التلقائي · الدفعة {batch + 1}/{len(pages)}",
+                     f"صفحة {offset + 1}/{max(1, (len(items) + 4) // 5)}"]
+            for e in items[offset*5:offset*5+5]:
+                latest = self.cached_auto_entry(e["id"])
+                override = self.knowledge().get("auto_archive_overrides", {}).get(e["id"], {})
+                latest_ref = archive_page_for(self.knowledge(), e["id"])
+                if override or (latest and (not latest.get("enabled") or latest.get("corrected_safe"))):
+                    status = "موقوف / مصحح"
+                elif latest_ref and latest_ref["sha256"] != ref["sha256"]:
+                    status = "نسخة تاريخية"
+                else:
+                    status = "متاح للرصد"
+                lines.append(f"{adaptive.CATEGORIES.get(e['category'], e['category'])} · {status}\n{str(e.get('excerpt', ''))[:220]}")
+            rows = []
+            nav = []
+            if offset:
+                nav.append(("◀️ السابق", f"protect:knowledge:archive:{batch}:{offset-1}"))
+            if (offset + 1)*5 < len(items):
+                nav.append(("التالي ▶️", f"protect:knowledge:archive:{batch}:{offset+1}"))
+            if nav:
+                rows.append(nav)
+            batches = []
+            if batch:
+                batches.append(("دفعة أقدم", f"protect:knowledge:archive:{batch-1}:0"))
+            if batch + 1 < len(pages):
+                batches.append(("دفعة أحدث", f"protect:knowledge:archive:{batch+1}:0"))
+            if batches:
+                rows.append(batches)
+            rows.append(back)
+            await self.h["_panel_replace"](query, "\n\n".join(lines), reply_markup=self.markup(rows))
+            return
         if data[1] == "entry":
             key, action = data[2:4]
             page = max(0, int(data[4])) if len(data) > 4 else 0
-            entry = store["entries"].get(key)
+            automatic = key in store.get("auto_entries", {})
+            entry = store.get("auto_entries", {}).get(key) if automatic else store["entries"].get(key)
+            if not entry and archive_page_for(store, key):
+                ref = archive_page_for(store, key)
+                batch = store["auto_archive_pages"].index(ref)
+                return await self.knowledge_control(query, bot, uid, ["protect", "knowledge", "archive", str(batch), "0"])
             if not entry:
                 return
             if action not in ("view", "approve", "disable", "delete", "undo"):
+                return
+            if automatic and (action == "approve" or (action == "undo" and entry.get("corrected_safe"))):
                 return
             if action != "view":
                 before = {name: entry.get(name) for name in ("enabled", "level")}
@@ -6018,7 +6543,7 @@ class GroupProtection:
                     else None
                 )
                 if action == "undo":
-                    if not history:
+                    if not history or "before" not in history[-1]:
                         return
                     previous = history[-1]
                     entry.update(previous["before"])
@@ -6061,15 +6586,18 @@ class GroupProtection:
                 .get(entry.get("source_incident"))
             )
             sample = self.incident_sample(source) if source else None
-            excerpt = (sample or {}).get(
-                "text", "النص الأصلي غير محفوظ؛ الخصائص المحددة موثقة في السجل الخاص."
+            excerpt = (sample or {}).get("text") or (
+                "مقتطف محفوظ (بيانات التواصل محجوبة): " + entry["excerpt"]
+                if automatic and entry.get("excerpt") else
+                "النص الأصلي غير محفوظ؛ الخصائص المحددة موثقة في السجل الخاص."
             )
             excerpt = re.sub(r"https?://\S+", "[رابط في الأصل]", excerpt).replace(
                 "@", "＠"
             )
             item = "المخالفة" if entry["polarity"] == "violation" else "الرسالة السليمة"
+            level_label = ("تعلم تلقائي نشط" if entry.get("enabled") else "تعلم تلقائي متوقف") if automatic else levels[entry['level']]
             text = (
-                f"{item}: {levels[entry['level']]}\n"
+                f"{item}: {level_label}\n"
                 f"القرار السابق: {human(entry['polarity'])}\nالمصدر: {entry.get('actor_name') or self.actor_name(entry.get('actor_id'))}\n"
                 f"المجموعة: {self.group_title(entry['chat_id'])}\nالتاريخ: {self.saudi_time(entry.get('at'))}\n"
                 f"التصنيف: {adaptive.CATEGORIES.get(entry.get('category'), 'نمط محدد معتمد بشريًا')}\n"
@@ -6081,11 +6609,11 @@ class GroupProtection:
                 text += "\n\n✅ حُفظ القرار." if saved else "\n\n⚠️ لم يتأكد الحفظ؛ القاعدة متوقفة احتياطيًا."
             approve_label = "اعتماد المخالفة للرصد" if entry["polarity"] == "violation" else "اعتماد الرسالة سليمة"
             rows = []
-            if entry["level"] != "reference" or not entry["enabled"]:
+            if not automatic and (entry["level"] != "reference" or not entry["enabled"]):
                 rows.append([(approve_label, f"protect:entry:{key}:approve:{page}")])
             if entry["enabled"]:
                 rows.append([("إيقاف رصد هذا المثال", f"protect:entry:{key}:disable:{page}")])
-            if entry.get("history"):
+            if entry.get("history") and "before" in entry["history"][-1] and not (automatic and entry.get("corrected_safe")):
                 rows.append([("إلغاء آخر تعديل", f"protect:entry:{key}:undo:{page}")])
             if model := (self.state() or {}).get("models", {}).get(entry.get("model")):
                 rows.append(
@@ -6141,7 +6669,9 @@ class GroupProtection:
                     notice = "لا توجد مخالفات مؤهلة للاعتماد الجماعي."
             return await self.knowledge_control(
                 query, bot, uid, ["protect", "knowledge", str(page)], notice=notice)
-        entries = list(reversed(list(store["entries"].items())))
+        automatic_entries = store.get("auto_entries", {})
+        entries = sorted([*store["entries"].items(), *automatic_entries.items()],
+                         key=lambda pair: pair[1].get("at", 0), reverse=True)
         page = max(
             0,
             min(int(data[2]) if len(data) > 2 else 0, max(0, (len(entries) - 1) // 10)),
@@ -6150,7 +6680,7 @@ class GroupProtection:
             [],
             [
                 "المخالفات والرسائل المحفوظة",
-                "المخالفات التي أثبتها مشرف معتمد تُستخدم للرصد دون اعتماد ثانٍ.",
+                "المخالفات المؤكدة تُستخدم للرصد دون اعتماد ثانٍ؛ التعلم التلقائي لا يحتاج تدخلك.",
                 f"الصفحة {page + 1} من {max(1, (len(entries) + 9) // 10)}",
                 notice,
             ],
@@ -6160,7 +6690,11 @@ class GroupProtection:
             rows.append([(f"✅ اعتماد المخالفات المؤكدة للرصد ({eligible})", f"protect:knowledge:approve_all:{page}")])
         used = len(store["entries"])
         model_used = len((self.state() or {}).get("models", {}))
-        lines.append(f"عدد الرسائل المحفوظة: {used}.")
+        archived = sum(page["count"] for page in store.get("auto_archive_pages", ()))
+        lines.append(f"المخالفات المحفوظة: {used} · تعلم تلقائي نشط: {len(automatic_entries)} · سجلات مؤرشفة: {archived}.")
+        if len(automatic_entries) >= AUTO_ARCHIVE_THRESHOLD:
+            lines.append("الأرشفة التلقائية قيد الانتظار؛ الحماية مستمرة ولا تُحذف القواعد السابقة.")
+        self.schedule_auto_archive(bot)
         if (
             used >= int(MAX_KNOWLEDGE_ENTRIES * 0.8)
             or model_used >= int(MAX_MODELS * 0.8)
@@ -6171,7 +6705,8 @@ class GroupProtection:
         for index, (key, entry) in enumerate(
             entries[page * 10 : page * 10 + 10], page * 10 + 1
         ):
-            label = f"{index}. {human(entry['polarity'])} · {levels[entry['level']]}"
+            level_label = ("تعلم تلقائي نشط" if entry.get("enabled") else "تعلم تلقائي متوقف") if key in automatic_entries else levels[entry['level']]
+            label = f"{index}. {human(entry['polarity'])} · {level_label}"
             lines.append(
                 label
                 + " · "
@@ -6185,6 +6720,8 @@ class GroupProtection:
             nav.append(("التالي ▶️", f"protect:knowledge:{page + 1}"))
         if nav:
             rows.append(nav)
+        if archived:
+            rows.append([("عرض أرشيف الرصد", "protect:knowledge:archive")])
         rows.extend(
             [
                 [("المخالفات المشتركة لكل المجموعات", "protect:rules:0")],
@@ -6363,6 +6900,7 @@ class GroupProtection:
             sample = copy.deepcopy(original)
         knowledge = self.knowledge()
         index = self.durable_knowledge_index(state, knowledge)
+        knowledge = await self.auto_knowledge_view(bot, sample, knowledge)
         rules = {k: state["models"][k] for k in index["rule_keys"] if k in state["models"]}
         verdict = await asyncio.to_thread(classify, sample, rules, cid, False, knowledge, index)
         # Recheck the emergency switch and the proof after background analysis.

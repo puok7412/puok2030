@@ -8129,12 +8129,31 @@ async def _send_checkpoint_document(bot, payload, name, caption):
         _BACKUP_SEND_AT = max(_BACKUP_SEND_AT, time.monotonic() + 3.1)
 
 
-async def _checkpoint_payload(bot, snapshot, automatic, *, flat=False):
-    """Upload one self-contained JSON checkpoint per confirmed state revision.
+async def _upload_protection_archive(bot, payload, digest):
+    """Write a separate immutable archive in the existing private backup chat.
+    Never pin it or treat it as a checkpoint root. Read back before allowing
+    the protection module to replace hot data with its manifest reference.
+    """
+    if not TG_BACKUP_CHAT_ID or not TELEGRAM_REMOTE_PERSISTENCE:
+        raise RuntimeError("Protection archive requires configured Telegram persistence")
+    async with _BACKUP_LOCK:
+        sent = await _send_checkpoint_document(
+            bot, payload, f"ok-auto-archive-{digest[:20]}.json",
+            "OK | أرشيف تعلم تلقائي - لا تحذف هذا الملف",
+        )
+        file_id = sent.document.file_id
+        downloaded = await asyncio.wait_for(_download_file_bytes(bot, file_id), timeout=20)
+        if len(downloaded) != len(payload) or hashlib.sha256(downloaded).hexdigest() != digest:
+            raise ValueError("Protection archive verification failed")
+        return {"file_id": file_id, "message_id": sent.message_id}
 
-    Restore continues to accept historical domain manifests. New checkpoints
-    are deliberately atomic single documents so a revision cannot fan out into
-    several Telegram uploads or be only partially represented remotely.
+
+async def _checkpoint_payload(bot, snapshot, automatic, *, flat=False):
+    """Upload one atomic JSON root per confirmed state revision.
+
+    Protection's cold learning pages are separate, individually verified
+    documents referenced by the root, never pinned or substituted for it.
+    Restore continues to accept historical domain manifests.
     """
     return state_files.encode(snapshot), {}, True
 
