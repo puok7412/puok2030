@@ -6180,31 +6180,31 @@ def panel_main_keyboard(user_id=None) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("🛡️ حماية المجموعات", callback_data="protect:home")],
         [InlineKeyboardButton("📊 التقارير والإحصائيات", callback_data="report:home")],
-        [InlineKeyboardButton("🗂️ الوجهات", callback_data="panel:destinations")],
+        [InlineKeyboardButton("🗂️ مجموعات وقنوات النشر", callback_data="panel:destinations")],
         [
             InlineKeyboardButton("💾 نسخ احتياطي الآن", callback_data="panel:backup")
         ],  # ← كان panel:backup_now
         [
             InlineKeyboardButton(
-                f"⏱️ الإعادة: {'مفعّلة' if gs.get('scheduling_enabled', True) else 'معطّلة'}",
+                f"⏱️ إعادة النشر المجدول: {'مفعّلة' if gs.get('scheduling_enabled', True) else 'معطّلة'}",
                 callback_data="panel:schedule",
             )
         ],
         [
             InlineKeyboardButton(
-                f"👍 التفاعلات: {'مفعّلة' if gs.get('reactions_feature_enabled', True) else 'معطّلة'}",
+                f"👍 أزرار التصويت والتفاعلات: {'مفعّلة' if gs.get('reactions_feature_enabled', True) else 'معطّلة'}",
                 callback_data="panel:reactions",
             )
         ],
         [
             InlineKeyboardButton(
-                f"📌 التثبيت: {'مفعّل' if gs.get('pin_feature_enabled', True) else 'معطّل'}",
+                f"📌 تثبيت المنشورات: {'مفعّل' if gs.get('pin_feature_enabled', True) else 'معطّل'}",
                 callback_data="panel:pin",
             )
         ],
         [
             InlineKeyboardButton(
-                "🛡️ الأذونات (المشرفون)", callback_data="panel:permissions"
+                "🛡️ صلاحيات المشرفين", callback_data="panel:permissions"
             )
         ],
         [
@@ -6215,12 +6215,12 @@ def panel_main_keyboard(user_id=None) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(
-                "🔐 حفظ للتحويل الآمن", callback_data="panel:release_prepare"
+                "🔐 قفل وحفظ قبل تحديث النظام", callback_data="panel:release_prepare"
             )
         ],
         [
             InlineKeyboardButton(
-                "▶️ استئناف بعد التحويل", callback_data="panel:release_resume"
+                "▶️ استئناف التشغيل بعد التحديث", callback_data="panel:release_resume"
             )
         ],
         [InlineKeyboardButton("🚪 خروج", callback_data="panel:exit")],
@@ -6282,7 +6282,7 @@ async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None):
-    """Move the sole admin navigation panel to the bottom of the chat."""
+    """Edit the existing private admin panel rather than moving it in the chat."""
     uid = getattr(getattr(query, "from_user", None), "id", None)
     current = (query.message.chat_id, query.message.message_id)
     active = _ACTIVE_ADMIN_UI.get(uid) if uid is not None else None
@@ -6293,40 +6293,20 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
             pass
         return False
 
-    # Send first so a failed send never destroys the only usable panel.
     try:
-        sent = await query.get_bot().send_message(
-            chat_id=query.message.chat_id,
-            text=text,
-            reply_markup=reply_markup,
-            parse_mode=parse_mode,
+        await query.edit_message_text(
+            text=text, reply_markup=reply_markup, parse_mode=parse_mode
         )
-    except Exception:
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            # Keep the last usable menu rather than deleting or reposting it.
+            logger.warning("admin_panel_edit_failed error=%s", type(exc).__name__)
+            return False
+    except Exception as exc:
+        logger.warning("admin_panel_edit_failed error=%s", type(exc).__name__)
         return False
-
     if uid is not None:
-        _ACTIVE_ADMIN_UI[uid] = (sent.chat_id, sent.message_id)
-    stale = {current}
-    if active:
-        stale.add(active)
-    for chat_id, message_id in stale:
-        if (chat_id, message_id) == (sent.chat_id, sent.message_id):
-            continue
-        try:
-            await query.get_bot().delete_message(
-                chat_id=chat_id, message_id=message_id
-            )
-        except Exception:
-            try:
-                await query.get_bot().edit_message_reply_markup(
-                    chat_id=chat_id, message_id=message_id, reply_markup=None
-                )
-            except Exception:
-                pass
+        _ACTIVE_ADMIN_UI[uid] = current
     return True
 
 
@@ -7513,6 +7493,7 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
     # ====== خروج نهائي من اللوحة ======
     if data == "panel:exit":
         _ADMIN_PANEL_SESSIONS.pop(user_id, None)
+        _ACTIVE_ADMIN_UI.pop(user_id, None)
         _ADMIN_ACCESS_PENDING.discard(user_id)
         try:
             panel_state.pop(user_id, None)

@@ -98,9 +98,9 @@ HUMAN_LABELS = {
     "mode": "وضع الحماية",
     "service_cleanup": "تنظيف إشعارات النظام",
     "execution": "نتائج التنفيذ",
-    "knowledge": "المعرفة المكتسبة",
-    "acquired": "معرفة مكتسبة",
-    "reference": "معرفة معتمدة",
+    "knowledge": "قواعد رصد المخالفات",
+    "acquired": "مضافة من المراجعات",
+    "reference": "معتمدة للرصد",
     "action_incomplete": "إجراء غير مكتمل",
     "checkpoint_failed": "تعذر تأكيد الحفظ المحلي",
     "source_changed_no_action": "يلزم التقاط الأصل مجددًا دون تخمين",
@@ -726,6 +726,7 @@ class GroupProtection:
         self._durable_knowledge_index_key = None
         self.notice_limit = asyncio.Semaphore(3)
         self.notice_group_locks = {}
+        self.notice_tasks = {}
         self.recipient_locks = {}
         self.recipient_next = {}
         self.pending_remote = {}
@@ -2549,7 +2550,7 @@ class GroupProtection:
             ("delete", "حذف الأصل"),
             ("command", "حذف رد المشرف"),
             ("restrict", "تقييد الإرسال"),
-            ("knowledge", "تسجيل المعرفة محليًا"),
+            ("knowledge", "حفظ نتيجة المراجعة محليًا"),
         ):
             if name == "command" and not incident.get("command_message_id"):
                 continue
@@ -2593,9 +2594,9 @@ class GroupProtection:
                     f"المجموعة: {group}",
                     "القرار: رسالة سليمة",
                     f"تمت المراجعة بواسطة: {actor}",
-                    "✅ تم تسجيل المعرفة الإيجابية"
+                    "✅ تم حفظ مثال للرسائل السليمة"
                     if results.get("knowledge")
-                    else "⚠️ لم يتأكد تسجيل المعرفة الإيجابية",
+                    else "⚠️ لم يتأكد حفظ مثال للرسائل السليمة",
                     "لم يتخذ أي إجراء بحق العضو.",
                 ]
                 thanks = f"شكرا لك يا {actor} على مساهمتك في تحسين نظام الحماية."
@@ -2618,7 +2619,7 @@ class GroupProtection:
                 labels = {
                     "delete": "حذف الرسالة المخالفة",
                     "restrict": "تقييد العضو عن الإرسال",
-                    "knowledge": "تسجيل المعرفة المكتسبة",
+                    "knowledge": "حفظ قاعدة الرصد",
                 }
                 if request.get("command_message_id"):
                     labels["command"] = "حذف رد المشرف بالكامل"
@@ -2694,10 +2695,11 @@ class GroupProtection:
         )
         rows = [[("مشاهدة الرسالة الأصلية", f"protect:open:{iid}:{token}")]]
         if self.mode(cid) != "OFF":
+            lines.append("مخالفة: طلب حذف الرسالة وتقييد المرسل. سليمة: لا عقوبة.")
             rows.append(
                 [
-                    ("تسجيل مخالفة", f"protect:decision:{iid}:violation:{token}"),
-                    ("رسالة سليمة", f"protect:decision:{iid}:safe:{token}"),
+                    ("مخالفة", f"protect:decision:{iid}:violation:{token}"),
+                    ("سليمة", f"protect:decision:{iid}:safe:{token}"),
                 ]
             )
         return "\n".join(lines), self.markup(rows)
@@ -3248,6 +3250,8 @@ class GroupProtection:
             )
             if changed and persist:
                 save_protection_checkpoint()
+            if notify and not existing.get("notice_closed"):
+                self.arm_notice(cid)
             return changed
         state["events"].append(
             {
@@ -3272,18 +3276,56 @@ class GroupProtection:
         return True
 
     def arm_notice(self, cid):
-        queue = getattr(self.h["application"], "job_queue", None)
-        if (
-            self.mode(cid) != "OFF"
-            and queue is not None
-            and not queue.get_jobs_by_name(f"protection_notice_{cid}")
-        ):
-            queue.run_once(
-                self.notify_job,
-                when=0.01,
-                data={"chat_id": cid},
-                name=f"protection_notice_{cid}",
+        if self.mode(cid) == "OFF":
+            return
+        running = self.notice_tasks.get(cid)
+        if running is not None and not running.done():
+            return
+        self.trace("notification_queue", cid, result="scheduled")
+        self.notice_tasks[cid] = self.h["_background_task"](
+            self.drain_notices(cid), service=True
+        )
+
+    async def drain_notices(self, cid):
+        """One immediate worker per group; retries only pending, unattempted work."""
+        retry_delays = (2, 5, 15)
+        stalled = 0
+        try:
+            context = SimpleNamespace(
+                bot=self.h["application"].bot,
+                job=SimpleNamespace(data={"chat_id": cid}),
             )
+            while self.mode(cid) != "OFF":
+                def remaining():
+                    return [
+                        event for event in (self.state() or {}).get("events", [])
+                        if event["chat_id"] == cid and not event.get("notice_closed")
+                    ]
+                pending = remaining()
+                if not pending:
+                    return
+                before = {str(event.get("incident_id", event["message_id"])) for event in pending}
+                self.trace("notification_queue", cid, result="processing", pending=len(pending))
+                try:
+                    await self.notify_job(context)
+                except Exception as exc:
+                    self.trace("notification_queue", cid, result="worker_failed", error=api_failure(exc))
+                pending = remaining()
+                if not pending:
+                    return
+                after = {str(event.get("incident_id", event["message_id"])) for event in pending}
+                if before - after:
+                    stalled = 0
+                    continue
+                if stalled >= len(retry_delays):
+                    self.trace("notification_queue", cid, result="pending_review retained", pending=len(pending))
+                    return
+                delay = retry_delays[stalled]
+                stalled += 1
+                self.trace("notification_queue", cid, result="retry_before_delivery", delay_s=delay)
+                await asyncio.sleep(delay)
+        finally:
+            self.notice_tasks.pop(cid, None)
 
     def restore_pending_notices(self):
         state = self.state()
@@ -3346,6 +3388,7 @@ class GroupProtection:
                         event.setdefault("notice_attempts", {})[str(uid)] = "pending"
                         plan.setdefault(uid, []).append(event)
             if plan and not await self.persist(context.bot, wait_remote=False):
+                self.trace("notification", cid, result="local_checkpoint_failed")
                 for uid, batch in plan.items():
                     for event in batch:
                         event["notice_attempts"].pop(str(uid), None)
@@ -3455,14 +3498,6 @@ class GroupProtection:
                 **counts,
             )
             await self.persist(context.bot, wait_remote=False)
-            if self.mode(cid) != "OFF" and any(
-                event["chat_id"] == cid and not event.get("notice_closed")
-                for event in state["events"]
-            ):
-                queue = self.h["application"].job_queue
-                for job in queue.get_jobs_by_name(f"protection_notice_{cid}"):
-                    job.schedule_removal()
-                self.arm_notice(cid)
 
     async def intake(self, update, context):
         """Nonblocking handler in its own handler group; publishing never stops."""
@@ -4457,33 +4492,30 @@ class GroupProtection:
             rows.append([(f"{title} \u00b7 {self.mode_label(cid)}{marker}", f"protect:group:{cid}")])
         navigation = []
         if page:
-            navigation.append(("◀️", f"protect:home:{page - 1}"))
+            navigation.append(("◀️ السابق", f"protect:home:{page - 1}"))
         if (page + 1) * 10 < len(allowed):
-            navigation.append(("▶️", f"protect:home:{page + 1}"))
+            navigation.append(("التالي ▶️", f"protect:home:{page + 1}"))
         if navigation:
             rows.append(navigation)
         if owner:
-            rows.insert(1, [("\u2699\ufe0f \u0625\u062f\u0627\u0631\u0629 \u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0645\u0631\u0643\u0632\u064a\u0629", "protect:central:0")])
-            rows.insert(1, [("قاعدة المعرفة والتعلم", "protect:knowledge:0")])
-            rows.append([("رجوع", "panel:back")])
+            rows.insert(1, [("إعدادات جميع المجموعات", "protect:central:0")])
+            rows.insert(2, [("المخالفات والرسائل المحفوظة", "protect:knowledge:0")])
+            rows.append([("↩️ رجوع إلى لوحة التحكم", "panel:back")])
         return self.markup(rows)
 
     def central_keyboard(self):
         state = self.state() or {}
         cleanup = state.get("cross_group_cleanup_enabled") is True
-        monitor_default = state.get("defaults", {}).get("monitor_new_groups", True)
-        return self.markup(
-            [
-                [("\U0001f6e1\ufe0f \u062a\u0641\u0639\u064a\u0644 \u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0644\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a", "protect:bulk_prompt:ENFORCE")],
-                [("\U0001f441\ufe0f \u062a\u0641\u0639\u064a\u0644 \u0627\u0644\u0645\u0631\u0627\u0642\u0628\u0629 \u0644\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a", "protect:bulk_prompt:MONITOR")],
-                [("\u26d4 \u0625\u064a\u0642\u0627\u0641 \u0641\u0648\u0631\u064a \u0644\u0644\u062c\u0645\u064a\u0639", "protect:central_off")],
-                [("\U0001f9f9 \u0627\u0644\u062a\u0646\u0638\u064a\u0641 \u0627\u0644\u062c\u0645\u0627\u0639\u064a: " + ("\u0645\u0641\u0639\u0644" if cleanup else "\u0645\u062a\u0648\u0642\u0641"), "protect:central_cross_confirm")],
-                [("\u2699\ufe0f \u0627\u0644\u0625\u0639\u062f\u0627\u062f\u0627\u062a \u0627\u0644\u0627\u0641\u062a\u0631\u0627\u0636\u064a\u0629 \u0644\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0627\u0644\u062c\u062f\u064a\u062f\u0629: " + ("\u0645\u0631\u0627\u0642\u0628\u0629" if monitor_default else "\u0645\u062a\u0648\u0642\u0641\u0629"), "protect:central_default")],
-                [("\U0001f4cb \u062d\u0627\u0644\u0629 \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0648\u0627\u0644\u0635\u0644\u0627\u062d\u064a\u0627\u062a", "protect:central_status:0")],
-                [("\u2699\ufe0f \u0625\u062f\u0627\u0631\u0629 \u0643\u0644 \u0645\u062c\u0645\u0648\u0639\u0629 \u0628\u0634\u0643\u0644 \u0645\u0633\u062a\u0642\u0644", "protect:central_groups:0")],
-                [("\u21a9\ufe0f \u0631\u062c\u0648\u0639", "protect:home:0")],
-            ]
-        )
+        monitor = state.get("defaults", {}).get("monitor_new_groups", True)
+        return self.markup([
+            [("🛡️ حماية تلقائية للجميع", "protect:bulk_prompt:ENFORCE")],
+            [("👁 مراقبة للجميع", "protect:bulk_prompt:MONITOR")],
+            [("⛔ إيقاف الجميع", "protect:central_off")],
+            [("حذف المخالفات المكررة بين المجموعات: " + ("مفعّل" if cleanup else "متوقف"), "protect:central_cross_confirm")],
+            [("المجموعات الجديدة: " + ("مراقبة" if monitor else "متوقفة"), "protect:central_default")],
+            [("صلاحيات البوت واستثناء المجموعات", "protect:central_groups:0")],
+            [("↩️ رجوع إلى المجموعات", "protect:home:0")],
+        ])
 
     async def central_group_capabilities(self, bot, *, refresh=False):
         """Short-lived display cache; every bulk action refreshes permissions."""
@@ -4631,21 +4663,8 @@ class GroupProtection:
             if chat.get("type") in ("group", "supergroup")
         ]
         if action == "central":
-            cleanup_count = sum(
-                1 for group in state.get("groups", {}).values()
-                if group.get("cross_group_cleanup") is True
-            )
-            overall = (
-                "\u0645\u0641\u0639\u0644\u0629"
-                if state.get("enabled")
-                else "\u0645\u062a\u0648\u0642\u0641\u0629"
-            )
-            title = (
-                "\U0001f6e1\ufe0f \u0625\u062f\u0627\u0631\u0629 \u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0645\u0631\u0643\u0632\u064a\u0629\n"
-                f"\u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0627\u0644\u0645\u0633\u062c\u0644\u0629: {len(groups)}\n"
-                f"\u0627\u0644\u062a\u0646\u0638\u064a\u0641 \u0627\u0644\u0645\u0641\u0648\u0636 \u0644\u0647: {cleanup_count}\n"
-                f"\u0627\u0644\u062d\u0627\u0644\u0629 \u0627\u0644\u0639\u0627\u0645\u0629: {overall}"
-            )
+            overall = "مفعّلة" if state.get("enabled") else "متوقفة"
+            title = f"إعدادات جميع المجموعات\nعدد المجموعات: {len(groups)}\nالحماية: {overall}"
             await self.h["_panel_replace"](query, title, reply_markup=self.central_keyboard())
             return
         report = await self.central_group_capabilities(bot)
@@ -4716,7 +4735,7 @@ class GroupProtection:
                 "تعذر إتمام العملية؛ لم يُعلن نجاحها. الحماية لا تنفذ عند الخطأ."
             )
 
-    async def _callback(self, query, context, uid, data):
+    async def _callback(self, query, context, uid, data, *, notice=""):
         action = data[1]
         central = await self.central(context.bot, uid)
         if action in (
@@ -5017,19 +5036,14 @@ class GroupProtection:
             )
             previous = group.get("cross_group_cleanup", False)
             group["cross_group_cleanup"] = not previous
-            if not await self.persist(context.bot):
+            ok = await self.persist(context.bot)
+            if not ok:
                 group["cross_group_cleanup"] = previous
                 self.h["save_state"](sync=True)
-            allowed = [
-                group_id
-                for group_id, chat in self.h["known_chats"].items()
-                if chat.get("type") in ("group", "supergroup")
-            ]
-            await self.h["_panel_replace"](
-                query,
-                self.group_title(cid)
-                + (" مفوضة للتنظيف الجماعي" if group.get("cross_group_cleanup") else " مستثناة من التنظيف الجماعي"),
-                reply_markup=self.root_keyboard(allowed, owner=True),
+            await self._callback(
+                query, context, uid, ["protect", "settings", str(cid)],
+                notice="حُفظ إعداد التنظيف الجماعي." if ok
+                else "تعذر تأكيد الحفظ؛ بقي الإعداد السابق.",
             )
             return
         if action in ("mode", "review", "models", "disable", "delete") and not central:
@@ -5066,9 +5080,10 @@ class GroupProtection:
                     # Failed enable stays closed; failed disable stays closed locally too.
                     group["member_reports"] = False
                     self.h["save_state"](sync=True)
-            if not ok:
-                await query.message.reply_text("⚠️ لم يتأكد الحفظ البعيد؛ بلاغات الأعضاء متوقفة محلياً.")
-            await self._callback(query, context, uid, ["protect", "group", str(cid)])
+            await self._callback(
+                query, context, uid, ["protect", "settings", str(cid)],
+                notice="حُفظ إعداد بلاغات الأعضاء." if ok else "⚠️ لم يتأكد الحفظ؛ بلاغات الأعضاء متوقفة محلياً.",
+            )
             return
         if action == "cleanup":
             group = self.initialized()["groups"].setdefault(
@@ -5080,13 +5095,9 @@ class GroupProtection:
             if not ok:
                 group["service_cleanup"] = previous
                 self.h["save_state"](sync=True)
-            await query.message.reply_text(
-                (
-                    "حُفظ تنظيف إشعارات النظام: "
-                    + ("مفعّل" if self.cleanup_enabled(cid) else "متوقف")
-                )
-                if ok
-                else "تعذر تأكيد حفظ التغيير؛ بقي الإعداد السابق."
+            await self._callback(
+                query, context, uid, ["protect", "settings", str(cid)],
+                notice="حُفظ إعداد تنظيف إشعارات النظام." if ok else "تعذر تأكيد حفظ التغيير؛ بقي الإعداد السابق.",
             )
             return
         if action == "mode":
@@ -5134,10 +5145,7 @@ class GroupProtection:
             elif not ok and mode != "OFF" and current_operation:
                 group["mode"] = "OFF"
                 self.h["save_state"](sync=True)
-            await query.message.reply_text(
-                f"الحالة الفعلية: {self.mode_label(cid)}"
-                + (" — حُفظت." if ok else " — تعذر تأكيد الحفظ.")
-            )
+            notice = "حُفظ وضع الحماية." if ok else "تعذر تأكيد حفظ وضع الحماية."
         elif action == "review":
             state = self.initialized()
             group = state["groups"].get(str(cid), {})
@@ -5147,9 +5155,7 @@ class GroupProtection:
             ok = await self.persist(context.bot)
             if not ok:
                 group["monitor_reviewed"] = False
-            await query.message.reply_text(
-                "تم اعتماد مراجعة المراقبة." if ok else "لم يتأكد حفظ المراجعة."
-            )
+            notice = "تم اعتماد مراجعة المراقبة." if ok else "لم يتأكد حفظ المراجعة."
         elif action == "add":
             if uid in self.h["sessions"]:
                 await query.message.reply_text(
@@ -5194,8 +5200,8 @@ class GroupProtection:
                 else "⚠️ OK | إجراء غير مكتمل\nلم يُؤكد رفع القيود؛ راجع الصلاحيات والسجل دون تكرار آلي."
             )
         elif action == "help":
-            await query.message.reply_text(
-                adaptive.TITLE + "\n"
+            await self.h["_panel_replace"](
+                query, adaptive.TITLE + "\nشرح إعدادات الحماية\n"
                 "الحماية متوقفة: لا رصد أو تعلم أو تنفيذ جديد.\n"
                 "المراقبة مفعلة: رصد ومراجعة دون عقوبة تلقائية؛ قرار المشرف بالخاص أو /x يسمح بالمعالجة اليدوية.\n"
                 "الحماية نشطة: تنفيذ صامت للمطابقة المؤكدة ومراجعة بقية الحالات.\n"
@@ -5204,7 +5210,8 @@ class GroupProtection:
                 "الإيقاف الفوري يمنع الإجراءات الجديدة ولا يرفع القيود السابقة. بعد التشغيل يلزم إعادة تفعيل التنفيذ التلقائي يدويًا.\n"
                 "البطاقات خاصة بمشرفي المجموعة؛ أول قرار يغلقها. زر حسنا يغلق نسختك فقط.\n"
                 "التحليل محلي بمؤشرات سياقية؛ ليس فهمًا لغويًا شاملاً، ولا قراءة لمحتوى الصور أو فتحًا للروابط.\n"
-                "الحفظ المحلي ليس تأكيدًا للحفظ البعيد؛ راجع سجل النسخ الخاصة."
+                "الحفظ المحلي ليس تأكيدًا للحفظ البعيد؛ راجع سجل النسخ الخاصة.",
+                reply_markup=self.markup([[("↩️ رجوع إلى إعدادات المجموعة", f"protect:group:{cid}")]]),
             )
             return
         elif action == "metrics":
@@ -5240,7 +5247,7 @@ class GroupProtection:
             await self.h["_panel_replace"](
                 query,
                 "\n".join(lines),
-                reply_markup=self.markup([[("رجوع", f"protect:group:{cid}")]]),
+                reply_markup=self.markup([[("↩️ رجوع إلى إعدادات المجموعة", f"protect:group:{cid}")]]),
             )
             return
         elif action == "view":
@@ -5250,14 +5257,15 @@ class GroupProtection:
             if not await self.authorized(context.bot, uid, cid, group_only=True):
                 return
             text, keyboard = self.review_message([incident["id"]])
-            await query.message.edit_text(
+            sent = await context.bot.send_message(
+                chat_id=uid,
                 text=text,
                 reply_markup=keyboard,
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
             incident.setdefault("notices", {})[str(uid)] = {
-                "message_id": query.message.message_id,
+                "message_id": sent.message_id,
                 "ids": [incident["id"]],
             }
             await self.persist(context.bot, wait_remote=False)
@@ -5273,19 +5281,20 @@ class GroupProtection:
                     if r["chat_id"] == cid and r["status"] != "restored"
                 ]
                 lines.append(
-                    "الحسابات المقيدة بواسطة البوت — الاستعادة تتحقق من القيود الحالية."
+                    "الحسابات التي قيّدها البوت. اختر العضو لطلب رفع قيده."
                 )
                 for record in entries[page * 10 : page * 10 + 10]:
                     name = await self.member_name(context.bot, cid, record["user_id"])
                     rows.append(
                         [
                             (
-                                f"OK | استعادة صلاحيات {name}",
+                                f"رفع قيد {name}",
                                 f"protect:restore:{cid}:{record['user_id']}",
                             )
                         ]
                     )
             else:
+                can_review = not central or await self.authorized(context.bot, uid, cid, group_only=True)
                 entries = list(
                     reversed(
                         [e for e in state.get("events", []) if e["chat_id"] == cid]
@@ -5300,89 +5309,77 @@ class GroupProtection:
                     lines.append(
                         f"{index}. {self.saudi_time(event['at'])} · {human(event['status'])}"
                     )
-                    if iid in state.get("incidents", {}):
-                        rows.append(
-                            [(f"تفاصيل المراجعة {index}", f"protect:view:{cid}:{iid}")]
-                        )
+                    incident = state.get("incidents", {}).get(iid)
+                    if incident:
+                        rows.append([(f"عرض الرسالة {index}", f"protect:view:{cid}:{iid}")])
                         if central:
-                            rows.append(
-                                [
-                                    (
-                                        f"تصحيح المراجعة {index} إلى سليمة",
-                                        f"protect:correct:{iid}:safe",
-                                    ),
-                                    (
-                                        "إعادة المراجعة كمخالفة",
-                                        f"protect:correct:{iid}:violation",
-                                    ),
-                                ]
-                            )
-                if central and self.mode(cid) == "MONITOR":
-                    rows.append(
-                        [("اعتماد مراجعتي لنتائج المراقبة", f"protect:review:{cid}")]
-                    )
+                            previous = incident.get("corrected_decision") or incident.get("decision")
+                            if previous == "violation":
+                                rows.append([(f"تصحيح {index} إلى سليمة", f"protect:correct:{iid}:safe")])
+                            elif previous == "safe":
+                                rows.append([(f"تصحيح {index} إلى مخالفة", f"protect:correct:{iid}:violation")])
+                            elif not can_review:
+                                # Preserve the existing central-only route for a manager
+                                # who may not be a moderator in the source group.
+                                rows.append([
+                                    ("مخالفة", f"protect:correct:{iid}:violation"),
+                                    ("سليمة", f"protect:correct:{iid}:safe"),
+                                ])
             nav = []
             if page:
-                nav.append(("◀️", f"protect:{action}:{cid}:{page - 1}"))
+                nav.append(("◀️ السابق", f"protect:{action}:{cid}:{page - 1}"))
             if (page + 1) * 10 < len(entries):
-                nav.append(("▶️", f"protect:{action}:{cid}:{page + 1}"))
+                nav.append(("التالي ▶️", f"protect:{action}:{cid}:{page + 1}"))
             if nav:
                 rows.append(nav)
-            rows.append([("رجوع", f"protect:group:{cid}")])
+            rows.append([("↩️ رجوع إلى إعدادات المجموعة", f"protect:group:{cid}")])
             await self.h["_panel_replace"](
                 query,
                 "\n".join(lines) + ("" if entries else "\nلا سجلات"),
                 reply_markup=self.markup(rows),
             )
             return
-        elif action != "group":
+        elif action not in ("group", "settings"):
             return
-        rows = []
-        if central:
-            rows.append(
-                [
-                    ("⛔ إيقاف الحماية", f"protect:mode:{cid}:OFF"),
-                    ("👁 المراقبة", f"protect:mode:{cid}:MONITOR"),
-                ]
-            )
-            rows.append([("🛡️ الحماية النشطة", f"protect:mode:{cid}:ENFORCE")])
-        if central:
-            group_settings = (self.state() or {}).get("groups", {}).get(str(cid), {})
-            delegated = group_settings.get("cross_group_cleanup") is True
-            rows.append([("\U0001f9f9 \u0627\u0644\u062a\u0646\u0638\u064a\u0641 \u0627\u0644\u062c\u0645\u0627\u0639\u064a \u0644\u0647\u0630\u0647 \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0629: " + ("\u0645\u0633\u0645\u0648\u062d" if delegated else "\u0645\u0633\u062a\u062b\u0646\u0627\u0629"), f"protect:cross_group:{cid}")])
-        report_on = (self.state() or {}).get("groups", {}).get(str(cid), {}).get("member_reports") is True
-        if await self.authorized(context.bot, uid, cid, group_only=True):
-            rows.append([(
-                "👥 بلاغات الأعضاء: " + ("مسموحة" if report_on else "المشرفون فقط"),
-                f"protect:member_reports:{cid}:{'off' if report_on else 'on'}",
-            )])
-        rows.extend(
-            [
-                [
-                    (
-                        "تنظيف إشعارات النظام: "
-                        + ("مفعّل" if self.cleanup_enabled(cid) else "متوقف"),
-                        f"protect:cleanup:{cid}",
-                    )
-                ],
-                [("سجل المخالفات", f"protect:log:{cid}")],
-                [("الحسابات المقيدة", f"protect:accounts:{cid}")],
-                [("التقارير والإحصائيات", f"report:admin:{cid}:0")],
-                [("دليل الاستخدام", f"protect:help:{cid}")],
-            ]
-        )
-        if central:
-            rows.insert(3, [("قاعدة المعرفة والتعلم", "protect:knowledge:0")])
-            rows.append([("قياسات الأداء", f"protect:metrics:{cid}")])
-        rows.append([("↩️ العودة للقائمة الرئيسية", "protect:home")])
-        explanation = {
-            "OFF": "لا رصد أو تعلم أو تنفيذ جديد.",
-            "MONITOR": "رصد ومراجعة دون عقوبة تلقائية؛ يسمح بتنفيذ قرار المشرف يدويًا.",
-            "ENFORCE": "تنفيذ صامت للمطابقات المؤكدة مع مراجعة الحالات غير المؤكدة.",
-        }
+        mode = self.mode(cid)
+        if action == "settings":
+            group = (self.state() or {}).get("groups", {}).get(str(cid), {})
+            rows = []
+            if await self.authorized(context.bot, uid, cid, group_only=True):
+                reports = group.get("member_reports") is True
+                rows.append([("بلاغات الأعضاء: " + ("مسموحة" if reports else "المشرفون فقط"), f"protect:member_reports:{cid}:{'off' if reports else 'on'}")])
+            rows.append([("حذف رسائل النظام: " + ("مفعّل" if self.cleanup_enabled(cid) else "متوقف"), f"protect:cleanup:{cid}")])
+            if central:
+                rows.append([("الحذف الجماعي في هذه المجموعة: " + ("مسموح" if group.get("cross_group_cleanup") else "مستثناة"), f"protect:cross_group:{cid}")])
+            rows.append([("↩️ رجوع إلى المجموعة", f"protect:group:{cid}")])
+            title = f"إعدادات {self.group_title(cid)}"
+        else:
+            rows = []
+            stopped = (self.state() or {}).get("emergency_stop") is True
+            if central and not stopped:
+                options = (
+                    ("ENFORCE", "🛡️ حماية تلقائية"),
+                    ("MONITOR", "👁 مراقبة فقط"),
+                    ("OFF", "⛔ إيقاف الحماية"),
+                )
+                rows.extend([(label, f"protect:mode:{cid}:{value}")] for value, label in options if value != mode)
+            rows.extend([
+                [("📋 المخالفات والبلاغات", f"protect:log:{cid}")],
+                [("🔓 المقيدون ورفع القيود", f"protect:accounts:{cid}")],
+                [("📊 تقارير المجموعة", f"report:admin:{cid}:0")],
+                [("⚙️ إعدادات المجموعة", f"protect:settings:{cid}")],
+                [("↩️ رجوع إلى المجموعات", "protect:home")],
+            ])
+            explanation = {
+                "OFF": "لا رصد أو إجراءات جديدة.",
+                "MONITOR": "رصد وإشعار المشرفين فقط؛ القرار اليدوي متاح.",
+                "ENFORCE": "حذف وتقييد للمخالفات المؤكدة؛ ومراجعة الحالات غير المؤكدة.",
+            }
+            title = f"{self.group_title(cid)}\nالحالة: {self.mode_label(cid)}\n{explanation[mode]}"
+            if stopped:
+                title += "\nالإيقاف العام مفعّل. يستأنف المالك العمل من إعدادات جميع المجموعات."
         await self.h["_panel_replace"](
-            query,
-            f"{adaptive.TITLE}\nالمجموعة: {self.group_title(cid)}\nالحالة: {self.mode_label(cid)}\n{explanation[self.mode(cid)]}",
+            query, title + (f"\n\n{notice}" if notice else ""),
             reply_markup=self.markup(rows),
         )
 
@@ -5410,7 +5407,7 @@ class GroupProtection:
             else "لم يتأكد حفظ التعلم؛ راجع الإدارة."
         )
 
-    async def rule_control(self, query, context, uid, data):
+    async def rule_control(self, query, context, uid, data, *, notice=""):
         if not await self.central(context.bot, uid):
             return
         state = self.initialized()
@@ -5429,16 +5426,13 @@ class GroupProtection:
                 page = max(0, int(data[4]) if len(data) > 4 else 0)
                 text = model["text"].replace("http", "hxxp").replace("@", "＠")
                 page = min(page, max(0, (len(text) - 1) // 2500))
-                rows = [
-                    [
-                        ("اعتماد عام", f"protect:rule:{key}:approve"),
-                        ("تعطيل", f"protect:rule:{key}:disable"),
-                    ],
-                    [
-                        ("حذف منطقي", f"protect:rule:{key}:delete"),
-                        ("تراجع", f"protect:rule:{key}:undo"),
-                    ],
-                ]
+                rows = []
+                if not (model.get("enabled") and model.get("scope") == "global" and model.get("status") == "approved"):
+                    rows.append([("رصد المخالفة في كل المجموعات", f"protect:rule:{key}:approve")])
+                if model.get("enabled"):
+                    rows.append([("إيقاف رصد المخالفة", f"protect:rule:{key}:disable")])
+                if model.get("history"):
+                    rows.append([("إلغاء آخر تعديل", f"protect:rule:{key}:undo")])
                 affected = [
                     r
                     for r in state["restrictions"].values()
@@ -5458,13 +5452,13 @@ class GroupProtection:
                         ]
                     )
                 if page:
-                    rows.append([("◀️", f"protect:rule:{key}:view:{page - 1}")])
+                    rows.append([("◀️ السابق", f"protect:rule:{key}:view:{page - 1}")])
                 if (page + 1) * 2500 < len(text):
-                    rows.append([("▶️", f"protect:rule:{key}:view:{page + 1}")])
-                rows.append([("رجوع", "protect:rules:0")])
+                    rows.append([("التالي ▶️", f"protect:rule:{key}:view:{page + 1}")])
+                rows.append([("↩️ رجوع إلى المخالفات المشتركة", "protect:rules:0")])
                 await self.h["_panel_replace"](
                     query,
-                    f"مراجعة إدارية خاصة للنموذج\n<pre>{html.escape(text[page * 2500 : page * 2500 + 2500])}</pre>\nتعلم: {self.actor_name(model.get('reported_by'))} · اعتماد عام: {self.actor_name(model['approved_by']) if model.get('approved_by') else 'لم يعتمد بعد'}\n{html.escape(audit)}\nقيود مسجلة مرتبطة بالقاعدة: {len(affected)}. المرفقات بصمات فقط.",
+                    f"مخالفة مشتركة\nالحالة: {human(model.get('status'))}\n<pre>{html.escape(text[page * 2500 : page * 2500 + 2500])}</pre>\nالمعتمد: {html.escape(self.actor_name(model['approved_by'])) if model.get('approved_by') else 'لم تعتمد بعد'}\n{html.escape(audit)}\nالمقيدون بسببها: {len(affected)}." + (f"\n\n{html.escape(notice)}" if notice else ""),
                     reply_markup=self.markup(rows),
                     parse_mode="HTML",
                 )
@@ -5506,11 +5500,11 @@ class GroupProtection:
             if not ok:
                 model["enabled"] = False
                 self.h["save_state"](sync=True)
-            await query.message.reply_text(
-                "حُفظ قرار القاعدة المشتركة."
-                if ok
-                else "لم يتأكد حفظ القرار؛ القاعدة معطلة احتياطياً."
+            await self.rule_control(
+                query, context, uid, ["protect", "rule", key, "view"],
+                notice="حُفظ قرار القاعدة المشتركة." if ok else "لم يتأكد حفظ القرار؛ القاعدة متوقفة احتياطياً.",
             )
+            return
         models = list(state["models"].items())
         page = int(data[2]) if data[1] == "rules" and len(data) > 2 else 0
         page = max(0, min(page, max(0, (len(models) - 1) // 10)))
@@ -5518,24 +5512,24 @@ class GroupProtection:
         for key, model in models[page * 10 : page * 10 + 10]:
             status = model.get("status", "legacy_review_required")
             lines.append(
-                f"نموذج {page * 10 + len(lines) + 1} · {human(status)} · بلاغات {len(model.get('submissions', []))}"
+                f"مخالفة {page * 10 + len(lines) + 1} · {human(status)} · بلاغات {len(model.get('submissions', []))}"
             )
             rows.append(
                 [
                     (
-                        f"مراجعة النموذج {page * 10 + len(lines)}",
+                        f"عرض المخالفة {page * 10 + len(lines)}",
                         f"protect:rule:{key}:view",
                     )
                 ]
             )
         if page:
-            rows.append([("◀️", f"protect:rules:{page - 1}")])
+            rows.append([("◀️ السابق", f"protect:rules:{page - 1}")])
         if (page + 1) * 10 < len(models):
-            rows.append([("▶️", f"protect:rules:{page + 1}")])
-        rows.append([("رجوع", "protect:home")])
+            rows.append([("التالي ▶️", f"protect:rules:{page + 1}")])
+        rows.append([("↩️ رجوع إلى الرسائل المحفوظة", "protect:knowledge:0")])
         await self.h["_panel_replace"](
             query,
-            "قاعدة الحماية المشتركة — لا تنفيذ بالنماذج المنتظرة\n"
+            "المخالفات المشتركة — لا عقوبة للمخالفات غير المعتمدة\n"
             + ("\n".join(lines) or "لا نماذج"),
             reply_markup=self.markup(rows),
         )
@@ -5559,10 +5553,10 @@ class GroupProtection:
             return
         store = self.knowledge()
         levels = {
-            "reference": "معرفة معتمدة إداريًا",
-            "acquired": "معرفة مكتسبة",
-            "pending": "تحتاج مراجعة الإدارة",
-            "disabled": "معطلة أو مصححة",
+            "reference": "معتمدة للرصد",
+            "acquired": "مضافة من المراجعات السابقة",
+            "pending": "تحتاج اعتماد الإدارة",
+            "disabled": "متوقفة عن الرصد",
         }
         if data[1] == "entry":
             key, action = data[2:4]
@@ -5615,14 +5609,12 @@ class GroupProtection:
                 )
                 del store["history"][:-200]
                 self.generation += 1
-                if not await self.persist(bot):
+                saved = await self.persist(bot)
+                if not saved:
                     entry.update(enabled=False, level="disabled")
                     if model:
                         model["enabled"] = False
                     self.h["save_state"](sync=True)
-                    await query.message.reply_text(
-                        "لم يتأكد الحفظ البعيد؛ المعرفة معطلة احتياطيًا."
-                    )
             source = (
                 (self.state() or {})
                 .get("incidents", {})
@@ -5635,35 +5627,36 @@ class GroupProtection:
             excerpt = re.sub(r"https?://\S+", "[رابط في الأصل]", excerpt).replace(
                 "@", "＠"
             )
+            item = "المخالفة" if entry["polarity"] == "violation" else "الرسالة السليمة"
             text = (
-                f"{adaptive.TITLE}\nالمعرفة: {levels[entry['level']]}\n"
-                f"القرار: {human(entry['polarity'])}\nالمصدر: {entry.get('actor_name') or self.actor_name(entry.get('actor_id'))}\n"
+                f"{item}: {levels[entry['level']]}\n"
+                f"القرار السابق: {human(entry['polarity'])}\nالمصدر: {entry.get('actor_name') or self.actor_name(entry.get('actor_id'))}\n"
                 f"المجموعة: {self.group_title(entry['chat_id'])}\nالتاريخ: {self.saudi_time(entry.get('at'))}\n"
                 f"التصنيف: {adaptive.CATEGORIES.get(entry.get('category'), 'نمط محدد معتمد بشريًا')}\n"
-                f"الخصائص السياقية: {len(entry['profile']['signals'])} · سجل التغييرات: {len(entry.get('history', []))}\n"
+                "الرسالة:\n"
                 + excerpt[:900]
-                + "\nالتشابه يحسن المراجعة فقط؛ لا يحول الاعتماد المنفرد إلى عقوبة عامة."
+                + "\n\nالتشابه وحده لا يؤدي إلى عقوبة تلقائية."
             )
-            rows = [
-                [
-                    ("اعتماد المعرفة للمراجعة", f"protect:entry:{key}:approve"),
-                    ("تعطيل", f"protect:entry:{key}:disable"),
-                ],
-                [
-                    ("حذف منطقي", f"protect:entry:{key}:delete"),
-                    ("تراجع", f"protect:entry:{key}:undo"),
-                ],
-            ]
+            if action != "view":
+                text += "\n\n✅ حُفظ القرار." if saved else "\n\n⚠️ لم يتأكد الحفظ؛ القاعدة متوقفة احتياطيًا."
+            approve_label = "اعتماد المخالفة للرصد" if entry["polarity"] == "violation" else "اعتماد الرسالة سليمة"
+            rows = []
+            if entry["level"] != "reference" or not entry["enabled"]:
+                rows.append([(approve_label, f"protect:entry:{key}:approve")])
+            if entry["enabled"]:
+                rows.append([("إيقاف رصد هذا المثال", f"protect:entry:{key}:disable")])
+            if entry.get("history"):
+                rows.append([("إلغاء آخر تعديل", f"protect:entry:{key}:undo")])
             if model := (self.state() or {}).get("models", {}).get(entry.get("model")):
                 rows.append(
                     [
                         (
-                            "البصمة المرتبطة والمتضررون",
+                            "المخالفة المرتبطة ومن قُيّد بسببها",
                             f"protect:rule:{entry['model']}:view",
                         )
                     ]
                 )
-            rows.append([("رجوع", "protect:knowledge:0")])
+            rows.append([("↩️ رجوع إلى الرسائل المحفوظة", "protect:knowledge:0")])
             escaped = html.escape(text)
             if excerpt[:900]:
                 escaped = escaped.replace(
@@ -5683,25 +5676,19 @@ class GroupProtection:
         rows, lines = (
             [],
             [
-                adaptive.TITLE,
-                "قاعدة المعرفة والتعلم — إدارة مركزية",
-                "المعرفة المرجعية السياقية: " + "، ".join(adaptive.CATEGORIES.values()),
-                "المرجع محلي بإصدار موثق؛ التصحيح الإداري للنماذج والبصمات من القوائم أدناه.",
+                "المخالفات والرسائل المحفوظة",
+                "اختر رسالة لتصحيح طريقة رصدها.",
             ],
         )
         used = len(store["entries"])
         model_used = len((self.state() or {}).get("models", {}))
-        lines.append(
-            f"السعة: النماذج {model_used}/{MAX_MODELS}، المعرفة {used}/{MAX_KNOWLEDGE_ENTRIES}."
-        )
+        lines.append(f"عدد الرسائل المحفوظة: {used}.")
         if (
             used >= int(MAX_KNOWLEDGE_ENTRIES * 0.8)
             or model_used >= int(MAX_MODELS * 0.8)
         ):
             lines.append(
-                f"تنبيه اقتراب السعة: النماذج {model_used}/{MAX_MODELS}، "
-                f"المعرفة {used}/{MAX_KNOWLEDGE_ENTRIES}. "
-                "لن تُحذف المعرفة تلقائياً؛ راجع السعة والنسخة الخارجية."
+                "تنبيه: اقتربت ذاكرة الرصد من سعتها القصوى. لا حذف تلقائي."
             )
         for index, (key, entry) in enumerate(
             entries[page * 10 : page * 10 + 10], page * 10 + 1
@@ -5715,15 +5702,15 @@ class GroupProtection:
             rows.append([(label, f"protect:entry:{key}:view")])
         nav = []
         if page:
-            nav.append(("◀️", f"protect:knowledge:{page - 1}"))
+            nav.append(("◀️ السابق", f"protect:knowledge:{page - 1}"))
         if (page + 1) * 10 < len(entries):
-            nav.append(("▶️", f"protect:knowledge:{page + 1}"))
+            nav.append(("التالي ▶️", f"protect:knowledge:{page + 1}"))
         if nav:
             rows.append(nav)
         rows.extend(
             [
-                [("إدارة البصمات والقواعد والمتضررين", "protect:rules:0")],
-                [("رجوع", "protect:home")],
+                [("المخالفات المشتركة لكل المجموعات", "protect:rules:0")],
+                [("↩️ رجوع إلى مجموعات الحماية", "protect:home")],
             ]
         )
         await self.h["_panel_replace"](
@@ -5908,7 +5895,7 @@ class GroupProtection:
             self.member_report_seen.pop(key, None)
             return "شكراً لمساهمتك. تعذر حفظ البلاغ؛ أرسله إلى مشرف المجموعة."
         self.arm_notice(cid)
-        return "شكراً لمساهمتك في حماية المجموعة. سُجل البلاغ للمراجعة لدى المشرفين. لم يُعتمد كمعرفة أو تُفرض عقوبة تلقائياً."
+        return "شكراً لمساهمتك في حماية المجموعة. سُجل البلاغ للمراجعة لدى المشرفين. لم يُعتمد كقاعدة للرصد أو تُفرض عقوبة تلقائياً."
 
     def queue_member_forward(self, update, context):
         # Cheap flags only; the bounded worker verifies origin, membership,
@@ -6044,9 +6031,9 @@ class GroupProtection:
             for cid in allowed[page * 10 : page * 10 + 10]
         ]
         if page:
-            rows.append([("◀️", f"protect:targets:{page - 1}")])
+            rows.append([("◀️ السابق", f"protect:targets:{page - 1}")])
         if (page + 1) * 10 < len(allowed):
-            rows.append([("▶️", f"protect:targets:{page + 1}")])
+            rows.append([("التالي ▶️", f"protect:targets:{page + 1}")])
         rows.append([("إلغاء", "protect:discard")])
         await message.reply_text(
             "اختر المجموعة التي يعتمد لها النموذج. لا حفظ قبل التأكيد.",
