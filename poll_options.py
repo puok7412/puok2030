@@ -1,4 +1,4 @@
-"""Additive poll configuration and rendering. No I/O, recounts or migrations."""
+﻿"""Additive poll configuration and rendering. No I/O, recounts or migrations."""
 
 import unicodedata
 
@@ -15,7 +15,7 @@ def validate(config):
         raise ValueError("Invalid poll configuration")
     options = config["options"]
     if not isinstance(options, list) or not 2 <= len(options) <= MAX_OPTIONS:
-        raise ValueError("Choose 2–6 options")
+        raise ValueError("Choose 2â€“6 options")
     if type(config["percentages"]) is not bool:
         raise ValueError("Invalid percentage setting")
     if config.get("display_mode", "both") not in ("emoji", "text", "both"):
@@ -76,26 +76,24 @@ def labels(record, config, *, enhanced=False):
     display_mode = config.get("display_mode", "both")
     labels_out = []
     for option, value in zip(config["options"], values):
-        if display_mode == "emoji":
-            label = option["emoji"]
-        elif display_mode == "text":
-            label = option["text"]
-        else:
-            label = f"{option['emoji']} {option['text']}".strip()
-        result = []
+        emoji = option["emoji"] if display_mode in ("emoji", "both") else ""
+        text = option["text"] if display_mode in ("text", "both") else ""
+        option_label = f"{emoji} {text}".strip()
+        metrics = []
         if result_mode in ("counts", "both"):
-            result.append(f"{value} صوت")
+            metrics.append(str(value))
         if result_mode in ("percentages", "both"):
             percent = value / total if total else 0
-            result.append(f"{percent:.0%}")
-        if result:
-            if enhanced:
-                label = " │ ".join(result + ([label] if label else []))
-            else:
-                label = " · ".join(result) + (f" — {label}" if label else "")
-        labels_out.append(label or str(value))
-    return labels_out
+            metrics.append(f"{percent:.0%}")
+        metric_label = " ".join(metrics)
 
+        # Keep the symbol first and compact statistics ahead of optional text.
+        # This preserves the useful portion within Telegram's inline-button limit.
+        # Traditional and enhanced differ only by the participant total placed
+        # in the post body. Keep button text identical and separator-free.
+        label = " ".join(part for part in (emoji, metric_label, text) if part)
+        labels_out.append(label or option_label or str(value))
+    return labels_out
 
 def select(record, uid, action):
     """Mutate a validated ledger atomically, preserving unexplained legacy totals.
@@ -125,3 +123,5 @@ def select(record, uid, action):
     voters.pop(str(uid), None)
     voters[uid] = action
     return True
+
+

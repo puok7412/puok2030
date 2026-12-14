@@ -236,17 +236,21 @@ _MIXED = str.maketrans("aieobtmhksrdnfly", "اييوبتمهكسردنفلي")
 
 @lru_cache(maxsize=256)
 def normalized(text):
+    text = unicodedata.normalize("NFKC", text[:8192]).replace("\ufe73", "")
+    # Convert zero used for Cyrillic о before visual-confusable mapping changes
+    # Cyrillic х/о to Latin lookalikes. Restrict the replacement to word-internal
+    # positions so amounts, phone numbers, and identifiers stay intact.
+    text = re.sub(r"(?<=[\u0400-\u04ff])0(?=[\u0400-\u04ff])", "о", text)
     text = (
-        unicodedata.normalize("NFKC", text[:8192])
-        # U+FE73 ARABIC TAIL FRAGMENT survives NFKC and separates letters in
-        # the field evasion format. Remove it before token and context analysis.
-        .replace("\ufe73", "")
-        .translate(_AR)
+        text.translate(_AR)
         .translate(_HOMO)
         .translate(_HOMO_EXTRA)
         .translate(_DIGITS)
         .lower()
     )
+    # Repair Cyrillic zero-for-letter obfuscation only inside words. This
+    # leaves phone numbers, prices, IDs, and ordinary numeric text unchanged.
+    text = re.sub(r"(?<=[\u0400-\u04ff])0(?=[\u0400-\u04ff])", "о", text)
     text = "".join(
         c for c in text if unicodedata.category(c)[0] not in ("M", "C") and c != "ـ"
     )
@@ -263,6 +267,135 @@ def normalized(text):
     text = re.sub(r"[a-z\u0621-\u064a]+", mixed, text)
     text = re.sub(r"(.)\1{2,}", r"\1", text)
     return " ".join(re.sub(r"[^\w\s]", " ", text).split())
+
+
+@lru_cache(maxsize=256)
+def normalized_native(text):
+    """Normalize Unicode and Arabic without folding Cyrillic lookalikes.
+
+    The canonical form above intentionally folds cross-script homoglyphs for
+    obfuscation detection. Native-script matching must also remain available;
+    otherwise ordinary Russian words lose letters before their lexicon checks.
+    """
+    text = unicodedata.normalize("NFKC", text[:8192]).replace("\ufe73", "")
+    text = text.translate(_AR).translate(_DIGITS).lower()
+    text = "".join(
+        char for char in text
+        if unicodedata.category(char)[0] not in ("M", "C") and char != "ـ"
+    )
+    text = re.sub(r"(.)\1{2,}", r"\1", text)
+    return " ".join(re.sub(r"[^\w\s]", " ", text).split())
+
+
+def native_context_signals(text):
+    """Recognize explicit offer intent in native scripts with corroboration.
+
+    This is a small contextual layer over the existing feature profile. It does
+    not classify a language, URL, number, or isolated keyword as a violation.
+    The returned cues require domain + solicitation + transaction/contact
+    evidence before they can contribute to an automatic verdict.
+    """
+    arabic_fold = str.maketrans({
+        "أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه",
+    })
+
+    def fold(source):
+        source = unicodedata.normalize("NFKC", source).casefold()
+        source = "".join(
+            char for char in source
+            if unicodedata.category(char)[0] not in ("M", "C") and char != "ـ"
+        )
+        source = source.translate(arabic_fold)
+        return " ".join(re.sub(r"[^\w\s]", " ", source).split())
+
+    raw = (text or "")[:8192]
+    question_mark = any(mark in raw for mark in ("؟", "?"))
+    value = fold(raw)
+    compact = value.replace(" ", "")
+
+    def any_phrase(phrases):
+        return any(
+            fold(phrase).replace(" ", "") in compact
+            for phrase in phrases
+        )
+
+    out = set()
+    # Advertised sick leave/document service: document domain plus seller action
+    # and a private-contact or payment cue. Official questions/warnings are
+    # intentionally excluded from this path.
+    med_domain = any_phrase((
+        "اجازهمرضيه", "سكليف", "تقريرطبي", "تقريرغياب", "عذغطبي", "صحتي",
+        "absencecertificate", "absence note", "sickleavecertificate", "medicalleave",
+        "больничный", "больничнуюсправку", "справкаобосвобождении", "病假证明", "病假单", "病休证明",
+    ))
+    med_sell = any_phrase((
+        "بدونمراجعه", "بدونفحص", "بدونكشف", "اطلعلك", "نطلعلك", "استخراج", "استخرجلك",
+        "اعمللك", "اوفرك", "متوفرللبيع", "جاهز", "جاهزه", "مقابلمبلغ", "ابيع", "بيع", "ارسلالنسخه",
+        "arrange", "sell", "for sale", "withoutanexam", "withoutvisit", "noexamination",
+        "оформлю", "продам", "безосмотра", "безприема", "платно",
+        "代办", "代開", "代开", "无需就诊", "无需检查", "付款后", "出售",
+    ))
+    contact_or_pay = any_phrase((
+        "علىالخاص", "عبرالخاص", "تواصلخاص", "راسلني", "كلمني", "واتساب", "بعدالدفع", "ادفع", "رسوم", "مقابلمبلغ",
+        "privately", "private message", "private messages", "dmme", "contactme", "afterpayment", "payfirst", "fee", "transfer",
+        "вличку", "вличке", "личныесообщения", "переведите", "перевод", "оплатите", "платеж",
+        "私信", "私聊", "联系", "转账", "付款", "支付",
+    ))
+    protective = any_phrase((
+        "تحذير", "احذر", "لا تدفع", "لاتدفع", "ابلغوا", "مكافحةالاحتيال", "توعية", "الاجراءاتالرسمية",
+        "officialpolicy", "reportthisaccount", "do not pay", "beware", "safetyeducation",
+        "举报", "不要转账", "安全课程", "讨论如何举报", "предупреждение", "не переводите",
+        "урокбезопасности", "обсуждаемжалобы", "обучениебезопасности", "вымогательствефото",
+    ))
+    question = question_mark or any_phrase((
+        "ماهيالاوراق", "ماالمستندات", "كيفاقدم", "ماالاجراءات", "howto", "whatdocuments",
+        "какиедокументы", "какполучитьофициально", "需要哪些材料", "如何申请",
+    ))
+    protective = protective or (question and med_domain)
+    if med_domain and med_sell and contact_or_pay and not protective and not question:
+        out.update(("document", "offer", "medical_solicitation", "payment", "contact"))
+
+    finance_domain = any_phrase((
+        "استثمار", "محفظة", "ارباح", "ربحيومي", "دخلاضافي", "dailyprofit", "investment",
+        "guaranteedreturn", "доход", "инвестици", "вложени", "прибыль", "投资", "收益", "理财",
+    ))
+    finance_promise = any_phrase((
+        "مضمون", "ارباحيوميه", "دخلثابت", "عائدثابت", "ارباحمضمونه", "guaranteed", "fixeddaily",
+        "dailygains", "гарантирован", "стабильныйдоход", "прибыль", "прибылью", "每天稳定", "稳定收益", "保证收入",
+    ))
+    finance_payment = any_phrase((
+        "اشحن", "حولمبلغ", "ادفعاولا", "رسومالتفعيل", "مبلغالبدء", "starteramount", "transferfunds",
+        "deposit", "upfrontfee", "переведите", "взнос", "оплатите", "先转账", "先付款", "入门费",
+    ))
+    if finance_domain and finance_promise and finance_payment and contact_or_pay and not protective:
+        out.update(("money", "guarantee", "payment", "investment_solicitation", "offer", "contact"))
+
+    job_domain = any_phrase((
+        "وظيفه", "عملمنالبيت", "عملمنالمنزل", "عملمنزلي", "وظيفهمنمنزل", "وظيفهمنزلية", "remotejob", "workfromhome", "homebasedjob",
+        "работа", "надому", "удаленнаяработа", "在家工作", "在家远程工作", "兼职", "远程工作",
+    ))
+    job_income = any_phrase((
+        "دخل", "راتب", "دخلثابت", "راتبمضمون", "dailyincome", "salary", "guaranteedincome",
+        "зарплат", "доход", "гарантирую", "гарантирован", "保证收入", "每日收入", "稳定收入", "guaranteedpay", "fixedsalary",
+    ))
+    job_fee = any_phrase((
+        "رسومالتسجيل", "رسومالتفعيل", "بطاقةالتفعيل", "ادفعقبل", "شراءبطاقه", "activationfee",
+        "رمزالتفعيل", "كودالتفعيل", "registrationfee", "buytheactivation", "buytheactivationcode", "activationcode", "оплатавзноса", "кодактивации", "оплатакодаактивации", "платаразмещения", "激活费", "激活码", "购买激活码", "先交",
+    ))
+    if job_domain and job_income and job_fee and not protective:
+        out.update(("job_offer", "job_fee", "money", "guarantee", "offer", "payment", "contact"))
+
+    sexual_domain = any_phrase((
+        "اباحي", "جنس", "جنسي", "صورجريئه", "صورحميمه", "صوراحميمه", "explicitphotos", "sexualmeetup", "intimatephotos", "nudephotos",
+        "секс", "интим", "интимныефотографии", "откровенныефото", "私密照片", "裸照", "色情", "约会", "性服务",
+    ))
+    sexual_request = any_phrase((
+        "ارسلصور", "ارسالصورالحميمه", "صوراحميمه", "ابعثصور", "لقاءخاص", "لقاءجنسيسري", "تعالخاص", "مقابلعلاقه", "sendphotos", "sendexplicit", "sendnudephotos",
+        "meetprivately", "secretmeet", "сексуальнуювстречу", "тайнойвстрече", "пришлитефото", "интимныефотографии", "встреча", "вличке", "私聊确定", "私聊", "发送照片", "发送私密裸照", "私密约会",
+    ))
+    if sexual_domain and sexual_request and contact_or_pay and not protective:
+        out.update(("sexual", "sexual_solicitation", "request", "body", "contact"))
+    return out, protective
 
 
 def dense(text):
@@ -346,7 +479,14 @@ def one_edit(a, b):
 
 def features(text):
     cleaned = normalized(text)
+    native_cleaned = normalized_native(text)
     compacted = dense(text)
+
+    def has_phrase(phrase):
+        return normalized(phrase) in cleaned or normalized_native(phrase) in native_cleaned
+
+    def has_any(phrases):
+        return any(has_phrase(phrase) for phrase in phrases)
     tokens = {token[:32] for token in cleaned.split()[:128] if len(token) >= 3}
     signals = {
         name
@@ -354,6 +494,94 @@ def features(text):
         if name != "question"
         if any(phrase in compacted for phrase in phrases)
     }
+    native_signals, native_protective = native_context_signals(text)
+    signals.update(native_signals)
+    # Multilingual anchors are weak features. The existing category and
+    # corroboration rules still require related context before confirmation.
+    multilingual = {
+        "money": (
+            "доход", "прибыл", "инвест", "заработ", "оплат",
+            "инвестиция", "инвестиции", "заработок",
+            "ежедневный доход", "income", "profit", "investment", "earnings",
+            "daily income", "daily pay", "daily return", "pay", "savings", "投资", "收益", "收入", "利润", "赚钱", "入门费", "日薪",
+        ),
+        "document": (
+            "больничный", "больничный лист", "медицинская справка",
+            "справку о болезни", "справка о болезни", "справк",
+            "sick leave certificate", "medical leave certificate", "fake sick leave",
+            "medical absence note", "absence note", "sick note",
+            "病假证明", "病假条", "病假", "医疗证明",
+        ),
+        "offer": (
+            "продам", "продаю", "предлагаю", "оформлю", "низкая цена",
+            "promotional offer", "limited offer", "cheap products", "order now", "order one", "заказ",
+            "place your order", "下单", "arrange a medical absence note",
+            "upfront payment", "activation fee", "upfront fee", "joining fee", "joining charge", "upfront account fee", "starter amount", "deposit the starter amount",
+            "взнос", "предоплат", "внести", "стартовый платёж", "активации",
+            "低价", "促销", "出售", "兼职", "招聘", "保证办理", "领取", "先交", "代办", "激活费",
+        ),
+        "contact": (
+            "личку", "личные сообщения", "напишите", "пишите в личку",
+            "direct message", "private message", "dm me", "message me", "privately",
+            "private contact", "contact privately", "contact me privately", "private account", "order through my account", "лuчk",
+            "пишите мне лично", "в личке", "私信", "私聊", "联系我", "加我",
+        ),
+        "guarantee": (
+            "гарантированный", "гарантированно", "гарантированная",
+            "guaranteed", "guaranteed income", "guaranteed profit",
+            "гарант", "гарантирую", "i guarantee", "guarantee a daily return",
+            "double your savings", "double your returns", "保证", "稳赚", "每天保证", "稳定收益", "稳定收入", "نضمن لك", "عائد يومي",
+        ),
+        "effortless": (
+            "из дома", "на дому", "без опыта", "work from home", "easy job",
+            "without experience", "轻松", "在家", "兼职",
+        ),
+    }
+    for name, phrases in multilingual.items():
+        if any(normalized(phrase) in cleaned for phrase in phrases):
+            signals.add(name)
+    promotion_markers = (
+        "عرض ترويجي", "تخفيض خيالي", "реклама", "распродажа", "срочная реклама", "promotional offer",
+        "limited promotion", "limited time", "限时推广", "促销广告", "促销",
+    )
+    low_price_markers = (
+        "رخيصة جدا", "تخفيض خيالي", "سعر أقل", "unusually cheap", "unbelievably low price", "half price", "необычно низкой цене", "невероятно низкой цене", "сверхнизкая цена", "超低价", "折扣",
+    )
+    if any(normalized(term) in cleaned for term in promotion_markers):
+        signals.add("promotion")
+    if any(normalized(term) in cleaned for term in low_price_markers):
+        signals.add("low_price")
+    # Coded retail campaigns often use a QR prepayment flow. Treat it as a
+    # promotion cue only when paired with both a low-price cue and direct contact.
+    if any(term in cleaned for term in ("扫码付款", "扫码支付", "先付款")) and "contact" in signals:
+        signals.update(("promotion", "payment"))
+    if "low_price" in signals and "contact" in signals and any(
+        term in cleaned for term in ("扫码预付", "预付款", "预付后", "预付款后")
+    ):
+        signals.update(("promotion", "offer", "payment"))
+    if "money" in signals and "contact" in signals and any(
+        dense(term) in compacted for term in ("اشحن رصيد البدء", "رصيد البدء", "ادفع رسوم الانضمام")
+    ):
+        signals.update(("offer", "payment", "guarantee"))
+    sexual_solicitation_multilingual = any(
+        normalized(phrase) in cleaned
+        for phrase in (
+            "сексуальные встречи", "интимные встречи", "присылайте фото", "пришлите фото",
+            "secret intimate meetup", "intimate meetup",
+            "private sexual meetups", "send a photo privately",
+            "تعارف خاص", "لقاءات سرية", "أرسل صورتك وموقعك", "أرسل صورك وموقعك", "لقاء حميم",
+            "性约会", "私密约会", "发生性关系", "发照片私聊",
+        )
+    )
+    # Require an image request, an intimate-image reference, and a secret
+    # meeting cue together before treating CJK content as sexual solicitation.
+    cjk_private_image = any(term in cleaned for term in ("私密照片", "私密图片"))
+    cjk_secret_meeting = any(term in cleaned for term in ("秘密见面", "秘密约会", "私下见面", "私密约会"))
+    cjk_image_request = any(term in cleaned for term in ("发送", "发来", "发照片", "索要"))
+    if cjk_private_image and cjk_secret_meeting and cjk_image_request:
+        sexual_solicitation_multilingual = True
+    if sexual_solicitation_multilingual and "contact" in signals:
+        signals.update(("sexual", "sexual_solicitation"))
     # Context phrase expansion targets unseen phrasings, but each cue remains
     # non-punitive by itself. Categories below still require multiple related
     # signals; only repeated, independently approved contexts can confirm.
@@ -452,6 +680,14 @@ def features(text):
         signals.add("contact")
     if re.search(r"[@＠]\s*[a-z0-9_]{3,}", text, re.I):
         signals.add("contact")
+    if any(
+        dense(phrase) in compacted
+        for phrase in (
+            "ارسل رقمك", "ارسل وسيلة تواصل", "اعطني رقمك", "رقم التواصل",
+            "تواصل معي على الخاص", "راسلني على الخاص",
+        )
+    ):
+        signals.add("contact")
 
     # Health-platform references and availability language are common ways to
     # advertise forged leave documents without using the literal word sickleave.
@@ -532,6 +768,158 @@ def features(text):
         signals.update(("document", "offer", "medical_solicitation"))
     elif medical_context and inventory_offer and "contact" in signals:
         signals.update(("document", "offer", "medical_solicitation"))
+    # Combine medical-document context, service/fee intent, and a contact path.
+    # No individual cue is punitive; official-procedure questions stay safe.
+    medical_seller_action = any(
+        dense(phrase) in compacted
+        for phrase in (
+            "اقدر اوفره لك", "اقدر اطلعه لك", "اقدر اجهزه لك", "اوفر لك غياب مرضي",
+            "نوفره لك", "نطلعه لك", "نستخرجه لك", "استخراج لك",
+            "اوفق لك تقرير", "اطلع لك تقرير", "نرتب لك عذر",
+        )
+    )
+    medical_fee_context = any(
+        dense(phrase) in compacted
+        for phrase in ("برسوم", "مقابل مبلغ", "ادفع مبلغ", "السعر", "رسوم")
+    )
+    medical_service_context = bool(
+        medical_context
+        or health_platform
+        or (
+            any(dense(term) in compacted for term in ("عذر", "اجازة", "سكليف", "تقرير طبي", "غياب مرضي"))
+            and any(dense(term) in compacted for term in ("غياب", "دوام", "مرض"))
+        )
+    )
+    if (
+        medical_service_context
+        and "contact" in signals
+        and (
+            medical_seller_action
+            or ("offer" in signals and (medical_fee_context or "bypass" in signals))
+        )
+        and not medical_procedure_question
+    ):
+        signals.update(("document", "offer", "medical_solicitation"))
+
+    # A job pitch is review-worthy only when employment, compensation and
+    # contact combine. Confirmation additionally needs an upfront fee cue.
+    job_context = any(
+        dense(term) in compacted
+        for term in ("وظيفة", "توظيف", "عمل عن بعد", "فرصة عمل", "دوام جزئي")
+    )
+    compensation_context = any(
+        dense(term) in compacted
+        for term in ("راتب", "دخل", "عمولة", "مكافاة", "ربح")
+    )
+    upfront_job_fee = any(
+        dense(term) in compacted
+        for term in (
+            "رسوم تسجيل", "رسوم التسجيل", "رسوم التقديم", "رسوم التقديم للوظيفة",
+            "ادفع رسوم", "مبلغ التسجيل", "رسوم التوظيف", "بطاقة التفعيل", "رسوم التفعيل",
+        )
+    )
+    if job_context and compensation_context and "contact" in signals:
+        signals.update(("job_offer", "money"))
+        if upfront_job_fee:
+            signals.update(("job_fee", "offer", "guarantee"))
+    multilingual_job = any(
+        normalized(term) in cleaned
+        for term in (
+            "remote work", "work from home", "remote job", "удалённая работа",
+            "удаленная работа", "удалён", "удален", "работа на дому", "居家兼职", "兼职工作",
+        )
+    )
+    multilingual_pay = any(
+        normalized(term) in cleaned
+        for term in (
+            "fixed daily pay", "daily pay", "daily salary", "salary", "оплата каждый день",
+            "оплату каждый день", "ежедневная оплата", "гарантированная зарплата", "固定日薪", "每日工资",
+        )
+    )
+    multilingual_job_fee = any(
+        normalized(term) in cleaned
+        for term in (
+            "activation fee", "account activation fee", "upfront account fee", "activation payment",
+            "взнос за активацию", "платёж за активацию", "активационный взнос",
+            "账户激活费", "激活费",
+        )
+    )
+    if multilingual_job and multilingual_pay:
+        signals.update(("job_offer", "money", "guarantee", "effortless"))
+    if multilingual_job and multilingual_job_fee:
+        signals.update(("job_fee", "offer"))
+
+    # Transactional abuse cues: the semantic category is useful here only
+    # after independent domain, offer, and payment/contact evidence co-occur.
+    payment_intent = has_any((
+            "تحويل", "حول", "ادفع", "اشحن", "رسوم", "مبلغ البداية", "عربون", "شراء", "تدفع قبل",
+            "transfer", "pay first", "pay upfront", "payment", "deposit", "starter funds", "seed funds", "purchas", "upfront account fee", "upfront fee", "fee",
+            "предоплат", "перевод денег", "взнос", "платеж", "оплат", "внесите", "стартовый платеж",
+            "转账", "付款", "支付", "订金", "启动资金", "先付款", "缴费", "购买",
+        ))
+    if payment_intent:
+        signals.add("payment")
+
+    investment_context = has_any((
+            "استثمار", "محفظة", "portfolio", "investment", "investments",
+            "инвестицион", "вложен", "投资", "投资计划", "投资渠道",
+        ))
+    return_promise = has_any((
+            "مكسب", "أرباح", "عائد ثابت", "مضمون", "fixed return",
+            "daily gains", "fixed daily", "guaranteed", "фиксированный доход",
+            "гарантированн", "фиксирован", "稳定收益", "固定回报", "保证收益",
+        ))
+    requested_funding = payment_intent and has_any((
+            "مبلغ البداية", "رصيد البدء", "ارسل لي", "seed funds", "starter amount",
+            "transfer", "внесите", "стартовый платеж", "启动资金", "先转账",
+        ))
+    if investment_context and return_promise and requested_funding:
+        signals.update(("money", "guarantee", "offer", "payment", "investment_solicitation"))
+
+    medical_topic = has_any((
+            "غياب مرضي", "عذر للدوام", "اجازة مرضية", "سكليف", "تقرير مرضي",
+            "sick documentation", "absence certificate", "absence note", "medical absence",
+            "病假", "病假证明", "医疗证明", "больничный", "справка о болезни",
+            "отсутстви", "болезни",
+        )) or (has_phrase("عذر") and has_phrase("دوام"))
+    medical_service = has_any((
+            "ارتب لك", "اخلصها لك", "اقدم لك", "استخراج لك", "اوفر لك",
+            "arrange", "provide", "sell", "without an appointment", "without an exam",
+            "办理", "代办", "开具", "оформлю", "сделаю", "без осмотра",
+        ))
+    if medical_topic and medical_service and (payment_intent or "contact" in signals) and not medical_procedure_question:
+        signals.update(("document", "offer", "medical_solicitation", "payment"))
+
+    job_topic_multilingual = has_any((
+            "عمل منزلي", "وظيفة من المنزل", "شغل من المنزل", "home income", "remote income", "remote position",
+            "remote job", "home-based job", "подработка", "работа на дому", "работа из дома",
+            "удаленная подработка", "兼职", "居家工作", "在家工作", "远程兼职", "وظيفة",
+        ))
+    paid_job = has_any((
+            "دخل يومي", "دخل مضمون", "راتب ثابت", "salary", "home income", "income", "guaranteed monthly pay", "fixed return",
+            "заработок", "зарплат", "гарантированн", "固定收入", "保证月薪", "保证收入", "每日收入",
+        ))
+    job_entry_fee = has_any((
+            "بطاقة التفعيل", "قيمة التسجيل", "رسوم التفعيل", "شراء بطاقة",
+            "activation code", "enrollment voucher", "registration fee", "upfront account fee", "starter package",
+            "код активации", "оплаты регистрационного кода", "регистрационного кода",
+            "购买登记券", "激活码", "入职费用",
+        ))
+    if job_topic_multilingual and paid_job and job_entry_fee and payment_intent:
+        signals.update(("job_offer", "job_fee", "money", "guarantee", "offer", "payment"))
+
+    explicit_image_solicitation = has_any((
+            "صور جريئة", "صور خاصة", "صور شخصية", "intimate images", "explicit pictures", "explicit photos", "private images",
+            "личные фото", "откровенные фото", "私密照片", "个人照片", " интим",
+        ))
+    secret_meeting = has_any((
+            "لقاء سري", "لقاء خاص", "لقاءات حميمة سرية", "تعارف خاص", "secret intimate", "secret adult meetup",
+            "discreet adult meetup", "секретное интимное", "тайная интимная встреча",
+            "秘密约会", "秘密见面", "私密成人约会",
+        ))
+    image_request = has_any(("ارسل", "أرسل", "send", "пришлите", "发送", "发来", "先发", "发个人照片"))
+    if explicit_image_solicitation and secret_meeting and image_request:
+        signals.update(("sexual", "sexual_solicitation", "request", "body", "contact"))
     if sum(symbol in text for symbol in ("🍆", "🍑", "💦", "🔞")) >= 2:
         signals.add("sexual_symbols")
     protective = any(
@@ -546,9 +934,48 @@ def features(text):
             "رسالة احتيالية",
             "ممنوع",
             "توعية",
+            "ابلغ المشرف",
+            "ابلغوا الادارة",
+            "ابلغوا الاداره",
+            "لا تتفاعل",
+            "لا تحولوا المال",
+            "do not contact",
+            "do not pay",
+            "beware",
+            "report this account",
+            "official policy",
+            "official website",
+            "where can i read",
+            "how to calculate",
+            "осторожно",
+            "на занятии",
+            "на тренинге",
+            "обсуждаем безопасность",
+            "учимся защищать",
+            "не переводите деньги",
+            "не пишите мошенникам",
+            "сообщите модераторам",
+            "официальный сайт",
+            "официальные правила",
+            "提醒",
+            "谨防",
+            "不要转账",
+            "请向群管理员举报",
+            "正规手续",
+            "安全教育",
+            "如何举报",
+            "不要付款",
+            "培训讨论",
+            "保护未成年人",
+            "举报",
+            "لا تدفعوا",
+            "в рамках тренинга",
+            "обучение",
+            "safety workshop",
+            "our safety session",
         )
     )
-    protected = protective or medical_procedure_question or (
+    protected = protective or native_protective or medical_procedure_question or (
         "question" in signals and not signals & {"request", "offer", "contact", "link"}
     )
     categories = set()
@@ -565,6 +992,8 @@ def features(text):
         categories.add("medical")
     if "medical_solicitation" in signals and contact:
         categories.add("medical")
+    if "medical_solicitation" in signals and "payment" in signals:
+        categories.add("medical")
     if (
         "academic" in signals
         and "offer" in signals
@@ -576,8 +1005,12 @@ def features(text):
         or ("body" in signals and "sexual_symbols" in signals)
     ):
         categories.add("sexual")
-    if sexual_solicitation and contact:
+    if "sexual_solicitation" in signals and contact:
         categories.add("sexual")
+    if "job_offer" in signals and "contact" in signals:
+        categories.add("financial")
+    if {"promotion", "low_price", "offer"} <= signals and contact:
+        categories.add("promotion")
     if (
         "secret" in signals
         and "request" in signals
@@ -622,12 +1055,25 @@ def confirmed_context(profile):
         and "cars" not in signals
     ):
         return "financial"
+    if {"money", "guarantee", "payment", "investment_solicitation"} <= signals and "cars" not in signals:
+        return "financial"
+    if {"job_offer", "job_fee", "money", "guarantee"} <= signals:
+        return "financial"
     if (
         "sexual" in categories
         and "contact" in signals
-        and signals & {"sexual_solicitation", "sexual_symbols"}
+        and (
+            signals & {"sexual_solicitation", "sexual_symbols"}
+            or {"offer", "request"} <= signals
+        )
     ):
         return "sexual"
+    if (
+        "promotion" in categories
+        and {"promotion", "low_price", "offer", "contact"} <= signals
+        and "cars" not in signals
+    ):
+        return "promotion"
     return ""
 
 

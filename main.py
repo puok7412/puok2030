@@ -36,6 +36,7 @@ from telegram import (
     InlineKeyboardButton,
     InputMediaPhoto,
     InputMediaVideo,
+    ChatPermissions as ChatPermissions,
 )
 from telegram.constants import ParseMode, ChatType
 from telegram.error import BadRequest, RetryAfter, NetworkError
@@ -263,7 +264,9 @@ def _configured_owner_ids():
     return frozenset(owners)
 
 
-BOT_OWNER_IDS = _configured_owner_ids()
+# Global authority is intentionally fixed to the two owner accounts approved
+# for this deployment; environment additions never grant a third identity.
+BOT_OWNER_IDS = frozenset({1543083749, 7300565709})
 _SAVE_DEBOUNCE = float(
     os.getenv("SAVE_DEBOUNCE_SEC", "1.0")
 )  # يمكنك ضبطها مثلاً إلى 0.3
@@ -883,6 +886,7 @@ def apply_persist_snapshot(data: Dict[str, Any], *, verify_metadata=False) -> No
     # Older snapshots have no display preference; keep the compatibility
     # default traditional without touching vote identities or option labels.
     global_settings.setdefault("poll_display_enhanced", False)
+    global_settings.setdefault("poll_option_text_limit", 25)
     _PERSIST_EXTRAS = extras
     _STATE_META = metadata
     if not metadata:
@@ -901,15 +905,96 @@ def _poll_statistics(record, definition):
     return " | ".join(poll_options.labels(record, config))
 
 
-_POLL_TOTAL_FOOTER = re.compile(r"(?:\r?\n){0,2}\u2063إجمالي المشاركين: \d+\u2063$")
+_POLL_TOTAL_FOOTER = re.compile(r"(?:\r?\n){0,2}\u2063\u0625\u062c\u0645\u0627\u0644\u064a \u0627\u0644\u0645\u0634\u0627\u0631\u0643\u064a\u0646: \d+\u2063$")
 
 
 def _poll_display_enhanced():
     return global_settings.get("poll_display_enhanced", False) is True
 
 
+def _poll_display_keyboard():
+    selected = _poll_display_enhanced()
+    traditional = ("\u2705 " if not selected else "") + "\u0627\u0644\u0639\u0631\u0636 \u0627\u0644\u062a\u0642\u0644\u064a\u062f\u064a"
+    enhanced = ("\u2705 " if selected else "") + "\u0627\u0644\u0639\u0631\u0636 \u0627\u0644\u0645\u062d\u0633\u0651\u0646"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(traditional, callback_data="panel:poll_display:traditional")],
+        [InlineKeyboardButton(enhanced, callback_data="panel:poll_display:enhanced")],
+    ])
+
+
+def _poll_option_limit_keyboard():
+    selected = _poll_option_text_limit()
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                ("✅ " if value == selected else "") + f"{value} حرفًا",
+                callback_data=f"panel:poll_option_limit:{value}",
+            )
+            for value in (20, 25)
+        ],
+        [
+            InlineKeyboardButton(
+                ("✅ " if value == selected else "") + f"{value} حرفًا",
+                callback_data=f"panel:poll_option_limit:{value}",
+            )
+            for value in (35, 48)
+        ],
+    ])
+
+
+async def _render_poll_display_panel(query):
+    selected = (
+        "\u0627\u0644\u0645\u062d\u0633\u0651\u0646"
+        if _poll_display_enhanced()
+        else "\u0627\u0644\u062a\u0642\u0644\u064a\u062f\u064a"
+    )
+    on = global_settings.get("reactions_feature_enabled", True)
+    toggle_label = (
+        "\u23f9\ufe0f \u0625\u064a\u0642\u0627\u0641"
+        if on
+        else "\u25b6\ufe0f \u062a\u0634\u063a\u064a\u0644"
+    )
+    status_label = (
+        "\u0645\u0641\u0639\u0651\u0644\u0629"
+        if on
+        else "\u0645\u0639\u0637\u0651\u0644\u0629"
+    )
+    rows = [
+        [InlineKeyboardButton(
+            toggle_label + " \u0627\u0644\u062a\u0641\u0627\u0639\u0644\u0627\u062a",
+            callback_data="panel:react_toggle",
+        )],
+        *_poll_display_keyboard().inline_keyboard,
+        *_poll_option_limit_keyboard().inline_keyboard,
+        [InlineKeyboardButton("\u2b05\ufe0f \u0631\u062c\u0648\u0639", callback_data="panel:back")],
+    ]
+    text = (
+        "\U0001f44d \u062d\u0627\u0644\u0629 \u0627\u0644\u062a\u0641\u0627\u0639\u0644\u0627\u062a: "
+        + f"*{status_label}*\n"
+        + "\u0648\u0636\u0639 \u0627\u0644\u0639\u0631\u0636 \u0627\u0644\u0645\u0639\u062a\u0645\u062f: "
+        + f"*{selected}*"
+        + "\n"
+        + "\u0623\u0642\u0635\u0649 \u0637\u0648\u0644 \u0644\u0646\u0635 \u0627\u0644\u062e\u064a\u0627\u0631: "
+        + f"*{_poll_option_text_limit()}* \u062d\u0631\u0641\u064b\u0627"
+    )
+    return await _panel_replace(
+        query,
+        text,
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode="Markdown",
+    )
+
 def _poll_option_text_limit():
-    return 20 if _poll_display_enhanced() else poll_options.MAX_NEW_OPTION_TEXT
+    value = global_settings.get("poll_option_text_limit", 25)
+    return value if type(value) is int and value in (20, 25, 35, 48) else 25
+
+
+def _poll_labels_fit(config):
+    sample = {key: 0 for key in poll_options.KEYS}
+    return all(
+        len(label.encode("utf-16-le")) // 2 <= 64
+        for label in poll_options.labels(sample, config)
+    )
 
 
 def _restore_telegram_objects(class_name, values):
@@ -952,7 +1037,7 @@ def _poll_total_edit(message, record):
     if _poll_display_enhanced():
         config = poll_options.configuration(record, ("👍", "👎"))
         total = sum(poll_options.counts(record, config))
-        footer = f"\n\n\u2063إجمالي المشاركين: {total}\u2063"
+        footer = f"\n\n\u2063\u0625\u062c\u0645\u0627\u0644\u064a \u0627\u0644\u0645\u0634\u0627\u0631\u0643\u064a\u0646: {total}\u2063"
         def telegram_length(value):
             return len(value.encode("utf-16-le")) // 2
 
@@ -1327,6 +1412,7 @@ global_settings = {
     "maintenance_mode": False,
     "default_reactions_enabled": True,
     "poll_display_enhanced": False,
+    "poll_option_text_limit": 25,
     "hide_links_default": False,
     "reaction_prompt_text": "✍️ شَارِكْنَا رَأْيَكَ عَبْرَ التَّفَاعُل أَدْنَاهُ 👇",  # ✅ الجديد
 }
@@ -1418,6 +1504,7 @@ class Session:
     pin_enabled: bool = True
     chosen_chats: Set[int] = field(default_factory=set)
     picker_msg_id: Optional[int] = None
+    picker_page: int = 0
     panel_msg_id: Optional[int] = None
     preview_action_msg_id: Optional[int] = None
     schedule_active: bool = False
@@ -1472,13 +1559,15 @@ def _publishing_restriction(user_id, sess=None, chat_id=None):
     s = get_settings(user_id)
     if global_settings.get("maintenance_mode", False):
         return "🛠️ النشر متوقف للصيانة."
-    if not s.get("publishing_enabled", True) or (
+    is_global_admin = _is_bot_owner(user_id)
+    if not is_global_admin and (not s.get("publishing_enabled", True) or (
         s.get("permissions_mode") == "whitelist"
         and user_id not in s.get("whitelist", set())
-    ):
+    )):
         return "🔒 صلاحية النشر متوقفة لهذا المستخدم."
     if (
-        sess is not None
+        not is_global_admin
+        and sess is not None
         and sess.is_temp_granted
         and not _user_has_active_grant(user_id)
     ):
@@ -1486,7 +1575,7 @@ def _publishing_restriction(user_id, sess=None, chat_id=None):
     targets = (
         {chat_id} if chat_id is not None else set(getattr(sess, "chosen_chats", set()))
     )
-    if targets and all(
+    if not is_global_admin and targets and all(
         cid in s.get("disabled_chats", set())
         or user_id in group_permissions.get(cid, {}).get("blocked_admins", set())
         for cid in targets
@@ -1497,6 +1586,8 @@ def _publishing_restriction(user_id, sess=None, chat_id=None):
 
 def _feature_allowed(user_id, feature):
     s = get_settings(user_id)
+    if _is_bot_owner(user_id):
+        return bool(global_settings.get(feature, True))
     return bool(global_settings.get(feature, True) and s.get(feature, True))
 
 
@@ -1508,8 +1599,8 @@ async def _refresh_publishing_keyboards(bot, user_ids=None):
         if user_ids is not None and uid not in user_ids:
             continue
         s = get_settings(uid)
-        restricted = _publishing_restriction(uid, sess) or not s.get(
-            "tools_enabled", True
+        restricted = _publishing_restriction(uid, sess) or (
+            not _is_bot_owner(uid) and not s.get("tools_enabled", True)
         )
         cancel = InlineKeyboardMarkup(
             [[InlineKeyboardButton("❌ إنهاء", callback_data="cancel")]]
@@ -1540,7 +1631,7 @@ async def _refresh_publishing_keyboards(bot, user_ids=None):
                     and uid
                     not in group_permissions.get(cid, {}).get("blocked_admins", set())
                 ]
-                kb = build_chats_keyboard(active, sess.chosen_chats, s)
+                kb = build_chats_keyboard(active, sess.chosen_chats, s, getattr(sess, "picker_page", 0))
             else:
                 kb = (
                     keyboard_collecting(uid)
@@ -1560,7 +1651,7 @@ async def _commit_admin_change(context, message, mapping, *, actor_id=None, **ch
         await message.reply_text(_ADMIN_DENIED)
         return False
     if not _commit_mapping_changes(mapping, **changes):
-        await message.reply_text("⚠️ تعذّر حفظ التغيير. بقي الإعداد السابق فعالًا.")
+        await message.reply_text("\u26a0\ufe0f \u062a\u0639\u0630\u0651\u0631 \u062d\u0641\u0638 \u0627\u0644\u062a\u063a\u064a\u064a\u0631. \u0628\u0642\u064a \u0627\u0644\u0625\u0639\u062f\u0627\u062f \u0627\u0644\u0633\u0627\u0628\u0642 \u0641\u0639\u0627\u0644\u064b\u0627.")
         return False
     if set(changes) == {"admin_access_delegates"}:
         if not await _confirm_remote_state(context.bot):
@@ -1583,12 +1674,10 @@ async def _commit_admin_change(context, message, mapping, *, actor_id=None, **ch
                     await _sync_campaign_keyboards(context, campaign)
     if not await _confirm_remote_state(context.bot):
         await message.reply_text(
-            "⚠️ التغيير فعال محلياً، لكن حفظه في مجموعة النسخ لم يتأكد. لا تفترض ثباته بعد إعادة التشغيل."
+            "\u26a0\ufe0f \u0627\u0644\u062a\u063a\u064a\u064a\u0631 \u0641\u0639\u0627\u0644 \u0645\u062d\u0644\u064a\u0627\u064b\u060c \u0644\u0643\u0646 \u062d\u0641\u0638\u0647 \u0641\u064a \u0645\u062c\u0645\u0648\u0639\u0629 \u0627\u0644\u0646\u0633\u062e \u0644\u0645 \u064a\u062a\u0623\u0643\u062f. \u0644\u0627 \u062a\u0641\u062a\u0631\u0636 \u062b\u0628\u0627\u062a\u0647 \u0628\u0639\u062f \u0625\u0639\u0627\u062f\u0629 \u0627\u0644\u062a\u0634\u063a\u064a\u0644."
         )
         return False
     return True
-
-
 def _campaign_publisher(campaign_id):
     owner = campaign_access.get(campaign_id, {}).get("owner_id")
     if owner is None:
@@ -1669,7 +1758,10 @@ def add_log(user_id: int, text: str) -> None:
 def keyboard_collecting(user_id=None) -> InlineKeyboardMarkup:
     if user_id is not None and (
         _publishing_restriction(user_id, sessions.get(user_id))
-        or not get_settings(user_id).get("tools_enabled", True)
+        or (
+            not _is_bot_owner(user_id)
+            and not get_settings(user_id).get("tools_enabled", True)
+        )
     ):
         return InlineKeyboardMarkup(
             [[InlineKeyboardButton("❌ إنهاء", callback_data="cancel")]]
@@ -1678,33 +1770,34 @@ def keyboard_collecting(user_id=None) -> InlineKeyboardMarkup:
 
 
 def build_chats_keyboard(
-    chat_ids: List[int], chosen: Set[int], settings: Dict[str, Any]
+    chat_ids: List[int], chosen: Set[int], settings: Dict[str, Any], page: int = 0
 ) -> InlineKeyboardMarkup:
+    chat_ids = sorted(set(chat_ids))
+    page_size = 10
+    page_count = max(1, (len(chat_ids) + page_size - 1) // page_size)
+    page = min(max(0, int(page)), page_count - 1)
     rows: List[List[InlineKeyboardButton]] = []
-    for cid in chat_ids:
+    for cid in chat_ids[page * page_size : (page + 1) * page_size]:
         ch = known_chats.get(cid, {"title": str(cid), "type": "group"})
         title = ch.get("title") or str(cid)
         typ = ch.get("type") or "group"
-        badge = "📢" if typ == "channel" else "👥"
-        mark = "✅" if cid in chosen else "🚫"
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    f"{badge} {mark} {title}", callback_data=f"toggle_chat:{cid}"
-                )
-            ]
-        )
-    rows.append(
-        [
-            InlineKeyboardButton("✅ تحديد الكل", callback_data="select_all"),
-            InlineKeyboardButton(
-                f"💾 حفظ الاختيار ({len(chosen)})", callback_data="done_chats"
-            ),
-        ]
-    )
-    rows.append([InlineKeyboardButton("▶️ متابعة", callback_data="back_main")])
+        badge = "\U0001f4e2" if typ == "channel" else "\U0001f465"
+        mark = "\u2705" if cid in chosen else "\u25ab\ufe0f"
+        rows.append([InlineKeyboardButton(f"{badge} {mark} {title}", callback_data=f"toggle_chat:{cid}")])
+    if page_count > 1:
+        navigation = []
+        if page > 0:
+            navigation.append(InlineKeyboardButton("\u2b05\ufe0f \u0627\u0644\u0633\u0627\u0628\u0642", callback_data=f"chats_page:{page - 1}"))
+        navigation.append(InlineKeyboardButton(f"{page + 1}/{page_count}", callback_data="noop"))
+        if page + 1 < page_count:
+            navigation.append(InlineKeyboardButton("\u0627\u0644\u062a\u0627\u0644\u064a \u27a1\ufe0f", callback_data=f"chats_page:{page + 1}"))
+        rows.append(navigation)
+    rows.append([
+        InlineKeyboardButton("\u2705 \u062a\u062d\u062f\u064a\u062f \u0627\u0644\u0643\u0644", callback_data="select_all"),
+        InlineKeyboardButton(f"\u062a\u0645 \u0627\u062e\u062a\u064a\u0627\u0631 ({len(chosen)})", callback_data="done_chats"),
+    ])
+    rows.append([InlineKeyboardButton("\u21a9\ufe0f \u0627\u0644\u0631\u062c\u0648\u0639", callback_data="back_main")])
     return InlineKeyboardMarkup(rows)
-
 
 def _fmt_interval(secs: int) -> str:
     if secs < 60:
@@ -1803,11 +1896,10 @@ def build_session_schedule_keyboard(sess: "Session") -> InlineKeyboardMarkup:
 
 def _get_reaction_pair(style: str) -> Tuple[str, str]:
     return {
-        "thumbs": ("👍", "👎"),
-        "faces": ("😊", "🙁"),
-        "hearts": ("❤️", "💔"),
-    }.get(style, ("👍", "👎"))
-
+        "thumbs": ("\U0001f44d", "\U0001f44e"),
+        "faces": ("\U0001f642", "\U0001f641"),
+        "hearts": ("\u2764\ufe0f", "\U0001f494"),
+    }.get(style, ("\U0001f44d", "\U0001f44e"))
 
 def _get_sess_style(
     sess: "Session", s_for_user: Optional[Dict[str, Any]] = None
@@ -1833,8 +1925,11 @@ def keyboard_ready_options(
     gs = global_settings
     btns: List[List[InlineKeyboardButton]] = []
     if (
-        not settings.get("tools_enabled", True)
-        or not settings.get("publishing_enabled", True)
+        (user_id is None or not _is_bot_owner(user_id))
+        and (
+            not settings.get("tools_enabled", True)
+            or not settings.get("publishing_enabled", True)
+        )
         or gs.get("maintenance_mode", False)
         or (user_id is not None and _publishing_restriction(user_id, sess))
     ):
@@ -1843,22 +1938,28 @@ def keyboard_ready_options(
         )
 
     # 🎭 التفاعلات — تُعرض فقط إذا مفعّلة مركزيًا + مفعّلة للمشرف + مفعّلة داخل الجلسة
-    if (
+    reactions_allowed = (
         gs.get("reactions_feature_enabled", True)
         and settings.get("reactions_feature_enabled", True)
         and settings.get("default_reactions_enabled", True)
-    ):
-        cur_style = getattr(sess, "reactions_style", None) or settings.get(
-            "last_reactions_style", "thumbs"
-        )
-        pos, neg = _get_reaction_pair(cur_style)
-        btns.append(
-            [
-                InlineKeyboardButton(
-                    f"🎭 اختيار التفاعلات ({pos}/{neg})", callback_data="reactions_menu"
-                )
-            ]
-        )
+    )
+    if not reactions_allowed:
+        btns.append([InlineKeyboardButton("\u274c \u0627\u0644\u062a\u0641\u0627\u0639\u0644\u0627\u062a", callback_data="noop")])
+    else:
+        poll_config = getattr(sess, "poll", None)
+        if poll_config:
+            options = poll_config.get("options", [])
+            count = len(options)
+            if count == 2:
+                chosen_pair = " ".join(option.get("emoji", "") for option in options).strip()
+                label = f"\u0627\u0644\u062a\u0641\u0627\u0639\u0644\u0627\u062a {chosen_pair}".strip()
+            else:
+                label = f"\u0627\u0644\u062a\u0641\u0627\u0639\u0644\u0627\u062a ({count})"
+        else:
+            cur_style = getattr(sess, "reactions_style", None) or settings.get("last_reactions_style", "thumbs")
+            pos, neg = _get_reaction_pair(cur_style)
+            label = f"\u0627\u0644\u062a\u0641\u0627\u0639\u0644\u0627\u062a {pos} {neg}" if sess.use_reactions else "\u274c \u0627\u0644\u062a\u0641\u0627\u0639\u0644\u0627\u062a"
+        btns.append([InlineKeyboardButton(label, callback_data="reactions_menu")])
 
     # 🗂️ اختيار الوجهات (يُخفى عند التصريح المؤقت المقيَّد بوجهة واحدة)
     if not (
@@ -2016,11 +2117,11 @@ def status_text(sess: "Session", user_id=None) -> str:
             total = effective_total
             secs = effective_interval
             hrs = (secs + 3599) // 3600 if secs > 0 else 0
-            sched_line = f"*⏱️ الجدولة*: مفعّلة • كل {hrs} ساعة × {total}"
+            sched_line = f"*\u0627\u0644\u062c\u062f\u0648\u0644\u0629*: \u0645\u0641\u0639\u0651\u0644\u0629 \u2022 \u0643\u0644 {hrs} \u0633\u0627\u0639\u0629 \u00d7 {total}"
         else:
-            sched_line = "*⏱️ الجدولة*: غير مفعّلة"
+            sched_line = "*\u0627\u0644\u062c\u062f\u0648\u0644\u0629*: \u063a\u064a\u0631 \u0645\u0641\u0639\u0651\u0644\u0629"
         if sched_locked:
-            sched_line += " • مقفلة"
+            sched_line += " \u2022 \u0645\u0642\u0641\u0644\u0629"
     lines.append(sched_line)
 
     if sess.poll:
@@ -2088,7 +2189,7 @@ async def push_panel(
 
 
 _POLL_UI_LOCKS = {}
-_POLL_EMOJI_CHOICES = ("👍", "👎", "❤️", "😂", "😮", "😢", "😡", "🔥", "✅", "❌", "👏", "🙏", "🚗", "⭐", "💯", "🤔")
+_POLL_EMOJI_CHOICES = ("\U0001f44d", "\U0001f44e", "\u2764\ufe0f", "\U0001f602", "\U0001f62e", "\U0001f622", "\U0001f621", "\U0001f525", "\u2705", "\u274c", "\U0001f44f", "\U0001f64f", "\U0001f697", "\u2b50", "\U0001f4af", "\U0001f914")
 
 
 def _poll_ui_lock(user_id):
@@ -2108,18 +2209,23 @@ def _poll_ui_markup(sess, user_id=None):
         current_style = _get_sess_style(sess, get_settings(user_id) if user_id is not None else None)
         pair = _get_reaction_pair(current_style)
         rows = [
-            [button("تفاعل ثنائي سريع", "type:binary")],
-            [button("تفاعلات مخصصة", "type:custom")],
-            [button("بدون تفاعلات", "type:none")],
-            [button(f"رموز الثنائي الحالية: {pair[0]} / {pair[1]}", "styles")],
-            [button("رجوع", "cancel")],
+            [button("\u26a1 \u062a\u0641\u0627\u0639\u0644 \u062b\u0646\u0627\u0626\u064a \u0633\u0631\u064a\u0639", "type:binary")],
+            [button("\U0001f4ca \u062a\u0641\u0627\u0639\u0644\u0627\u062a \u0645\u062e\u0635\u0635\u0629", "type:custom")],
+            [button("\u274c \u0628\u062f\u0648\u0646 \u062a\u0641\u0627\u0639\u0644\u0627\u062a", "type:none")],
+            [button(f"\u0627\u0644\u0631\u0645\u0632\u0627\u0646 \u0627\u0644\u0645\u062e\u062a\u0627\u0631\u0627\u0646: {pair[0]} {pair[1]}", "styles")],
+            [button("\u0631\u062c\u0648\u0639", "cancel")],
         ]
     elif stage == "styles":
+        pairs = {
+            "thumbs": _get_reaction_pair("thumbs"),
+            "faces": _get_reaction_pair("faces"),
+            "hearts": _get_reaction_pair("hearts"),
+        }
         rows = [
-            [button("👍 / 👎", "style:thumbs")],
-            [button("😀 / 🙁", "style:faces")],
-            [button("❤️ / 💔", "style:hearts")],
-            [button("رجوع", "back"), button("إلغاء", "cancel")],
+            [button(f"{pairs['thumbs'][0]} {pairs['thumbs'][1]}", "style:thumbs")],
+            [button(f"{pairs['faces'][0]} {pairs['faces'][1]}", "style:faces")],
+            [button(f"{pairs['hearts'][0]} {pairs['hearts'][1]}", "style:hearts")],
+            [button("\u0631\u062c\u0648\u0639", "back"), button("\u0625\u0644\u063a\u0627\u0621", "cancel")],
         ]
     elif stage == "count":
         rows = [
@@ -2162,8 +2268,8 @@ def _poll_ui_markup(sess, user_id=None):
         choices = [button(emoji, f"emoji:{index}") for index, emoji in enumerate(_POLL_EMOJI_CHOICES)]
         rows = [choices[i:i + 4] for i in range(0, len(choices), 4)]
         rows.extend([
-            [button("إدخال رمز مخصص", "emoji_custom")],
-            [button("رجوع للخيارات", "back_options"), button("إلغاء", "cancel")],
+            [button("\u0625\u062f\u062e\u0627\u0644 \u0631\u0645\u0632 \u0645\u062e\u0635\u0635", "emoji_custom")],
+            [button("\u0631\u062c\u0648\u0639 \u0644\u0644\u062e\u064a\u0627\u0631\u0627\u062a", "back_options"), button("\u0625\u0644\u063a\u0627\u0621", "cancel")],
         ])
     elif stage == "field":
         index = int(ui.get("editing", 0))
@@ -2190,6 +2296,11 @@ def _poll_ui_markup(sess, user_id=None):
             [button("تعديل عرض النتائج", "edit_results")],
             [button("رجوع", "back"), button("❌ إلغاء", "cancel")],
         ]
+        if not _poll_labels_fit(ui.get("poll", {})):
+            rows = [
+                row for row in rows
+                if all(item.callback_data != "approve" for item in row)
+            ]
     elif stage == "preview_options":
         rows = [
             [button("تعديل الخيارات", "back_options")],
@@ -2228,6 +2339,8 @@ def _poll_ui_status(sess):
             config,
             enhanced=_poll_display_enhanced(),
         )
+        if not _poll_labels_fit(config):
+            labels.append("\u26a0\ufe0f \u0627\u0644\u0631\u0645\u0632 \u0648\u0646\u0635 \u0627\u0644\u062e\u064a\u0627\u0631 \u064a\u062a\u062c\u0627\u0648\u0632\u0627\u0646 \u062d\u062f \u0637\u0648\u0644 \u0627\u0644\u0632\u0631. \u0642\u0644\u0644 \u0627\u0644\u0646\u0635 \u0642\u0628\u0644 \u0627\u0644\u0627\u0639\u062a\u0645\u0627\u062f.")
         source = sess.text or ""
         if sess.media_list:
             source = (source + "\n" if source else "") + "[وسائط مرفقة]"
@@ -2501,13 +2614,16 @@ async def _handle_poll_ui_callback(query, context, sess, action, revision):
             }
             if config["display_mode"] == "text":
                 for option in config["options"]:
-                    option["emoji"] = option.get("emoji") or "✓"
+                    option["emoji"] = option.get("emoji") or "\u2713"
             poll_options.validate(config)
             ui["poll"] = config
             ui["stage"] = "preview"
             ui["revision"] = revision + 1
         elif action == "approve" and ui.get("stage") == "preview":
             poll_options.validate(ui["poll"])
+            if not _poll_labels_fit(ui["poll"]):
+                await query.answer("\u0642\u0644\u0644 \u0646\u0635 \u0623\u062d\u062f \u0627\u0644\u062e\u064a\u0627\u0631\u0627\u062a \u0642\u0628\u0644 \u0627\u0644\u0627\u0639\u062a\u0645\u0627\u062f \u0644\u0636\u0645\u0627\u0646 \u0638\u0647\u0648\u0631 \u0627\u0644\u0632\u0631 \u0643\u0627\u0645\u0644\u064b\u0627.", show_alert=True)
+                return
             sess.poll = copy.deepcopy(ui["poll"])
             sess.use_reactions = True
             sess.poll_ui = None
@@ -2936,7 +3052,9 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     # تجاهل نص فارغ صِرف
     if sess and sess.poll_ui and sess.poll_ui.get("stage") == "input" and msg.text is not None:
-        if not _feature_allowed(user_id, "reactions_feature_enabled") or not s.get("tools_enabled", True):
+        if not _feature_allowed(user_id, "reactions_feature_enabled") or (
+            not _is_bot_owner(user_id) and not s.get("tools_enabled", True)
+        ):
             await msg.reply_text("إعداد التفاعلات متوقف لهذا الحساب.")
             return
         if await _handle_poll_ui_text(update, context, sess):
@@ -3115,7 +3233,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data not in ("cancel", "clear", "noop"):
         restriction = _publishing_restriction(user_id, sess)
-        if restriction or not s.get("tools_enabled", True):
+        if restriction or (
+            not _is_bot_owner(user_id) and not s.get("tools_enabled", True)
+        ):
             await query.message.reply_text(
                 restriction or "🔒 أدوات النشر متوقفة لهذا المستخدم."
             )
@@ -3341,9 +3461,36 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await push_panel(context, user_id, sess, "\u0643\u0644 \u0627\u0644\u0648\u062c\u0647\u0627\u062a \u0627\u0644\u0645\u0635\u0631\u0651\u062d \u0628\u0647\u0627 \u0645\u0639\u0637\u0644\u0629 \u062d\u0627\u0644\u064a\u0627\u064b.")
             return
         sess.stage = "choosing_chats"
-        await push_panel(context, user_id, sess, "\u0627\u062e\u062a\u0631 \u0627\u0644\u0648\u062c\u0647\u0627\u062a \u0627\u0644\u0645\u0633\u062a\u0647\u062f\u0641\u0629 (\u0645\u062c\u0645\u0648\u0639\u0629 \u0623\u0648 \u0642\u0646\u0627\u0629):", reply_markup=build_chats_keyboard(active_ids, sess.chosen_chats, s_user))
+        sess.picker_page = 0
+        await push_panel(context, user_id, sess, "\u0627\u062e\u062a\u0631 \u0627\u0644\u0648\u062c\u0647\u0627\u062a \u0627\u0644\u0645\u0633\u062a\u0647\u062f\u0641\u0629 (\u0645\u062c\u0645\u0648\u0639\u0629 \u0623\u0648 \u0642\u0646\u0627\u0629):", reply_markup=build_chats_keyboard(active_ids, sess.chosen_chats, s_user, sess.picker_page))
         sess.picker_msg_id = sess.panel_msg_id
         save_state()
+        return
+
+    if data.startswith("chats_page:"):
+        if sess.stage != "choosing_chats":
+            return
+        try:
+            page = int(data.split(":", 1)[1])
+        except ValueError:
+            return
+        source_ids = (
+            list(sess.allowed_chats)
+            if getattr(sess, "is_temp_granted", False)
+            else await list_authorized_chats(context, user_id)
+        )
+        s_user = get_settings(user_id)
+        active_ids = [cid for cid in source_ids if cid not in s_user.get("disabled_chats", set())]
+        page_count = max(1, (len(set(active_ids)) + 9) // 10)
+        if not 0 <= page < page_count:
+            await query.answer("??? ?????? ?? ??? ?????.", show_alert=True)
+            return
+        sess.picker_page = page
+        await push_panel(
+            context, user_id, sess, "???? ??????? ?????????:",
+            reply_markup=build_chats_keyboard(active_ids, sess.chosen_chats, s_user, page),
+        )
+        sess.picker_msg_id = sess.panel_msg_id
         return
 
     if data.startswith("toggle_chat:"):
@@ -3381,7 +3528,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             sess.chosen_chats.add(cid)
 
-        await push_panel(context, user_id, sess, "\u0627\u062e\u062a\u0631 \u0627\u0644\u0648\u062c\u0647\u0627\u062a \u0627\u0644\u0645\u0633\u062a\u0647\u062f\u0641\u0629:", reply_markup=build_chats_keyboard(active_ids, sess.chosen_chats, s_user))
+        await push_panel(context, user_id, sess, "\u0627\u062e\u062a\u0631 \u0627\u0644\u0648\u062c\u0647\u0627\u062a \u0627\u0644\u0645\u0633\u062a\u0647\u062f\u0641\u0629:", reply_markup=build_chats_keyboard(active_ids, sess.chosen_chats, s_user, sess.picker_page))
         sess.picker_msg_id = sess.panel_msg_id
         save_state()
         return
@@ -3400,16 +3547,33 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await delete_picker_if_any(context, user_id, sess)
         sess.stage = "ready_options"
-        await push_panel(
-            context, user_id, sess, "✅ تم تحديد جميع الوجهات (المسموح بها فقط)."
-        )
+        if getattr(sess, "pending_destination_preview", False) and sess.chosen_chats:
+            sess.pending_destination_preview = False
+            await send_preview(
+                update, context, sess,
+                hide_links=get_settings(user_id).get("hide_links_default", False),
+            )
+        else:
+            await push_panel(
+                context, user_id, sess, "✅ تم تحديد جميع الوجهات (المسموح بها فقط)."
+            )
         save_state()
         return
 
     if data == "done_chats":
+        if not sess.chosen_chats:
+            await query.answer("\u0627\u062e\u062a\u0631 \u0648\u062c\u0647\u0629 \u0648\u0627\u062d\u062f\u0629 \u0639\u0644\u0649 \u0627\u0644\u0623\u0642\u0644.", show_alert=True)
+            return
         await delete_picker_if_any(context, user_id, sess)
         sess.stage = "ready_options"
-        await push_panel(context, user_id, sess, "🎛️ تم حفظ اختيار الوجهات.")
+        if getattr(sess, "pending_destination_preview", False):
+            sess.pending_destination_preview = False
+            await send_preview(
+                update, context, sess,
+                hide_links=get_settings(user_id).get("hide_links_default", False),
+            )
+        else:
+            await push_panel(context, user_id, sess, "\U0001f39b\ufe0f \u062a\u0645 \u062d\u0641\u0638 \u0627\u062e\u062a\u064a\u0627\u0631 \u0627\u0644\u0648\u062c\u0647\u0627\u062a.")
         save_state()
         return
 
@@ -3652,8 +3816,9 @@ async def _publish_and_report(
         result_text += "\n\n" + "\n".join(errors)
     if uncertain:
         result_text += (
-            "\n⚠️ قد تكون بعض الرسائل وصلت جزئياً أو دون تأكيد. "
-            "أوقفت إعادة إرسال المسودة وجدولتها؛ راجع الوجهات قبل إلغائها أو إنشاء نشر جديد."
+            "\n\u26a0\ufe0f \u0642\u062f \u062a\u0643\u0648\u0646 \u0628\u0639\u0636 \u0627\u0644\u0631\u0633\u0627\u0626\u0644 \u0648\u0635\u0644\u062a \u062c\u0632\u0626\u064a\u064b\u0627 \u0623\u0648 \u062f\u0648\u0646 \u062a\u0623\u0643\u064a\u062f. "
+            "\u0623\u0648\u0642\u0641\u062a \u0625\u0639\u0627\u062f\u0629 \u0627\u0644\u0625\u0631\u0633\u0627\u0644 \u0648\u0627\u0644\u062c\u062f\u0648\u0644\u0629 \u062d\u0641\u0627\u0638\u064b\u0627 \u0639\u0644\u0649 \u0633\u0644\u0627\u0645\u0629 \u0627\u0644\u0646\u0634\u0631. "
+            "\u0631\u0627\u062c\u0639 \u0627\u0644\u0648\u062c\u0647\u0627\u062a \u0642\u0628\u0644 \u0627\u0644\u0625\u0644\u063a\u0627\u0621 \u0623\u0648 \u0625\u0646\u0634\u0627\u0621 \u0646\u0634\u0631 \u062c\u062f\u064a\u062f."
         )
 
     try:
@@ -3728,35 +3893,34 @@ def _campaign_schedule_lines(campaign_id=None):
     for _, rec in records[:10]:
         payload = rec["payload"]
         state = (
-            "موقوف للتحويل"
+            "\u0645\u0639\u0644\u0651\u0642 \u0644\u0644\u062a\u062d\u0648\u064a\u0644 \u0627\u0644\u0622\u0645\u0646"
             if _release_locked()
-            else "متوقف"
+            else "\u0645\u062a\u0648\u0642\u0641"
             if global_settings.get("maintenance_mode", False)
             or not _feature_allowed(payload.get("owner_id"), "scheduling_enabled")
             or not get_settings(payload.get("owner_id")).get("publishing_enabled", True)
-            else "بانتظار الاستعادة"
+            else "\u0628\u0627\u0646\u062a\u0638\u0627\u0631 \u0627\u0644\u0627\u0633\u062a\u0639\u0627\u062f\u0629"
             if rec.get("recovery_issue")
-            else "جارٍ"
+            else "\u062c\u0627\u0631\u064d"
             if rec.get("in_flight")
-            else "مجدول"
+            else "\u0645\u062c\u062f\u0648\u0644"
         )
         lines.append(
-            f"⏱️ #{payload.get('campaign_id')} • {state} • المتبقي {payload.get('left', '؟')}/{payload.get('total', '؟')}"
+            f"\U000023f1\ufe0f #{payload.get('campaign_id')} \u2022 {state} \u2022 \u0627\u0644\u0645\u062a\u0628\u0642\u064a {payload.get('left', '?')}/{payload.get('total', '?')}"
         )
         if "next_run_at" not in rec:
-            lines.append("الموعد غير محفوظ؛ لم يتم افتراض موعد بديل.")
+            lines.append("\u0627\u0644\u0645\u0648\u0639\u062f \u063a\u064a\u0631 \u0645\u0648\u062b\u0648\u0642\u061b \u0644\u0646 \u064a\u064f\u062e\u062a\u0631\u0639 \u0645\u0648\u0639\u062f \u0628\u062f\u064a\u0644.")
             continue
         deadline = _schedule_timestamp(rec["next_run_at"])
         remaining = max(0, int(deadline - now))
         hours, remainder = divmod(remaining, 3600)
         minutes, seconds = divmod(remainder, 60)
         lines.append(
-            f"الموعد: {ksa_time(datetime.fromtimestamp(deadline, timezone.utc))} • العد التنازلي: {hours}س {minutes}د {seconds}ث"
+            f"\u0627\u0644\u0645\u0648\u0639\u062f: {ksa_time(datetime.fromtimestamp(deadline, timezone.utc))} \u2022 \u0627\u0644\u0639\u062f \u0627\u0644\u062a\u0646\u0627\u0632\u0644\u064a: {hours}\u0633 {minutes}\u062f {seconds}\u062b"
         )
     if len(records) > 10:
-        lines.append(f"… وعدد {len(records) - 10} مهام إضافية محفوظة.")
+        lines.append(f"\u2026 \u0648\u0639\u062f\u062f {len(records) - 10} \u0645\u0647\u0627\u0645 \u0625\u0636\u0627\u0641\u064a\u0629 \u0645\u062d\u0641\u0648\u0638\u0629.")
     return lines
-
 
 def build_status_block(sess: Session, *, allow_schedule: bool, user_id=None) -> str:
     parts = [status_text(sess, user_id)]
@@ -3818,6 +3982,65 @@ async def send_campaign_panel(
 # =============================
 # Reactions 👍👎
 # =============================
+
+
+_VOTE_BACKGROUND_TASKS = set()
+
+
+def _start_vote_background_task(coro, name):
+    task = asyncio.create_task(coro, name=name)
+    _VOTE_BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_VOTE_BACKGROUND_TASKS.discard)
+    return task
+
+
+async def _send_vote_thanks(context, chat_id, message_id, user, config, action):
+    try:
+        mention = getattr(user, "mention_html", None)
+        name = mention() if callable(mention) else html.escape(
+            getattr(user, "full_name", "\u0635\u062f\u064a\u0642\u0646\u0627")
+        )
+        option = config["options"][poll_options.KEYS.index(action)]
+        reaction = option.get("emoji") or option.get("text") or action
+        thank = await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"\U0001f49b \u0634\u0643\u0631\u064b\u0627 {name} \u0639\u0644\u0649 \u062a\u0641\u0627\u0639\u0644\u0643 {html.escape(str(reaction))}!",
+            reply_to_message_id=message_id,
+            parse_mode="HTML",
+        )
+        queue = getattr(context.application, "job_queue", None)
+        if queue is not None:
+            queue.run_once(
+                _delete_vote_thank,
+                when=60,
+                data={"chat_id": chat_id, "message_id": thank.message_id},
+                name=f"vote_thanks_{chat_id}_{thank.message_id}",
+                job_kwargs={"misfire_grace_time": 300},
+            )
+    except TelegramError:
+        logger.info("تعذر إرسال رسالة شكر التصويت؛ حُفظ الاختيار دون تكرار احتسابه")
+
+
+def _schedule_vote_keyboard_sync(
+    context, campaign_id, chat_id, message_id, display_message=None
+):
+    async def synchronize():
+        try:
+            if campaign_id is not None:
+                await _sync_campaign_keyboards(
+                    context,
+                    campaign_id,
+                    priority_pair=(chat_id, message_id),
+                    display_message=display_message,
+                )
+            else:
+                await _sync_single_keyboard(
+                    context, chat_id, message_id, display_message=display_message
+                )
+        except Exception:
+            logger.exception("تعذر تحديث أزرار التصويت بعد حفظ الاختيار")
+
+    _start_vote_background_task(synchronize(), "vote-keyboard-sync")
 
 
 async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3941,48 +4164,15 @@ async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("تم تسجيل اختيارك." if changed else "هذا اختيارك الحالي.")
     except BadRequest:
         pass
-    if campaign_id is not None:
-        await _sync_campaign_keyboards(
-            context, campaign_id,
-            priority_pair=(chat_id, query.message.message_id),
+    if changed:
+        _schedule_vote_keyboard_sync(
+            context, campaign_id, chat_id, query.message.message_id,
             display_message=query.message,
         )
-    else:
-        await _sync_single_keyboard(
-            context, chat_id, message_id, display_message=query.message
-        )
     if thank_voter_once:
-        try:
-            user = query.from_user
-            mention = getattr(user, "mention_html", None)
-            name = (
-                mention()
-                if callable(mention)
-                else html.escape(getattr(user, "full_name", "صديقنا"))
-            )
-            option = config["options"][poll_options.KEYS.index(action)]
-            reaction = option.get("emoji") or option.get("text") or action
-            thank = await context.bot.send_message(
-                chat_id=chat_id,
-                text=f"🙏 شكرًا {name} على تفاعلك {html.escape(str(reaction))}!",
-                # For campaign repetitions, quote the canonical original post
-                # in this destination, not the repeated copy that carried the
-                # button. Individual polls resolve to their own post above.
-                reply_to_message_id=message_id,
-                parse_mode="HTML",
-            )
-            queue = getattr(context.application, "job_queue", None)
-            if queue is not None:
-                queue.run_once(
-                    _delete_vote_thank,
-                    when=60,
-                    data={"chat_id": chat_id, "message_id": thank.message_id},
-                    name=f"vote_thanks_{chat_id}_{thank.message_id}",
-                    job_kwargs={"misfire_grace_time": 300},
-                )
-        except TelegramError:
-            logger.info("تعذر إرسال رسالة شكر التصويت؛ تم حفظ الصوت دون تكرار المحاولة")
-
+        await _send_vote_thanks(
+            context, chat_id, message_id, query.from_user, config, action
+        )
 
 async def _delete_vote_thank(context):
     job = getattr(context, "job", None)
@@ -4103,13 +4293,42 @@ async def send_preview(
     )
 
     if not getattr(sess, "chosen_chats", None):
+        settings = get_settings(user_id)
+        candidates = (
+            set(getattr(sess, "allowed_chats", set()))
+            if getattr(sess, "is_temp_granted", False)
+            else set(await list_authorized_chats(context, user_id))
+        )
+        active_ids = [
+            cid for cid in sorted(candidates)
+            if cid not in settings.get("disabled_chats", set())
+            and user_id not in group_permissions.get(cid, {}).get("blocked_admins", set())
+        ]
+        sess.stage = "choosing_chats"
+        sess.pending_destination_preview = True
         await context.bot.send_message(
             chat_id=user_id,
-            text="⚠️ لا توجد وجهة للنشر.\nيرجى اختيار مجموعة أو قناة من «اختيار الوجهات».",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("⬅️ رجوع", callback_data="back_main")]]
+            text="\u26a0\ufe0f \u064a\u062c\u0628 \u0627\u062e\u062a\u064a\u0627\u0631 \u0648\u062c\u0647\u0629 \u0642\u0628\u0644 \u0627\u0644\u0646\u0634\u0631.",
+        )
+        prompt = (
+            "\u0627\u062e\u062a\u0631 \u0627\u0644\u0648\u062c\u0647\u0627\u062a \u0644\u0645\u062a\u0627\u0628\u0639\u0629 \u0645\u0639\u0627\u064a\u0646\u0629 \u0627\u0644\u0646\u0634\u0631:"
+            if active_ids
+            else "\u0644\u0627 \u062a\u0648\u062c\u062f \u0648\u062c\u0647\u0627\u062a \u0645\u0635\u0631\u0651\u062d\u0629 \u0645\u062a\u0627\u062d\u0629 \u062d\u0627\u0644\u064a\u064b\u0627."
+        )
+        await push_panel(
+            context,
+            user_id,
+            sess,
+            prompt,
+            reply_markup=(
+                build_chats_keyboard(active_ids, sess.chosen_chats, settings, 0)
+                if active_ids
+                else None
             ),
         )
+        sess.picker_msg_id = sess.panel_msg_id if active_ids else None
+        save_state()
+        return
 
     status_block = build_status_block(
         sess,
@@ -4541,8 +4760,10 @@ async def publish_to_chats(
 
     s = get_settings(user_id)
     disabled = s.setdefault("disabled_chats", set())
+    is_global_admin = _is_bot_owner(user_id)
     target_chats = [
-        cid for cid in list(getattr(sess, "chosen_chats", [])) if cid not in disabled
+        cid for cid in list(getattr(sess, "chosen_chats", []))
+        if is_global_admin or cid not in disabled
     ]
 
     # فلترة بحسب صلاحية النشر (أدمن أو تصريح) + استبعاد المحظورين
@@ -4550,6 +4771,9 @@ async def publish_to_chats(
         checked = []
         skip_msgs = []
         for cid in target_chats:
+            if is_global_admin:
+                checked.append(cid)
+                continue
             # محظور؟
             blocked = group_permissions.setdefault(cid, {}).setdefault(
                 "blocked_admins", set()
@@ -4577,6 +4801,9 @@ async def publish_to_chats(
         skip_msgs = []
         permitted = []
         for cid in target_chats:
+            if is_global_admin:
+                permitted.append(cid)
+                continue
             if user_id in group_permissions.get(cid, {}).get("blocked_admins", set()):
                 skip_msgs.append(
                     f"🚫 محظور عليك النشر في: {known_chats.get(cid, {}).get('title', cid)}"
@@ -5860,6 +6087,14 @@ async def _permissions_search_input(update, context):
 async def list_authorized_chats(
     context: ContextTypes.DEFAULT_TYPE, user_id: int
 ) -> List[int]:
+    if _is_bot_owner(user_id):
+        return sorted(
+            {
+                int(str(cid))
+                for cid in set(known_chats) | set(known_chats_admins)
+                if str(cid).lstrip("-").isdigit()
+            }
+        )
     admin_chats: List[int] = []
     for cid in set(known_chats) | set(known_chats_admins):
         try:
@@ -6892,32 +7127,7 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
 
     # ====== التفاعلات ======
     if data == "panel:reactions":
-        on = global_settings.get("reactions_feature_enabled", True)
-        rows = [
-            [
-                InlineKeyboardButton(
-                    f"{'⏹️ إيقاف' if on else '▶️ تشغيل'} التفاعلات",
-                    callback_data="panel:react_toggle",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "عرض التصويت: " + ("محسّن" if _poll_display_enhanced() else "تقليدي"),
-                    callback_data="panel:poll_display_toggle",
-                )
-            ],
-            [InlineKeyboardButton("⬅️ رجوع", callback_data="panel:back")],
-        ]
-        try:
-            await _panel_replace(
-                query,
-                f"👍 حالة التفاعلات: *{'مفعّلة' if on else 'معطّلة'}*\n"
-                f"العرض الحالي: *{'محسّن' if _poll_display_enhanced() else 'تقليدي'}*",
-                reply_markup=InlineKeyboardMarkup(rows),
-                parse_mode="Markdown",
-            )
-        except Exception:
-            pass
+        await _render_poll_display_panel(query)
         return
 
     if data == "panel:react_toggle":
@@ -6930,72 +7140,55 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
             reactions_feature_enabled=now,
         ):
             return
-        add_log(user_id, f"{'تشغيل' if now else 'إيقاف'} خدمة التفاعلات مركزيًا")
+        action_label = "\u062a\u0634\u063a\u064a\u0644" if now else "\u0625\u064a\u0642\u0627\u0641"
+        add_log(user_id, f"{action_label} \u062e\u062f\u0645\u0629 \u0627\u0644\u062a\u0641\u0627\u0639\u0644\u0627\u062a \u0645\u0631\u0643\u0632\u064a\u064b\u0627")
         save_state()
-        on = global_settings.get("reactions_feature_enabled", True)
-        rows = [
-            [
-                InlineKeyboardButton(
-                    f"{'⏹️ إيقاف' if on else '▶️ تشغيل'} التفاعلات",
-                    callback_data="panel:react_toggle",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "عرض التصويت: " + ("محسّن" if _poll_display_enhanced() else "تقليدي"),
-                    callback_data="panel:poll_display_toggle",
-                )
-            ],
-            [InlineKeyboardButton("⬅️ رجوع", callback_data="panel:back")],
-        ]
-        try:
-            await _panel_replace(
-                query,
-                f"✅ تم {'تشغيل' if now else 'إيقاف'} التفاعلات.\n\n👍 الحالة: *{'مفعّلة' if on else 'معطّلة'}*",
-                reply_markup=InlineKeyboardMarkup(rows),
-                parse_mode="Markdown",
-            )
-        except Exception:
-            pass
+        await _render_poll_display_panel(query)
         return
 
     if data == "panel:poll_display_toggle":
-        enabled = not _poll_display_enhanced()
-        if not await _commit_admin_change(
-            context,
-            query.message,
-            global_settings,
-            actor_id=user_id,
-            poll_display_enhanced=enabled,
-        ):
-            return
-        add_log(
-            user_id,
-            "تغيير عرض التصويت إلى " + ("المحسّن" if enabled else "التقليدي"),
-        )
-        on = global_settings.get("reactions_feature_enabled", True)
-        rows = [
-            [InlineKeyboardButton(
-                f"{'⏹️ إيقاف' if on else '▶️ تشغيل'} التفاعلات",
-                callback_data="panel:react_toggle",
-            )],
-            [InlineKeyboardButton(
-                "عرض التصويت: " + ("محسّن" if enabled else "تقليدي"),
-                callback_data="panel:poll_display_toggle",
-            )],
-            [InlineKeyboardButton("⬅️ رجوع", callback_data="panel:back")],
-        ]
+        # Stale legacy buttons must never toggle a preference implicitly.
+        await query.answer("\u0627\u062e\u062a\u0631 \u0648\u0636\u0639 \u0627\u0644\u0639\u0631\u0636 \u0627\u0644\u0645\u0637\u0644\u0648\u0628.", show_alert=False)
+        await _render_poll_display_panel(query)
+        return
+
+    if data.startswith("panel:poll_option_limit:"):
         try:
-            await _panel_replace(
-                query,
-                "✅ تم حفظ إعداد عرض التصويت: *"
-                + ("محسّن" if enabled else "تقليدي")
-                + "*. يظهر التغيير على كل منشور عند تحديثه بالتصويت التالي.",
-                reply_markup=InlineKeyboardMarkup(rows),
-                parse_mode="Markdown",
+            limit = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            return
+        if limit not in (20, 25, 35, 48):
+            return
+        if limit != _poll_option_text_limit():
+            if not await _commit_admin_change(
+                context,
+                query.message,
+                global_settings,
+                actor_id=user_id,
+                poll_option_text_limit=limit,
+            ):
+                return
+            add_log(user_id, f"\u062a\u063a\u064a\u064a\u0631 \u0627\u0644\u062d\u062f \u0627\u0644\u0623\u0642\u0635\u0649 \u0644\u0646\u0635 \u062e\u064a\u0627\u0631 \u0627\u0644\u062a\u0635\u0648\u064a\u062a \u0625\u0644\u0649 {limit} \u062d\u0631\u0641\u064b\u0627")
+        await _render_poll_display_panel(query)
+        return
+
+    if data in ("panel:poll_display:traditional", "panel:poll_display:enhanced"):
+        enabled = data.endswith(":enhanced")
+        if enabled != _poll_display_enhanced():
+            if not await _commit_admin_change(
+                context,
+                query.message,
+                global_settings,
+                actor_id=user_id,
+                poll_display_enhanced=enabled,
+            ):
+                return
+            add_log(
+                user_id,
+                "\u062a\u063a\u064a\u064a\u0631 \u0639\u0631\u0636 \u0627\u0644\u062a\u0635\u0648\u064a\u062a \u0625\u0644\u0649 "
+                + ("\u0627\u0644\u0645\u062d\u0633\u0651\u0646" if enabled else "\u0627\u0644\u062a\u0642\u0644\u064a\u062f\u064a"),
             )
-        except Exception:
-            pass
+        await _render_poll_display_panel(query)
         return
 
     # ====== التثبيت ======
@@ -7380,7 +7573,10 @@ async def send_maintenance_notice(bot, chat_id: int):
 
 
 def _is_bot_owner(user_id):
-    return int(user_id) in BOT_OWNER_IDS
+    try:
+        return int(user_id) in BOT_OWNER_IDS
+    except (TypeError, ValueError):
+        return False
 
 
 def _admin_delegates():
@@ -8919,7 +9115,7 @@ async def _startup():
         raise
 
 
-def _log_resource_usage(context=None):
+async def _log_resource_usage(context=None):
     """Periodic compact runtime sample; optional dependency fails open."""
     try:
         import psutil

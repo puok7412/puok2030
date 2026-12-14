@@ -9,7 +9,8 @@ State lives inside the bot's existing global_settings/Telegram checkpoint.
 import asyncio
 import copy
 import html
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from types import SimpleNamespace
 from dataclasses import dataclass
 import hashlib
 import os
@@ -19,6 +20,7 @@ import re
 from functools import lru_cache
 import adaptive_protection as adaptive
 import media_analysis
+import semantic_analysis
 
 
 PERMISSIONS = (
@@ -41,6 +43,14 @@ TRANSLATE = str.maketrans("أإآٱىؤئةکیکلАаОоЕеСсРрХх", "�
 MAX_MODELS = 1000
 MAX_KNOWLEDGE_ENTRIES = 2000
 MAX_DAILY_KNOWLEDGE_PER_ACTOR = 40
+MEMBER_REPORT_QUEUE = 24
+MEMBER_REPORT_GLOBAL_PER_MINUTE = 30
+MEMBER_REPORT_USER_PER_HOUR = 5
+MEMBER_REPORT_USER_LIMIT = 2048
+MEMBER_REPORT_SEEN_LIMIT = 2048
+MEMBER_REPORT_PENDING_TOTAL = 24
+MEMBER_REPORT_PENDING_GROUP = 4
+MEMBER_REPORT_TTL = 90
 SECURITY_INDEX_TTL = 48 * 60 * 60
 SECURITY_INDEX_LIMIT = 10_000
 MODE_LABELS = {
@@ -583,6 +593,13 @@ class GroupProtection:
         # bounded queue and strict byte/pixel/time limits keep the 512 MB tier safe.
         self.media_queue = asyncio.Queue(maxsize=32)
         self.media_worker = None
+        # Untrusted private reports never enter the enforcement queue.
+        self.member_report_queue = asyncio.Queue(maxsize=MEMBER_REPORT_QUEUE)
+        self.member_report_worker = None
+        self.member_report_global = deque()
+        self.member_report_users = OrderedDict()
+        self.member_report_seen = OrderedDict()
+        self.member_report_ingress_seen = OrderedDict()
         self.seen = OrderedDict()
         self.fingerprints = OrderedDict()
         # Ten-minute, in-memory campaign cluster: hashes and actor/chat IDs
@@ -1215,8 +1232,8 @@ class GroupProtection:
         return await self.h["_can_use_admin_panel"](bot, uid)
 
     async def authorized(self, bot, uid, cid=None, *, group_only=False):
-        if not group_only and self.h["_is_bot_owner"](uid):
-            return True
+        if self.h["_is_bot_owner"](uid):
+            return cid is None or cid in self.h["known_chats"]
         if cid is None or cid not in self.h["known_chats"]:
             return False
         try:
@@ -1488,6 +1505,12 @@ class GroupProtection:
             "key": key, "at": now, "cid": cid, "uid": uid,
             "mid": mid, "pattern": pattern_key,
             "promotion": self._promotional_context(sample),
+            "coded_promotion": bool(
+                sample.get("coded_ad_pattern")
+                or adaptive.coded_ad_pattern(
+                    sample.get("analysis_text") or sample.get("text", "")
+                )
+            ),
             "symbolic": bool(
                 not adaptive.normalized(sample.get("analysis_text") or sample.get("text", ""))
                 and any(unicodedata.category(ch) in ("So", "Sk")
@@ -1525,6 +1548,10 @@ class GroupProtection:
         fast_symbols = sum(bool(e["symbolic"]) for e in fast)
         campaign_actors = {e["uid"] for e in pattern["events"]}
         campaign_chats = {e["cid"] for e in pattern["events"]}
+        campaign_evidence = sum(
+            bool(e.get("promotion") or e.get("coded_promotion"))
+            for e in pattern["events"]
+        )
         reason = None
         related = []
         if len(fast) >= 7 and (
@@ -1537,10 +1564,14 @@ class GroupProtection:
         elif len(same_actor) >= 4:
             reason = "language_neutral_repeated_flood_24h"
             related = [e["key"] for e in same_actor[:-1]]
-        elif len(campaign_actors) >= 3 and len(campaign_chats) >= 2:
+        elif (
+            len(campaign_actors) >= 3
+            and len(campaign_chats) >= 2
+            and campaign_evidence >= 2
+        ):
             reason = "cross_group_multiactor_campaign_flood"
             related = [e["key"] for e in pattern["events"] if e["key"] != key]
-        elif len(campaign_actors) >= 5:
+        elif len(campaign_actors) >= 5 and campaign_evidence >= 2:
             reason = "multiactor_campaign_flood"
             related = [e["key"] for e in pattern["events"] if e["key"] != key]
         if not reason:
@@ -3073,7 +3104,7 @@ class GroupProtection:
             self.h["save_state"](sync=True)
         return counts
 
-    def event(self, cid, uid, mid, verdict, status, *, notify=True):
+    def event(self, cid, uid, mid, verdict, status, *, notify=True, persist=True):
         state = self.state()
         if state is None:
             return
@@ -3109,16 +3140,26 @@ class GroupProtection:
             None,
         )
         if existing:
+            changed = any(
+                existing.get(key) != value
+                for key, value in (
+                    ("level", verdict.level),
+                    ("reason", verdict.reason),
+                    ("model", verdict.model),
+                    ("status", status),
+                    ("notice_closed", not notify),
+                )
+            )
             existing.update(
                 level=verdict.level,
                 reason=verdict.reason,
                 model=verdict.model,
                 status=status,
+                notice_closed=not notify,
             )
-            if not notify:
-                existing["notice_closed"] = True
-            save_protection_checkpoint()
-            return
+            if changed and persist:
+                save_protection_checkpoint()
+            return changed
         state["events"].append(
             {
                 "at": time.time(),
@@ -3135,9 +3176,11 @@ class GroupProtection:
         )
         # Bounded private operational log, never deletes Telegram backup history.
         del state["events"][:-300]
-        save_protection_checkpoint()
+        if persist:
+            save_protection_checkpoint()
         if notify:
             self.arm_notice(cid)
+        return True
 
     def arm_notice(self, cid):
         queue = getattr(self.h["application"], "job_queue", None)
@@ -3552,7 +3595,7 @@ class GroupProtection:
         return member if member.status in ("member", "restricted") else None
 
     async def api(self, method, guard, **kwargs):
-        from telegram.error import RetryAfter
+        RetryAfter = self.h["RetryAfter"]
 
         for attempt in range(2):
             delay = max(0, self.next_api_at - time.monotonic())
@@ -3612,6 +3655,29 @@ class GroupProtection:
             verdict = await asyncio.to_thread(
                 classify, sample, rules, cid, repeated, knowledge, knowledge_index
             )
+        if verdict.level in ("safe", "suspect") and not behavior:
+            semantic_text = sample.get("analysis_text") or sample.get("text", "")
+            if semantic_analysis.should_analyze(
+                semantic_text, sample, verdict.reason, repeated
+            ):
+                signal = await asyncio.to_thread(
+                    semantic_analysis.review_signal, semantic_text
+                )
+                confirmed_category = semantic_analysis.corroborated_enforcement_overlay(
+                    verdict.level, verdict.reason, signal, semantic_text
+                )
+                if confirmed_category:
+                    verdict = Verdict(
+                        "confirmed",
+                        f"corroborated semantic {confirmed_category} solicitation",
+                        adaptive.context_model_key(confirmed_category),
+                    )
+                elif verdict.level == "safe":
+                    category = semantic_analysis.review_only_overlay(
+                        verdict.level, verdict.reason, signal
+                    )
+                    if category:
+                        verdict = Verdict("suspect", f"semantic_review:{category}")
         if verdict.level == "safe" and sample.get("repeated_coded_campaign") is True:
             verdict = Verdict("suspect", "repeated_cross_sender_coded_promotion")
         fragment_key = (cid, actor)
@@ -3696,8 +3762,16 @@ class GroupProtection:
         ) * 1000
         if incident.get("decision"):
             return
+        review_level_changed = incident.get("review_level") != verdict.level
+        incident["review_level"] = verdict.level
         if verdict.level != "confirmed" or self.mode(cid) == "MONITOR":
-            self.event(cid, uid, mid, verdict, "review_only")
+            changed = self.event(
+                cid, uid, mid, verdict, "review_only", persist=False
+            )
+            if not changed:
+                if review_level_changed:
+                    await self.persist(bot, wait_remote=False)
+                return
             await self.persist(bot, wait_remote=False)
             self.queue_review_refresh(bot, incident)
         else:
@@ -4001,7 +4075,7 @@ class GroupProtection:
                     and self.execution_enabled(incident, generation)
                 )
 
-            from telegram import ChatPermissions
+            ChatPermissions = self.h["ChatPermissions"]
 
             operations = (
                 ["delete", "command", "restrict"]
@@ -4149,7 +4223,7 @@ class GroupProtection:
             await self.persist(bot, wait_remote=False)
 
     async def restore(self, bot, actor, cid, uid):
-        from telegram import ChatPermissions
+        ChatPermissions = self.h["ChatPermissions"]
 
         if not await self.authorized(bot, actor, cid) and not await self.central(
             bot, actor
@@ -4884,6 +4958,29 @@ class GroupProtection:
             pending["chat_id"] = cid
             await self.confirm_sample(query.message, pending)
             return
+        if action == "member_reports":
+            if (
+                len(data) != 4
+                or data[3] not in ("on", "off")
+                or self.h["known_chats"].get(cid, {}).get("type") not in ("group", "supergroup")
+                or not await self.authorized(context.bot, uid, cid, group_only=True)
+            ):
+                return
+            async with self.central_lock:
+                group = self.initialized()["groups"].setdefault(
+                    str(cid), {"mode": "OFF", "monitor_reviewed": False}
+                )
+                desired = data[3] == "on"
+                group["member_reports"] = desired
+                ok = await self.persist(context.bot)
+                if not ok:
+                    # Failed enable stays closed; failed disable stays closed locally too.
+                    group["member_reports"] = False
+                    self.h["save_state"](sync=True)
+            if not ok:
+                await query.message.reply_text("⚠️ لم يتأكد الحفظ البعيد؛ بلاغات الأعضاء متوقفة محلياً.")
+            await self._callback(query, context, uid, ["protect", "group", str(cid)])
+            return
         if action == "cleanup":
             group = self.initialized()["groups"].setdefault(
                 str(cid), {"mode": "OFF", "monitor_reviewed": False}
@@ -5164,6 +5261,12 @@ class GroupProtection:
             group_settings = (self.state() or {}).get("groups", {}).get(str(cid), {})
             delegated = group_settings.get("cross_group_cleanup") is True
             rows.append([("\U0001f9f9 \u0627\u0644\u062a\u0646\u0638\u064a\u0641 \u0627\u0644\u062c\u0645\u0627\u0639\u064a \u0644\u0647\u0630\u0647 \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0629: " + ("\u0645\u0633\u0645\u0648\u062d" if delegated else "\u0645\u0633\u062a\u062b\u0646\u0627\u0629"), f"protect:cross_group:{cid}")])
+        report_on = (self.state() or {}).get("groups", {}).get(str(cid), {}).get("member_reports") is True
+        if await self.authorized(context.bot, uid, cid, group_only=True):
+            rows.append([(
+                "👥 بلاغات الأعضاء: " + ("مسموحة" if report_on else "المشرفون فقط"),
+                f"protect:member_reports:{cid}:{'off' if report_on else 'on'}",
+            )])
         rows.extend(
             [
                 [
@@ -5538,6 +5641,186 @@ class GroupProtection:
             query, "\n".join(lines), reply_markup=self.markup(rows)
         )
 
+    def member_report_enabled(self, cid):
+        return (
+            self.mode(cid) != "OFF"
+            and (self.state() or {}).get("groups", {}).get(str(cid), {}).get("member_reports") is True
+            and not self.h["_release_locked"]()
+        )
+
+    def admit_member_report(self, update, context):
+        """No Telegram API, IO, model, or unbounded task creation at ingress."""
+        actor = update.effective_user
+        if getattr(actor, "is_bot", False) or self.member_report_queue.full():
+            return False
+        now = time.monotonic()
+        while self.member_report_global and now - self.member_report_global[0] >= 60:
+            self.member_report_global.popleft()
+        if len(self.member_report_global) >= MEMBER_REPORT_GLOBAL_PER_MINUTE:
+            return False
+        # The ordered map is capped; do not evict live quotas under pressure.
+        while self.member_report_users:
+            first = next(iter(self.member_report_users.values()))
+            if now - first[-1] < 3600:
+                break
+            self.member_report_users.popitem(last=False)
+        history = self.member_report_users.get(actor.id)
+        if history is None:
+            if len(self.member_report_users) >= MEMBER_REPORT_USER_LIMIT:
+                return False
+            history = deque()
+        while history and now - history[0] >= 3600:
+            history.popleft()
+        if len(history) >= MEMBER_REPORT_USER_PER_HOUR:
+            return False
+        message = update.effective_message
+        sample = content(message)
+        if not sample["text"] and not sample["attachments"]:
+            return False
+        # Avoid retaining full Update/Message trees in the bounded queue.
+        origin = getattr(message, "forward_origin", None)
+        origin_id = getattr(getattr(origin, "sender_user", None), "id", None) or getattr(getattr(origin, "sender_chat", None), "id", None) or getattr(getattr(origin, "chat", None), "id", None)
+        ingress_key = (actor.id, sample["source_fingerprint"], getattr(origin, "type", None), self.stamp(getattr(origin, "date", None)), origin_id, getattr(origin, "message_id", None))
+        while self.member_report_ingress_seen and now - next(iter(self.member_report_ingress_seen.values())) >= 3600:
+            self.member_report_ingress_seen.popitem(last=False)
+        if ingress_key in self.member_report_ingress_seen:
+            return False
+        if len(self.member_report_ingress_seen) >= MEMBER_REPORT_SEEN_LIMIT:
+            return False
+        request = (actor.id, SimpleNamespace(forward_origin=origin), sample, now, self.generation)
+        self.member_report_queue.put_nowait(request)
+        self.member_report_ingress_seen[ingress_key] = now
+        history.append(now)
+        self.member_report_users[actor.id] = history
+        self.member_report_users.move_to_end(actor.id)
+        self.member_report_global.append(now)
+        if self.member_report_worker is None or self.member_report_worker.done():
+            self.member_report_worker = self.h["_background_task"](
+                self.drain_member_reports(context.bot)
+            )
+        return True
+
+    async def drain_member_reports(self, bot):
+        while not self.member_report_queue.empty():
+            uid, origin, sample, received, generation = self.member_report_queue.get_nowait()
+            try:
+                # Let ordinary group protection/media work have first claim.
+                while not self.queue.empty() or not self.media_queue.empty():
+                    if time.monotonic() - received > MEMBER_REPORT_TTL:
+                        break
+                    await asyncio.sleep(0.25)
+                if generation != self.generation or time.monotonic() - received > MEMBER_REPORT_TTL:
+                    continue
+                result = await self.review_member_report(bot, uid, origin, sample, generation)
+                # At most ONE attempt per admitted report; no retry, no follow-up
+                # on later admin decisions, duplicate reports stay silent.
+                if result and generation == self.generation and not self.h["_release_locked"]():
+                    try:
+                        await asyncio.wait_for(bot.send_message(chat_id=uid, text=result), timeout=4)
+                    except Exception:
+                        pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.h["logger"].warning("member_report_failed type=%s", type(exc).__name__)
+            finally:
+                self.member_report_queue.task_done()
+            # Keep report throughput below the Telegram/API priority paths.
+            await asyncio.sleep(1)
+
+    async def review_member_report(self, bot, uid, origin, sample, generation):
+        unresolved = "شكراً لمساهمتك. تعذر التحقق من مصدر البلاغ؛ أرسله إلى مشرف المجموعة. لم يُتخذ إجراء."
+        if generation != self.generation or self.h["_release_locked"]():
+            return None
+        source = self.resolve_forward(origin, sample)
+        if not source:
+            return unresolved
+        cid, mid = source["chat_id"], source["message_id"]
+        if cid == self.h.get("TG_BACKUP_CHAT_ID") or not self.member_report_enabled(cid):
+            return None
+        # One lookup for the proved source group, never a membership scan.
+        try:
+            member = await asyncio.wait_for(bot.get_chat_member(cid, uid), timeout=3)
+        except Exception:
+            return unresolved
+        if getattr(member, "status", None) not in ("member", "administrator", "creator", "restricted"):
+            return None
+        if getattr(member, "status", None) == "restricted" and not getattr(member, "is_member", False):
+            return None
+        if getattr(getattr(member, "user", None), "is_bot", False):
+            return None
+        if generation != self.generation or not self.member_report_enabled(cid):
+            return None
+        proof = sample["source_fingerprint"]
+        key = (cid, mid, proof)
+        # Mark duplicates only after the reporter's membership is verified.
+        now = time.monotonic()
+        while self.member_report_seen and now - next(iter(self.member_report_seen.values())) >= 3600:
+            self.member_report_seen.popitem(last=False)
+        if key in self.member_report_seen:
+            return None
+        while len(self.member_report_seen) >= MEMBER_REPORT_SEEN_LIMIT:
+            self.member_report_seen.popitem(last=False)
+        self.member_report_seen[key] = now
+        state = self.state()
+        if state is None:
+            return None
+        base = self.incident_id(cid, mid)
+        iid = state.get("message_incidents", {}).get(base, base)
+        current = state.get("incidents", {}).get(iid)
+        if current and current.get("proof") == proof:
+            if current.get("decision") == "violation" and current.get("results", {}).get("delete") is True:
+                return "شكراً لمساهمتك. سبق حذف الرسالة بعد التحقق من المخالفة."
+            if current.get("decision"):
+                return "شكراً لمساهمتك. سبق تسجيل قرار بشأن هذه الرسالة."
+            return "شكراً لمساهمتك. هذه الرسالة مسجلة مسبقاً للمراجعة."
+        if current:
+            return unresolved  # Do not replace another content revision.
+        # Reuse original OCR/visual evidence when available; never initiate a
+        # new download or a video/OCR task solely from an untrusted report.
+        indexed = self.security_index.get(f"{cid}:{mid}", {})
+        original = indexed.get("sample", {})
+        if indexed.get("source", {}).get("proof") == proof and original.get("source_fingerprint") == proof:
+            sample = copy.deepcopy(original)
+        knowledge = self.knowledge()
+        index = self.durable_knowledge_index(state, knowledge)
+        rules = {k: state["models"][k] for k in index["rule_keys"] if k in state["models"]}
+        verdict = await asyncio.to_thread(classify, sample, rules, cid, False, knowledge, index)
+        # Recheck the emergency switch and the proof after background analysis.
+        if generation != self.generation or not self.member_report_enabled(cid):
+            return None
+        current_source = self.resolve_forward(origin, sample)
+        if not current_source or (current_source["chat_id"], current_source["message_id"]) != (cid, mid):
+            return unresolved
+        state = self.state()
+        if state is None or state.get("incidents", {}).get(state.get("message_incidents", {}).get(base, base)):
+            return None
+        media_unverified = bool(sample.get("attachments") and not sample.get("visual_hashes") and not sample.get("analysis_text"))
+        if verdict.level == "safe" and not media_unverified:
+            return "شكراً لمساهمتك في حماية المجموعة. تم فحص البلاغ ولم تظهر مؤشرات تستوجب إجراءً."
+        pending = [r for r in state.get("incidents", {}).values() if r.get("kind") == "member_report" and not r.get("decision")]
+        if len(pending) >= MEMBER_REPORT_PENDING_TOTAL or sum(r.get("chat_id") == cid for r in pending) >= MEMBER_REPORT_PENDING_GROUP:
+            return "شكراً لمساهمتك. قائمة المراجعة ممتلئة حالياً؛ أرسل البلاغ إلى مشرف المجموعة. لم يُعتمد البلاغ."
+        # Deliberately create REVIEW ONLY even for a confirmed classifier result.
+        # Never call decide(), learn_exact(), learn_context(), or enforce here.
+        incident = self.incident(cid, source["user_id"], mid, sample, kind="member_report", source=source)
+        incident["review_level"] = "suspect"
+        incident["review_reason"] = "member_report_media_unverified" if media_unverified else (verdict.reason or "member_report")
+        incident["category"] = verdict.reason if verdict.reason in adaptive.CATEGORIES else "unsolicited"
+        review = Verdict("suspect", incident["review_reason"], verdict.model)
+        self.event(cid, source["user_id"], mid, review, "review_only", notify=False, persist=False)
+        for event in reversed(state["events"]):
+            if event.get("incident_id") == incident["id"]:
+                event["notice_closed"] = False
+                break
+        if not await self.persist(bot, wait_remote=False):
+            state["incidents"].pop(incident["id"], None)
+            state["events"][:] = [e for e in state["events"] if e.get("incident_id") != incident["id"]]
+            self.member_report_seen.pop(key, None)
+            return "شكراً لمساهمتك. تعذر حفظ البلاغ؛ أرسله إلى مشرف المجموعة."
+        self.arm_notice(cid)
+        return "شكراً لمساهمتك في حماية المجموعة. سُجل البلاغ للمراجعة لدى المشرفين. لم يُعتمد كمعرفة أو تُفرض عقوبة تلقائياً."
+
     async def private_input(self, update, context):
         uid = update.effective_user.id
         if update.effective_chat.type != "private" or uid in self.h["sessions"]:
@@ -5549,6 +5832,25 @@ class GroupProtection:
         if self.h["_release_locked"]():
             await message.reply_text("الحالة مقفلة للتحويل الآمن؛ لم يُتخذ إجراء.")
             return True
+        # Cached admin IDs are routing hints only; the original path below
+        # still checks live authorization before learning/enforcement.
+        cached_admin = any(
+            uid in members or str(uid) in members
+            for members in self.h.get("known_chats_admins", {}).values()
+        )
+        if not self.h["_is_bot_owner"](uid) and not cached_admin and uid not in self.pending:
+            # Cheap read only: full schema/knowledge validation is done by the
+            # worker, not for every untrusted private update in a burst.
+            flags = self.h.get("global_settings", {}).get("group_protection", {})
+            if isinstance(flags, dict) and flags.get("enabled") is True and not flags.get("emergency_stop"):
+                groups = flags.get("groups", {})
+                if isinstance(groups, dict) and any(
+                    isinstance(group, dict) and group.get("member_reports") is True
+                    and group.get("mode") in ("MONITOR", "ENFORCE")
+                    for group in groups.values()
+                ):
+                    self.admit_member_report(update, context)
+            return True  # Never fall through into publishing or scan every group.
         sample = content(message)
         source = self.resolve_forward(message, sample)
         if source is not None:
