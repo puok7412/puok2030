@@ -5487,6 +5487,7 @@ class GroupProtection:
                     rows.append([("قواعد الرصد المشتركة والأرشيف", "protect:knowledge:0")])
                 if self.h["_is_bot_owner"](uid):
                     rows.extend([[ ("إعدادات جميع المجموعات", "protect:central:0") ],
+                                 [("عرض الإنجازات للمشرفين وملاك المجموعات: "+("مفعّل" if self.console.managers_enabled() else "متوقف"), "protect:managers:toggle")],
                                  [("عرض الإنجازات للجمهور: "+("مفعّل" if self.console.public_enabled() else "متوقف"), "protect:public:toggle")],
                                  [("إيقاف الحماية فورًا", "protect:stop")]])
                 text = "إعدادات الحماية المركزية"
@@ -5783,7 +5784,8 @@ class GroupProtection:
         if data[1] == "live":
             await query.answer()
             if data[2] == "hide":
-                await self.console.remove_panel(context.bot, uid)
+                if not self.console.always_visible(uid):
+                    await self.console.remove_panel(context.bot, uid)
             elif data[2] == "open":
                 await self.console.open(update, context)
             return
@@ -5835,13 +5837,21 @@ class GroupProtection:
     async def _callback(self, query, context, uid, data, *, notice=""):
         action = data[1]
         central = await self.central(context.bot, uid)
-        if action == "public":
+        if action in ("public", "managers"):
             if self.h["_is_bot_owner"](uid):
-                self.initialized()["public_achievements"] = not self.console.public_enabled()
+                state = self.initialized()
+                setting = "public_achievements" if action == "public" else "manager_achievements"
+                old = state.get(setting, True)
+                state[setting] = not (old is True)
                 if not await self.persist(context.bot):
-                    self.initialized()["public_achievements"] = False
+                    if setting in state:
+                        if old is True or old is False:
+                            state[setting] = old
+                        else:
+                            state.pop(setting, None)
                     self.h["save_state"](sync=True)
-                self.console.dirty = True
+                else:
+                    self.console.dirty = True
                 await self.dashboard_callback(query, context, uid, ["protect", "settingshub"])
             return
         if action == "access":

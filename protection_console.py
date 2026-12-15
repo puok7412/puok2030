@@ -106,9 +106,30 @@ class ProtectionConsole:
         self.update_cursors = {}
         self.description_value = None
         self.description_at = -300
+        self.role_cache = {}  # Brief cache of group-admin status for public-only display.
 
     def public_enabled(self):
         return (self.p.state() or {}).get("public_achievements", True) is True
+
+    def managers_enabled(self):
+        return (self.p.state() or {}).get("manager_achievements", True) is True
+
+    def always_visible(self, uid):
+        # The two bot owners and explicitly active delegated assistants retain the panel.
+        return (self.h["_is_bot_owner"](uid) or
+                isinstance(self.h["_admin_delegates"]().get(str(uid)), dict) and
+                self.h["_admin_delegates"]()[str(uid)].get("active") is True)
+
+    async def is_group_manager(self, bot, uid):
+        now = time.monotonic()
+        cached = self.role_cache.get(uid)
+        if cached and now - cached[0] < 120:
+            return cached[1]
+        status = await self.h["_is_current_group_admin"](bot, uid)
+        if len(self.role_cache) >= 256:
+            self.role_cache.clear()
+        self.role_cache[uid] = (now, bool(status))
+        return bool(status)
 
     def validate(self):
         settings = self.h["global_settings"]
@@ -182,8 +203,16 @@ class ProtectionConsole:
         scope = await self.allowed(bot, uid, "live")
         central_scope = await self.central_scope(bot, uid)
         if not scope:
-            if not self.public_enabled():
-                return None
+            if not self.always_visible(uid):
+                admin_visible, public_visible = self.managers_enabled(), self.public_enabled()
+                # Avoid a Telegram membership lookup if both audiences have the same visibility.
+                if admin_visible == public_visible:
+                    if not admin_visible:
+                        return None
+                else:
+                    manager = await self.is_group_manager(bot, uid)
+                    if not (admin_visible if manager else public_visible):
+                        return None
             counts = self.stats() if counts is None else counts
             return {"detected": sum(row[0] for row in counts.values()),
                     "processed": sum(row[1] for row in counts.values()), "public": True,
@@ -218,7 +247,8 @@ class ProtectionConsole:
                      (f"مراجعة المخالفات ({data['pending']})", "protect:cases:p:0:0")]]
         elif await self.allowed(bot, uid, "details"):
             rows = [[("المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
-        rows.append([("إيقاف لوحتي", "protect:live:hide")])
+        if not self.always_visible(uid):
+            rows.append([("إيقاف لوحتي", "protect:live:hide")])
         return self.p.markup(rows)
 
     def panels(self):
@@ -292,7 +322,8 @@ class ProtectionConsole:
                     media=InputMediaPhoto(io.BytesIO(raw), caption=self.caption(data), parse_mode="HTML"), reply_markup=keyboard)
             except BadRequest as exc:
                 error = str(exc).lower()
-                if "message to edit not found" in error:
+                if ("message to edit not found" in error or "message not found" in error
+                        or "message_id_invalid" in error):
                     record.pop("message_id", None)
                     record.pop("fingerprint", None)
                     record.pop("pin_attempted", None)
@@ -351,14 +382,17 @@ class ProtectionConsole:
             await self.update_panel(context.bot, update.effective_user.id, explicit=True)
 
     async def public_message(self, update, context):
-        if (self.h["_release_locked"]() or self.lock.locked()
+        if (self.h["_release_locked"]()
                 or not update.effective_user or update.effective_chat.type != "private"):
             return
         uid = update.effective_user.id
         record = self.panels().get(str(uid))
-        if uid == self.h.get("TG_BACKUP_CHAT_ID") or (record and record.get("disabled")):
+        is_start = getattr(update.effective_message, "text", "") in ("/start",)
+        if uid == self.h.get("TG_BACKUP_CHAT_ID"):
             return
-        if record and record.get("message_id") and record.get("pin_attempted") == "v2" and getattr(update.effective_message, "text", "") not in ("/start",):
+        if record and record.get("disabled") and not is_start and not self.always_visible(uid):
+            return
+        if record and record.get("message_id") and record.get("pin_attempted") == "v2" and not is_start:
             return
         async with self.lock:
             try:
@@ -403,24 +437,19 @@ class ProtectionConsole:
             if time.monotonic() - self.description_at >= 300:
                 self.description_at = time.monotonic()
                 counts = self.stats()
+                # Keep this compact: Telegram can collapse the lower lines behind START.
                 footer = "✦ © 2026 جميع الحقوق محفوظة لأبو ثامر الطيب ✦"
                 description = (
-                    "🛡️ مركز إدارة النشر وحماية المحتوى\n"
-                    "🤖 OK | إدارة وحماية المجموعات\n\n"
-                    f"🌐 المجموعات المتصلة: {self.network_groups():,}\n"
-                    f"🔎 المحتوى المرصود: {sum(v[0] for v in counts.values()):,}\n"
-                    f"✅ المخالفات المعالجة: {sum(v[1] for v in counts.values()):,}\n\n"
-                    "📢 النشر والإعلان • 🗳️ الاستطلاعات\n"
-                    "📊 الإحصائيات والتقارير • 🛡️ رصد المخالفات\n\n"
-                    "📩 أرسل المحتوى المشتبه به للتحقق\n"
-                    "▶️ اضغط «بدء» للاستفادة من الخدمات\n\n"
+                    "🛡️ OK | إدارة النشر وحماية المحتوى\n"
+                    f"🌐 مجموعات: {self.network_groups():,}  •  🔎 رصد: {sum(v[0] for v in counts.values()):,}  •  ✅ معالجة: {sum(v[1] for v in counts.values()):,}\n"
+                    "📩 للتحقق: حوّل الرسالة من المجموعة إلى البوت\n"
                     + footer
                 )
                 if not self.public_enabled():
                     description = (
-                        "🛡️ مركز إدارة النشر وحماية المحتوى\n"
-                        "🤖 OK | نشر • استطلاعات • إحصائيات • حماية\n\n"
-                        "▶️ اضغط «بدء» للاستفادة من الخدمات\n\n"
+                        "🛡️ OK | إدارة النشر وحماية المحتوى\n"
+                        "📢 نشر • 🗳️ استطلاعات • 📊 تقارير • 🛡️ حماية\n"
+                        "📩 للتحقق: حوّل الرسالة من المجموعة إلى البوت\n"
                         + footer
                     )
                 if description != self.description_value:
