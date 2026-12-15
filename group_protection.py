@@ -3263,7 +3263,7 @@ class GroupProtection:
         rows = []
         if not item.get("decision"):
             rows = [[("الأصل", f"protect:open:{iid}:{token}")],
-                    [("مخالفة", f"protect:decision:{iid}:violation:{token}"), ("سليمة", f"protect:decision:{iid}:safe:{token}")]]
+                    [("اعتماد المخالفة", f"protect:decision:{iid}:violation:{token}"), ("محتوى سليم", f"protect:decision:{iid}:safe:{token}")]]
         else:
             rows = [[("حسنا", f"protect:ack:{iid}:{token}")]]
         return "\n\n".join(lines), self.markup(rows)
@@ -5379,7 +5379,7 @@ class GroupProtection:
         if nav:
             rows.append(nav)
         if await self.central(bot, uid):
-            operations = ("resume", "close") if bucket == "p" else ("close",)
+            operations = ("approve", "resume", "close") if bucket == "p" else ("close",)
             for operation in operations:
                 from protection_console import BATCH_LABELS
                 rows.append([(BATCH_LABELS[operation], f"protect:batch:prompt:{operation}:{page}")])
@@ -5404,7 +5404,7 @@ class GroupProtection:
                 self.pending.pop(key, None)
         if can_act and self.mode(item["chat_id"]) != "OFF":
             if not item.get("decision"):
-                rows.append([("مخالفة", f"protect:ca:{iid}:v:{token}"), ("سليمة", f"protect:ca:{iid}:s:{token}")])
+                rows.append([("اعتماد المخالفة", f"protect:ca:{iid}:v:{token}"), ("محتوى سليم", f"protect:ca:{iid}:s:{token}")])
             elif item.get("decision") == "violation" and item.get("corrected_decision") != "safe":
                 rows.append([("تصحيح إلى سليمة ورفع أثر القرار", f"protect:ca:{iid}:s:{token}")])
             record = (self.state() or {}).get("restrictions", {}).get(f"{item['chat_id']}:{item['user_id']}")
@@ -6447,8 +6447,8 @@ class GroupProtection:
                 token = incident["proof"][:10]
                 prefix = "dd" if daily_origin else "ld"
                 rows = [[("مشاهدة الرسالة الأصلية", f"protect:open:{incident['id']}:{token}")],
-                        [("مخالفة", f"protect:{prefix}:{incident['id']}:{page}:v:{token}"),
-                         ("سليمة", f"protect:{prefix}:{incident['id']}:{page}:s:{token}")]]
+                        [("اعتماد المخالفة", f"protect:{prefix}:{incident['id']}:{page}:v:{token}"),
+                         ("محتوى سليم", f"protect:{prefix}:{incident['id']}:{page}:s:{token}")]]
             if daily_origin and incident.get("decision") == "violation":
                 text += "\nإذا بقي التنفيذ غير مؤكد، أعد البلاغ عبر الرد على الأصل بالأمر /x من المجموعة."
             rows.append([("↩️ رجوع إلى نفس الصفحة", f"protect:daily_pending:{page}" if daily_origin else f"protect:log:{cid}:{page}")])
@@ -6506,8 +6506,8 @@ class GroupProtection:
                                 # Preserve the existing central-only route for a manager
                                 # who may not be a moderator in the source group.
                                 rows.append([
-                                    ("مخالفة", f"protect:correct:{iid}:violation"),
-                                    ("سليمة", f"protect:correct:{iid}:safe"),
+                                    ("اعتماد المخالفة", f"protect:correct:{iid}:violation"),
+                                    ("محتوى سليم", f"protect:correct:{iid}:safe"),
                                 ])
             nav = []
             if page:

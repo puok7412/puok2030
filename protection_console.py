@@ -19,8 +19,8 @@ CAPABILITIES = {
     "decide": "اعتماد المخالفات واتخاذ القرارات",
     "execute": "تنفيذ الإجراءات ورفع القيود",
 }
-BATCH_LABELS = {"examples": "اعتماد جميع المخالفات المؤكدة للرصد", "rules": "اعتماد جميع القواعد المشتركة المؤكدة",
-                "resume": "استكمال جميع الإجراءات المتعثرة المؤهلة", "close": "إنهاء المراجعات المحسومة"}
+BATCH_LABELS = {"approve": "اعتماد جميع المخالفات", "examples": "اعتماد جميع المخالفات المؤكدة للرصد", "rules": "اعتماد جميع القواعد المشتركة المؤكدة",
+                "resume": "إعادة محاولة المعالجة غير المكتملة", "close": "إغلاق الحالات التي انتهت مراجعتها"}
 
 
 def fully_processed(item):
@@ -68,8 +68,10 @@ def render_card(values, *, central=False, protection="", logo=None):
     label((45, 32, 816, 93), "إدارة النشر وحماية المحتوى", 38, "FFFFFF", True)
     label((45, 100, 816, 137), "OK  |  لوحة الأداء الأمني الحية", 22, cyan)
     metrics = [("المخالفات المرصودة", values["detected"], cyan), ("المخالفات المعالجة", values["processed"], green)]
+    if values.get("public"):
+        metrics.append(("المجموعات المتصلة", values["network_groups"], cyan))
     if central:
-        metrics.append(("تحتاج تدخل الإدارة", values["pending"], orange if values["pending"] else green))
+        metrics.append(("بانتظار المراجعة", values["pending"], orange if values["pending"] else green))
     width = (916 - 18*(len(metrics)-1))/len(metrics)
     for index, (title, count, color) in enumerate(metrics):
         x = 958-width-index*(width+18)
@@ -80,8 +82,8 @@ def render_card(values, *, central=False, protection="", logo=None):
         page.draw_polyline(points, color=rgb(color), width=1.4)
         label((x+48, 194, x+width-18, 235), title, 20, color, True)
         label((x+18, 243, x+width-18, 345), f"{count:,}", 76, color, True, "center")
-        label((x+18, 348, x+width-18, 377), "حالة مؤكدة التنفيذ" if index == 1 else "ضمن النطاق المصرح", 15, "9FBAD0", False, "center")
-    footer = ("لا تدخل إداري مطلوب" if not values.get("pending") else "حالات بانتظار الإدارة") if central else "إنجازات حماية المحتوى" if values.get("public") else "إحصائيات مجموعاتك المصرح بها"
+        label((x+18, 348, x+width-18, 377), "حالة مؤكدة التنفيذ" if index == 1 else "مجموعة متصلة" if values.get("public") and index == 2 else "ضمن النطاق المصرح", 15, "9FBAD0", False, "center")
+    footer = ("لا تدخل إداري مطلوب" if not values.get("pending") else "حالات بانتظار المراجعة") if central else "إنجازات حماية المحتوى" if values.get("public") else "إحصائيات مجموعاتك المصرح بها"
     label((45, 416, 705, 464), footer, 22, green if not values.get("pending") else orange, True)
     if central:
         state_color = green if protection == "حماية فعلية" else orange
@@ -102,9 +104,11 @@ class ProtectionConsole:
         self.image_cache = OrderedDict()
         self.batch_lock = asyncio.Lock()
         self.update_cursors = {}
+        self.description_value = None
+        self.description_at = -300
 
     def public_enabled(self):
-        return (self.p.state() or {}).get("public_achievements") is True
+        return (self.p.state() or {}).get("public_achievements", True) is True
 
     def validate(self):
         settings = self.h["global_settings"]
@@ -128,6 +132,9 @@ class ProtectionConsole:
 
     def groups(self):
         return {int(cid) for cid, chat in self.h["known_chats"].items() if chat.get("type") in ("group", "supergroup")}
+
+    def network_groups(self):
+        return sum(1 for cid in self.groups() if cid != self.h.get("TG_BACKUP_CHAT_ID") and self.h["known_chats"].get(cid, {}).get("ok_bot_present", True))
 
     def grants(self):
         return self.h["global_settings"].setdefault("protection_access", {})
@@ -179,7 +186,8 @@ class ProtectionConsole:
                 return None
             counts = self.stats() if counts is None else counts
             return {"detected": sum(row[0] for row in counts.values()),
-                    "processed": sum(row[1] for row in counts.values()), "public": True}
+                    "processed": sum(row[1] for row in counts.values()), "public": True,
+                    "network_groups": self.network_groups()}
         counts = self.stats() if counts is None else counts
         detected = sum(counts.get(cid, [0, 0, 0])[0] for cid in scope)
         processed = sum(counts.get(cid, [0, 0, 0])[1] for cid in scope)
@@ -193,6 +201,10 @@ class ProtectionConsole:
 
     def caption(self, data):
         value = f"🛡️ <b>OK</b>  🔵 رصد {data['detected']:,}  🟢 عولج {data['processed']:,}"
+        if data.get("public"):
+            value += f"  🌐 المجموعات المتصلة {data['network_groups']:,}"
+        else:
+            value += f"  🌐 مجموعات النطاق {len(data.get('groups', [])):,}"
         if "pending" in data:
             value += f"  🟠 تدخل {data['pending']:,}" if data["pending"] else "  ✅ لا تدخل مطلوب"
         return value
@@ -203,7 +215,7 @@ class ProtectionConsole:
         rows = []
         if "pending" in data:
             rows = [[("المخالفات المعالجة", "protect:cases:h:0:0"),
-                     (f"تحتاج تدخلًا ({data['pending']})", "protect:cases:p:0:0")]]
+                     (f"مراجعة المخالفات ({data['pending']})", "protect:cases:p:0:0")]]
         elif await self.allowed(bot, uid, "details"):
             rows = [[("المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
         rows.append([("إيقاف لوحتي", "protect:live:hide")])
@@ -213,7 +225,7 @@ class ProtectionConsole:
         return self.h["global_settings"].setdefault("security_live_panels", {})
 
     async def image(self, data):
-        visual = {key: data[key] for key in ("detected", "processed", "pending", "protection", "public") if key in data}
+        visual = {key: data[key] for key in ("detected", "processed", "pending", "protection", "public", "network_groups") if key in data}
         key = hashlib.sha256(json.dumps(visual, sort_keys=True).encode()).hexdigest()
         if key not in self.image_cache:
             self.image_cache[key] = await asyncio.to_thread(render_card, data, central="pending" in data, protection=data.get("protection", ""))
@@ -249,10 +261,13 @@ class ProtectionConsole:
 
     async def update_panel(self, bot, uid, *, explicit=False, counts=None):
         from telegram import InputMediaPhoto
+        from telegram.error import BadRequest
+        if uid == self.h.get("TG_BACKUP_CHAT_ID"):
+            return False
         data = await self.projection(bot, uid, counts)
         record = self.panels().get(str(uid))
         if record and record.get("audience") in ("central", "private") and data and data.get("public") and not explicit:
-            await self.remove_panel(bot, uid)
+            await self.remove_panel(bot, uid, workspace=True)
             return False
         if not data:
             if record and not record.get("disabled"):
@@ -262,7 +277,9 @@ class ProtectionConsole:
             return False
         fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
         if record and record.get("fingerprint") == fingerprint and not record.get("disabled"):
-            return True
+            if not explicit:
+                return True
+            # Explicit opening also verifies the stored message still exists.
         _, raw = await self.image(data)
         # Revalidate immediately after CPU work, including scope changes/revocation.
         if await self.projection(bot, uid, counts) != data:
@@ -270,8 +287,19 @@ class ProtectionConsole:
         keyboard = await self.buttons(bot, uid, data)
         record = self.panels().setdefault(str(uid), {})
         if record.get("message_id"):
-            await bot.edit_message_media(chat_id=uid, message_id=record["message_id"],
-                media=InputMediaPhoto(io.BytesIO(raw), caption=self.caption(data), parse_mode="HTML"), reply_markup=keyboard)
+            try:
+                await bot.edit_message_media(chat_id=uid, message_id=record["message_id"],
+                    media=InputMediaPhoto(io.BytesIO(raw), caption=self.caption(data), parse_mode="HTML"), reply_markup=keyboard)
+            except BadRequest as exc:
+                error = str(exc).lower()
+                if "message to edit not found" in error:
+                    record.pop("message_id", None)
+                    record.pop("fingerprint", None)
+                    record.pop("pin_attempted", None)
+                    await self.p.persist(bot, wait_remote=False)
+                    return await self.update_panel(bot, uid, explicit=True, counts=counts)
+                if "message is not modified" not in error:
+                    raise
         elif explicit:
             if record.get("send_uncertain"):
                 return False  # Telegram has no idempotent send key; never duplicate blindly.
@@ -290,7 +318,7 @@ class ProtectionConsole:
             await self.p.persist(bot, wait_remote=False)
             try:
                 chat = await bot.get_chat(uid)
-                if not data.get("public") and not getattr(chat, "pinned_message", None):
+                if not getattr(chat, "pinned_message", None):
                     await bot.pin_chat_message(chat_id=uid, message_id=sent.message_id, disable_notification=True)
             except Exception:
                 pass
@@ -299,10 +327,22 @@ class ProtectionConsole:
         if await self.projection(bot, uid, counts) != data:
             await self.remove_panel(bot, uid)
             return False
+        if explicit and record.get("message_id"):
+            await self.ensure_pin(bot, uid, record["message_id"])
         record.update(fingerprint=fingerprint, disabled=False,
                       audience="public" if data.get("public") else "central" if "pending" in data else "private")
         await self.p.persist(bot, wait_remote=False)
         return True
+
+    async def ensure_pin(self, bot, uid, mid):
+        if uid == self.h.get("TG_BACKUP_CHAT_ID"):
+            return
+        try:
+            chat = await bot.get_chat(uid)
+            if not getattr(chat, "pinned_message", None):
+                await bot.pin_chat_message(chat_id=uid, message_id=mid, disable_notification=True)
+        except Exception as exc:
+            self.h["logger"].warning("security_pin type=%s", type(exc).__name__)
 
     async def open(self, update, context):
         if update.effective_chat.type != "private":
@@ -311,16 +351,20 @@ class ProtectionConsole:
             await self.update_panel(context.bot, update.effective_user.id, explicit=True)
 
     async def public_message(self, update, context):
-        if (not self.public_enabled() or self.h["_release_locked"]() or self.lock.locked()
+        if (self.h["_release_locked"]() or self.lock.locked()
                 or not update.effective_user or update.effective_chat.type != "private"):
             return
         uid = update.effective_user.id
         record = self.panels().get(str(uid))
-        if record and record.get("audience") != "public":
-            return  # Existing private/central choices and hidden panels stay intact.
+        if uid == self.h.get("TG_BACKUP_CHAT_ID") or (record and record.get("disabled")):
+            return
+        if record and record.get("message_id") and record.get("pin_attempted") == "v2" and getattr(update.effective_message, "text", "") not in ("/start",):
+            return
         async with self.lock:
             try:
-                await self.update_panel(context.bot, uid, explicit=True)
+                if await self.update_panel(context.bot, uid, explicit=True):
+                    self.panels()[str(uid)]["pin_attempted"] = "v2"
+                    await self.p.persist(context.bot, wait_remote=False)
             except Exception as exc:
                 self.h["logger"].warning("public_achievements_display type=%s", type(exc).__name__)
 
@@ -356,6 +400,21 @@ class ProtectionConsole:
         if self.lock.locked() or self.h["_release_locked"]():
             return
         async with self.lock:
+            if time.monotonic() - self.description_at >= 300:
+                self.description_at = time.monotonic()
+                counts = self.stats()
+                description = ("OK | إدارة النشر وحماية المحتوى\n"
+                    f"المجموعات المتصلة: {self.network_groups()} مجموعة\n"
+                    f"رصد: {sum(v[0] for v in counts.values())} | معالجة: {sum(v[1] for v in counts.values())}\n"
+                    "أرسل المحتوى المشتبه به للتحقق. اضغط بدء التشغيل للاستفادة من الخدمات.")
+                if not self.public_enabled():
+                    description = "OK | إدارة النشر وحماية المحتوى. اضغط بدء التشغيل للاستفادة من الخدمات."
+                if description != self.description_value:
+                    try:
+                        await context.bot.set_my_description(description=description)
+                        self.description_value = description
+                    except Exception as exc:
+                        self.h["logger"].warning("security_description type=%s", type(exc).__name__)
             if not self.dirty:
                 return
             self.dirty = False
@@ -535,6 +594,17 @@ class ProtectionConsole:
         return bool(not fully_processed(item) and source and source.get("proof") == item.get("proof")
                     and source.get("generation") == self.p.generation and self.p.mode(item["chat_id"]) == "ENFORCE")
 
+    def eligible_approval(self, item):
+        source = self.p.sources.get(f"{item['chat_id']}:{item['message_id']}")
+        return bool(not item.get("decision") and not item.get("corrected_decision")
+                    and not item.get("cancelled") and not item.get("pending_operation")
+                    and item.get("user_id") and item.get("sender_kind") != "channel"
+                    and source and source.get("proof") == item.get("proof")
+                    and source.get("generation") == self.p.generation
+                    and source.get("user_id") == item.get("user_id")
+                    and self.p.mode(item["chat_id"]) == "ENFORCE"
+                    and self.p.incident_sample(item))
+
     async def batch_plan(self, bot, uid, operation):
         from group_protection import incident_pending
         scope = await self.central_scope(bot, uid)
@@ -542,11 +612,14 @@ class ProtectionConsole:
             return [], 0
         state = await self.p.records.report_state(bot, scope)
         plan, excluded = [], 0
-        if operation in ("resume", "close"):
+        if operation in ("approve", "resume", "close"):
             for iid, item in state.get("incidents", {}).items():
                 if item["chat_id"] not in scope:
                     continue
-                if operation == "resume":
+                if operation == "approve":
+                    eligible = self.eligible_approval(item) and await self.p.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide")
+                    consider = incident_pending(item)
+                elif operation == "resume":
                     eligible = self.eligible_retry(item)
                     consider = incident_pending(item)
                 else:
@@ -583,14 +656,17 @@ class ProtectionConsole:
     async def batch_prompt(self, query, bot, uid, operation, page=0):
         if operation not in BATCH_LABELS or not await self.central_scope(bot, uid):
             return
+        generation = self.p.generation
         plan, excluded = await self.batch_plan(bot, uid, operation)
+        if generation != self.p.generation:
+            return
         token = secrets.token_hex(6)
         self.confirmations[token] = {"uid": uid, "operation": operation, "plan": plan, "excluded": excluded,
-                                     "page": page, "expires": time.monotonic()+600}
+                                     "page": page, "generation": generation, "expires": time.monotonic()+600}
         while len(self.confirmations)>16: self.confirmations.popitem(last=False)
         rows = [[("تأكيد العملية", f"protect:batch:apply:{token}")]] if plan else []
         rows.append([("رجوع إلى الحالات", f"protect:cases:p:{page}:0")])
-        await self.h["_panel_replace"](query, f"{BATCH_LABELS[operation]}\nمؤهلة عبر جميع الصفحات: {len(plan)}\nمستثناة: {excluded}",
+        await self.h["_panel_replace"](query, f"{BATCH_LABELS[operation]}\nمؤهلة عبر جميع الصفحات: {len(plan)}\nمستثناة: {excluded}" + ("\nالتأكيد يعتمد الحالات المؤهلة كمخالفات وينفذ الحذف والتقييد وفق السياسة." if operation == "approve" else ""),
             reply_markup=self.p.markup(rows))
 
     async def batch_apply(self, query, bot, uid, token):
@@ -601,7 +677,7 @@ class ProtectionConsole:
         async with self.batch_lock:
             completed, failed, excluded = 0, 0, record["excluded"]
             operation = record["operation"]
-            rule_generation = self.p.generation
+            rule_generation = record["generation"]
             eligible_rules = {key for key, _ in (await self.batch_plan(bot, uid, "rules"))[0]} if operation == "rules" else set()
             for key, proof in record["plan"]:
                 if self.h["_release_locked"]():
@@ -609,12 +685,18 @@ class ProtectionConsole:
                     break
                 scope = await self.central_scope(bot, uid)
                 try:
-                    if operation in ("resume", "close"):
+                    if operation in ("approve", "resume", "close"):
                         item = await self.p.records.incident(bot, key)
                         if not item or item["proof"] != proof or item["chat_id"] not in scope:
                             excluded += 1
                             continue
-                        if operation == "resume":
+                        if operation == "approve":
+                            if self.p.generation != rule_generation or not self.eligible_approval(item) or not await self.p.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide"):
+                                excluded += 1
+                                continue
+                            await self.p.decide(bot, item, "violation", uid)
+                            ok = fully_processed(item)
+                        elif operation == "resume":
                             if not self.eligible_retry(item):
                                 excluded += 1
                                 continue

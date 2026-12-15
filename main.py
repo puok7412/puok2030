@@ -5796,6 +5796,10 @@ async def handle_my_member_update(update: Update, context: ContextTypes.DEFAULT_
     chat = getattr(change, "chat", None)
     member = getattr(change, "new_chat_member", None)
     status = getattr(member, "status", None)
+    if chat and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and not _release_locked():
+        known_chats.setdefault(chat.id, {"title": chat.title or str(chat.id), "type": "group"})["ok_bot_present"] = status in ("member", "administrator")
+        protection.console.dirty = True
+        save_state()
     if (
         chat
         and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
