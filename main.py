@@ -6288,6 +6288,80 @@ async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
 
+def _admin_navigation_parent(route):
+    """Read-only navigation: never changes protection, publishing or state."""
+    parts = str(route or "").split(":")
+    if len(parts) < 2:
+        return None
+    family, action = parts[:2]
+    if family == "panel":
+        if action in ("back", "exit"):
+            return None
+        if action == "sched_stop_menu" or action == "sched_stop":
+            return "panel:schedule"
+        if action == "stats":
+            if len(parts) > 3 and parts[2] in ("camp", "list_camps"):
+                return f"panel:stats:chat:{parts[3]}" if parts[2] == "list_camps" else "panel:stats"
+            return "panel:stats" if len(parts) > 2 else "panel:back"
+        if action == "access" and len(parts) > 2:
+            return "panel:access"
+        return "panel:back"
+    if family == "perm":
+        return "panel:permissions"
+    if family == "report":
+        return "panel:back" if action == "home" else "report:home"
+    if family != "protect":
+        return None
+    if action == "home":
+        return None
+    if action in ("group",):
+        return "protect:groups:0"
+    if action in ("settings", "accounts", "log", "metrics", "help", "review", "models") and len(parts) > 2:
+        return f"protect:group:{parts[2]}"
+    if action == "case" and len(parts) > 5:
+        return f"protect:cases:{parts[3]}:{parts[4]}:{parts[5]}"
+    if action == "cases":
+        return f"protect:group:{parts[4]}" if len(parts) > 4 and parts[4] not in ("0", "") else "protect:home"
+    if action in ("entry", "rules", "rule", "knowledge"):
+        if action == "entry" and len(parts) > 4:
+            return f"protect:knowledge:{parts[4]}"
+        if action == "rule":
+            return "protect:rules:0"
+        return "protect:settingshub" if action == "knowledge" else "protect:knowledge:0"
+    if action in ("central", "central_groups", "central_exclude", "central_cross_confirm") or action.startswith("central_"):
+        return "protect:settingshub" if action == "central" else "protect:central:0"
+    if action.startswith("daily") or action in ("reporthub", "export", "live"):
+        return "protect:home" if action == "reporthub" else "protect:reporthub"
+    if action in ("public", "managers"):
+        return "protect:settingshub"
+    if action in ("groups", "restricted", "settingshub"):
+        return "protect:home"
+    return "protect:home"
+
+
+def _admin_navigation_markup(route, markup, uid):
+    """Supply missing Back/Home controls without replacing existing buttons."""
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return markup
+    route = str(route or "")
+    if not route.startswith(("panel:", "protect:", "report:", "perm:")) or route in ("panel:back", "panel:exit"):
+        return markup
+    rows = [list(row) for row in markup.inline_keyboard]
+    destinations = {button.callback_data for row in rows for button in row if button.callback_data}
+    has_back = any("رجوع" in button.text or "عودة" in button.text for row in rows for button in row)
+    has_home = any("الرئيسية" in button.text for row in rows for button in row)
+    parent = _admin_navigation_parent(route)
+    if parent == "panel:back" and uid is not None and not (_is_bot_owner(uid) or uid in _ADMIN_PANEL_SESSIONS):
+        parent = None
+    if parent and not has_back and parent != route and parent not in destinations:
+        rows.append([InlineKeyboardButton("◀️ رجوع", callback_data=parent)])
+    # The main admin panel is access-controlled; group moderators must never
+    # receive a misleading navigation shortcut to a panel they cannot enter.
+    if uid is not None and _is_bot_owner(uid) and not has_home and "panel:back" not in destinations and route != "panel:back":
+        rows.append([InlineKeyboardButton("🏠 الرئيسية", callback_data="panel:back")])
+    return InlineKeyboardMarkup(rows)
+
+
 async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None):
     """Edit the existing private admin panel rather than moving it in the chat."""
     uid = getattr(getattr(query, "from_user", None), "id", None)
@@ -6300,6 +6374,7 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
             pass
         return False
 
+    reply_markup = _admin_navigation_markup(getattr(query, "data", ""), reply_markup, uid)
     try:
         await query.edit_message_text(
             text=text, reply_markup=reply_markup, parse_mode=parse_mode

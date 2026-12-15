@@ -5338,6 +5338,7 @@ class GroupProtection:
             [("المخالفات المعالجة", "protect:cases:h:0:0")],
             [("الحسابات المقيدة ورفع القيود", "protect:restricted:0")],
             [("التقارير والإحصائيات", "protect:reporthub")],
+            [("🛡️ التحكم الجماعي بالحماية", "protect:central:0")],
             [("إعدادات الحماية المركزية", "protect:settingshub")],
         ]
         if not owner:
@@ -5505,7 +5506,7 @@ class GroupProtection:
             [("حذف المخالفات المكررة بين المجموعات: " + ("مفعّل" if cleanup else "متوقف"), "protect:central_cross_confirm")],
             [("المجموعات الجديدة: " + ("مراقبة" if monitor else "متوقفة"), "protect:central_default")],
             [("صلاحيات البوت واستثناء المجموعات", "protect:central_groups:0")],
-            [("↩️ رجوع إلى المجموعات", "protect:home:0")],
+            [("↩️ رجوع إلى إعدادات الحماية", "protect:settingshub")],
         ])
 
     async def central_group_capabilities(self, bot, *, refresh=False):
