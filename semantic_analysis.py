@@ -349,7 +349,7 @@ def parse_free_moderation(payload, *, image_only=False):
         categories, scores = entry["categories"], entry["category_scores"]
         if not isinstance(categories, dict) or not isinstance(scores, dict):
             return None
-        out = {}
+        out, valid_scores = {}, {}
         applied = entry.get("category_applied_input_types", {})
         if image_only and (not isinstance(applied, dict) or "image" not in applied.get("sexual", ())):
             return None
@@ -360,6 +360,7 @@ def parse_free_moderation(payload, *, image_only=False):
             if (type(categories[key]) is not bool or isinstance(score, bool)
                     or not isinstance(score, (int, float)) or not math.isfinite(score) or not 0 <= score <= 1):
                 return None
+            valid_scores[key] = float(score)
             # Provider thresholds are not group policy thresholds. Scores below
             # a provider flag can request review, never authorize a sanction.
             review_threshold = (.25 if image_only else .45) if key == "sexual" else .55
@@ -370,11 +371,35 @@ def parse_free_moderation(payload, *, image_only=False):
         # Require an actual provider result, including a valid sexual flag.
         if type(categories.get("sexual")) is not bool:
             return None
-        if out:
-            out["_provider_flagged"] = any(value is True for value in categories.values())
+        provider_flagged = entry.get("flagged", any(value is True for value in categories.values()))
+        if type(provider_flagged) is not bool:
+            return None
+        # Retain below-threshold scores for diagnosis; metadata is not a review flag.
+        out["_scores"] = valid_scores
+        out["_provider_flagged"] = provider_flagged
+        out["_sexual_flagged"] = categories["sexual"]
         return out
     except (KeyError, TypeError, IndexError):
         return None
+
+
+def sexual_review_context(text, profile):
+    """Fresh solicitation/innuendo cues request review only, without fingerprints."""
+    if profile.get("protected"):
+        return False
+    import adaptive_protection as adaptive
+    body = adaptive.normalized(text)
+    if re.search(r"(?<!\w)(?:تحذير|احذر|توعيه|بلاغ|معني|ممنوع|كيف|warning|report abuse)(?!\w)", body):
+        return False
+    explicit = re.search(r"(?<!\w)(?:صور\s+(?:عاريه|حميمه|جريئه)|محتوي\s+(?:اباحي|للكبار)|"
+                         r"مقاطع\s+(?:اباحيه|جنسيه)|nudes?|nsfw|porn|erotic)(?!\w)", body)
+    if explicit:
+        return True
+    person = re.search(r"(?<!\w)(?:بنت|بنات|حرمه|حريم|صبيه)(?!\w)", body)
+    suggestive = re.search(r"(?<!\w)(?:دلع|جريئه|للكبار|سهره\s+خاصه|تعارف\s+خاص)(?!\w)", body)
+    invitation = re.search(r"(?<!\w)(?:خاص|بالخاص|للخاص|راسلني|كلمني|للتواصل|dm me)(?!\w)", body)
+    # Weak words alone, car/body-part discussions and legitimate questions stay safe.
+    return bool(person and suggestive and invitation and "cars" not in profile.get("signals", ()))
 
 
 def free_moderation_overlay(flags, text, profile, reference_enabled):
@@ -429,7 +454,7 @@ def free_visual_overlay(flags, text, profile, reference_enabled):
     if not flags.get("_review_only") and not profile.get("protected"):
         # Treat the provider's own flagged classification as required evidence;
         # never turn a near-threshold numeric score into a punitive decision.
-        if flags.get("_provider_flagged") is True and flags["sexual"] >= .98:
+        if flags.get("_provider_flagged") is True and flags.get("_sexual_flagged", True) is True and flags["sexual"] >= .98:
             return ("confirmed", "sexual", "free_ai_visual_explicit_high_confidence")
         if flags["sexual"] >= .95:
             context = free_moderation_overlay(flags, text, profile, reference_enabled)

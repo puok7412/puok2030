@@ -107,6 +107,7 @@ class ProtectionConsole:
         self.description_value = None
         self.description_at = -300
         self.role_cache = {}  # Brief cache of group-admin status for public-only display.
+        self.panel_checks = OrderedDict()  # Bounded, process-local health checks.
 
     def public_enabled(self):
         return (self.p.state() or {}).get("public_achievements", True) is True
@@ -155,7 +156,7 @@ class ProtectionConsole:
         return {int(cid) for cid, chat in self.h["known_chats"].items() if chat.get("type") in ("group", "supergroup")}
 
     def network_groups(self):
-        return sum(1 for cid in self.groups() if cid != self.h.get("TG_BACKUP_CHAT_ID") and self.h["known_chats"].get(cid, {}).get("ok_bot_present", True))
+        return sum(1 for cid in self.groups() if cid != self.h.get("TG_BACKUP_CHAT_ID") and self.h["known_chats"].get(cid, {}).get("ok_bot_present") is True)
 
     def grants(self):
         return self.h["global_settings"].setdefault("protection_access", {})
@@ -264,6 +265,60 @@ class ProtectionConsole:
         self.image_cache.move_to_end(key)
         return key, self.image_cache[key]
 
+    @staticmethod
+    def missing_message(exc):
+        from telegram.error import BadRequest
+        return isinstance(exc, BadRequest) and any(value in str(exc).lower() for value in
+            ("message to edit not found", "message not found", "message_id_invalid"))
+
+    async def panel_request(self, bot, uid, stage, method, **kwargs):
+        """Classify failures at their origin; never retry an uncertain send."""
+        from telegram.error import BadRequest, Forbidden, RetryAfter
+        record = self.panels().setdefault(str(uid), {})
+        try:
+            return await method(**kwargs)
+        except Exception as exc:
+            if self.missing_message(exc) or isinstance(exc, BadRequest) and "message is not modified" in str(exc).lower():
+                raise
+            definite = isinstance(exc, (BadRequest, Forbidden, RetryAfter))
+            marker = {"send_photo": "send_uncertain", "workspace_send": "workspace_uncertain"}.get(stage)
+            if marker and definite:
+                record.pop(marker, None)
+            reason = "request_rejected" if definite else "transport_or_unknown"
+            if isinstance(exc, Forbidden):
+                message = str(exc).lower()
+                reason = next((label for needle, label in (
+                    ("blocked", "bot_blocked"), ("deactivated", "account_deactivated"),
+                    ("initiate", "private_chat_not_started"), ("rights", "insufficient_rights"))
+                    if needle in message), "telegram_forbidden")
+                record["pin_blocked" if stage == "pin" else "delivery_blocked"] = True
+            elif isinstance(exc, RetryAfter):
+                delay = exc.retry_after
+                delay = delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
+                record["retry_at"] = time.time() + max(30, delay)
+                record["rate_limit_until"] = record["retry_at"]
+            else:
+                failures = min(record.get("delivery_failures", 0) + 1, 6)
+                record["delivery_failures"] = failures
+                record["retry_at"] = time.time() + min(3600, 60 * 2**failures)
+            record["last_delivery_error"] = {"stage": stage, "type": type(exc).__name__, "reason": reason}
+            self.h["logger"].warning("security_delivery stage=%s type=%s reason=%s retry=%s",
+                stage, type(exc).__name__, reason, "user_contact_required" if isinstance(exc, Forbidden) else "backoff")
+            await self.p.persist(bot, wait_remote=False)
+            raise
+
+    def resume_delivery(self, uid):
+        # A new private message proves that the user can contact the bot again.
+        # It does not prove whether a previous timed-out send was delivered.
+        record = self.panels().get(str(uid), {})
+        for key in ("delivery_blocked", "pin_blocked", "delivery_failures"):
+            record.pop(key, None)
+        if record.get("rate_limit_until", 0) > time.time():
+            record["retry_at"] = max(record.get("retry_at", 0), record["rate_limit_until"])
+        else:
+            record.pop("rate_limit_until", None)
+            record.pop("retry_at", None)
+
     async def remove_panel(self, bot, uid, *, workspace=False):
         record = self.panels().get(str(uid), {})
         mid = record.get("message_id")
@@ -290,9 +345,27 @@ class ProtectionConsole:
         await self.p.persist(bot, wait_remote=False)
 
     async def update_panel(self, bot, uid, *, explicit=False, counts=None):
+        try:
+            return await self._update_panel(bot, uid, explicit=explicit, counts=counts)
+        except Exception as exc:
+            record = self.panels().setdefault(str(uid), {})
+            if not record.get("delivery_blocked") and record.get("retry_at", 0) <= time.time():
+                # Rendering/projection failures happen before panel_request too.
+                record["retry_at"] = time.time() + 300
+                record["last_delivery_error"] = {"stage": "prepare_panel", "type": type(exc).__name__, "reason": "preparation_failed"}
+                self.h["logger"].warning("security_delivery stage=prepare_panel type=%s retry=backoff", type(exc).__name__)
+                await self.p.persist(bot, wait_remote=False)
+            raise
+
+    async def _update_panel(self, bot, uid, *, explicit=False, counts=None):
         from telegram import InputMediaPhoto
         from telegram.error import BadRequest
         if uid == self.h.get("TG_BACKUP_CHAT_ID"):
+            return False
+        record = self.panels().get(str(uid), {})
+        if record.get("delivery_blocked") or record.get("retry_at", 0) > time.time():
+            return False
+        if record.get("send_uncertain") and not record.get("message_id"):
             return False
         data = await self.projection(bot, uid, counts)
         record = self.panels().get(str(uid))
@@ -306,11 +379,12 @@ class ProtectionConsole:
         if not explicit and (not record or record.get("disabled")):
             return False
         fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
-        if record and record.get("fingerprint") == fingerprint and not record.get("disabled"):
-            if not explicit:
+        unchanged = bool(record and record.get("message_id") and record.get("fingerprint") == fingerprint and not record.get("disabled"))
+        if unchanged:
+            if not explicit and time.monotonic() - self.panel_checks.get(uid, float("-inf")) < 300:
                 return True
-            # Explicit opening also verifies the stored message still exists.
-        _, raw = await self.image(data)
+        # A caption check verifies existence without rendering/uploading the card.
+        raw = None if unchanged else (await self.image(data))[1]
         # Revalidate immediately after CPU work, including scope changes/revocation.
         if await self.projection(bot, uid, counts) != data:
             return False
@@ -318,15 +392,20 @@ class ProtectionConsole:
         record = self.panels().setdefault(str(uid), {})
         if record.get("message_id"):
             try:
-                await bot.edit_message_media(chat_id=uid, message_id=record["message_id"],
-                    media=InputMediaPhoto(io.BytesIO(raw), caption=self.caption(data), parse_mode="HTML"), reply_markup=keyboard)
+                if unchanged:
+                    await self.panel_request(bot, uid, "verify_panel", bot.edit_message_caption,
+                        chat_id=uid, message_id=record["message_id"], caption=self.caption(data), parse_mode="HTML", reply_markup=keyboard)
+                else:
+                    await self.panel_request(bot, uid, "edit_panel", bot.edit_message_media,
+                        chat_id=uid, message_id=record["message_id"],
+                        media=InputMediaPhoto(io.BytesIO(raw), caption=self.caption(data), parse_mode="HTML"), reply_markup=keyboard)
             except BadRequest as exc:
                 error = str(exc).lower()
-                if ("message to edit not found" in error or "message not found" in error
-                        or "message_id_invalid" in error):
+                if self.missing_message(exc):
                     record.pop("message_id", None)
                     record.pop("fingerprint", None)
                     record.pop("pin_attempted", None)
+                    record.pop("pin_confirmed", None)
                     await self.p.persist(bot, wait_remote=False)
                     return await self.update_panel(bot, uid, explicit=True, counts=counts)
                 if "message is not modified" not in error:
@@ -339,27 +418,27 @@ class ProtectionConsole:
                 record.pop("send_uncertain", None)
                 return False
             if await self.projection(bot, uid, counts) != data:
+                record.pop("send_uncertain", None)
+                await self.p.persist(bot, wait_remote=False)
                 return False
-            sent = await bot.send_photo(chat_id=uid, photo=io.BytesIO(raw), caption=self.caption(data), parse_mode="HTML",
-                                        reply_markup=keyboard, disable_notification=True)
+            sent = await self.panel_request(bot, uid, "send_photo", bot.send_photo,
+                chat_id=uid, photo=io.BytesIO(raw), caption=self.caption(data), parse_mode="HTML",
+                reply_markup=keyboard, disable_notification=True)
             record["message_id"] = sent.message_id
             record.pop("send_uncertain", None)
-            # Never repin on refresh/restart, nor replace a user's existing pin.
-            record["pin_attempted"] = True
             await self.p.persist(bot, wait_remote=False)
-            try:
-                chat = await bot.get_chat(uid)
-                if not getattr(chat, "pinned_message", None):
-                    await bot.pin_chat_message(chat_id=uid, message_id=sent.message_id, disable_notification=True)
-            except Exception:
-                pass
         else:
             return False
         if await self.projection(bot, uid, counts) != data:
             await self.remove_panel(bot, uid)
             return False
-        if explicit and record.get("message_id"):
+        if record.get("message_id"):
             await self.ensure_pin(bot, uid, record["message_id"])
+        self.panel_checks[uid] = time.monotonic()
+        self.panel_checks.move_to_end(uid)
+        while len(self.panel_checks) > 512:
+            self.panel_checks.popitem(last=False)
+        record.pop("delivery_failures", None)
         record.update(fingerprint=fingerprint, disabled=False,
                       audience="public" if data.get("public") else "central" if "pending" in data else "private")
         await self.p.persist(bot, wait_remote=False)
@@ -368,37 +447,48 @@ class ProtectionConsole:
     async def ensure_pin(self, bot, uid, mid):
         if uid == self.h.get("TG_BACKUP_CHAT_ID"):
             return
+        record = self.panels().get(str(uid), {})
+        if record.get("delivery_blocked") or record.get("pin_blocked") or record.get("retry_at", 0) > time.time():
+            return
         try:
-            chat = await bot.get_chat(uid)
-            if not getattr(chat, "pinned_message", None):
-                await bot.pin_chat_message(chat_id=uid, message_id=mid, disable_notification=True)
-        except Exception as exc:
-            self.h["logger"].warning("security_pin type=%s", type(exc).__name__)
+            chat = await self.panel_request(bot, uid, "pin_lookup", bot.get_chat, chat_id=uid)
+            pinned = getattr(chat, "pinned_message", None)
+            record["pin_confirmed"] = bool(pinned and pinned.message_id == mid)
+            if not pinned:
+                await self.panel_request(bot, uid, "pin", bot.pin_chat_message,
+                    chat_id=uid, message_id=mid, disable_notification=True)
+                record["pin_confirmed"] = True
+        except Exception:
+            record["pin_confirmed"] = False
 
     async def open(self, update, context):
         if update.effective_chat.type != "private":
             return
         async with self.lock:
-            await self.update_panel(context.bot, update.effective_user.id, explicit=True)
+            uid = update.effective_user.id
+            self.resume_delivery(uid)
+            try:
+                await self.update_panel(context.bot, uid, explicit=True)
+            except Exception:
+                pass  # panel_request recorded a sanitized, operation-specific diagnostic.
 
     async def public_message(self, update, context):
         if (self.h["_release_locked"]()
                 or not update.effective_user or update.effective_chat.type != "private"):
             return
         uid = update.effective_user.id
-        record = self.panels().get(str(uid))
-        is_start = getattr(update.effective_message, "text", "") in ("/start",)
+        text = getattr(update.effective_message, "text", "") or ""
+        parts = text.split(maxsplit=1)
+        is_start = bool(parts and parts[0].split("@")[0] == "/start")
         if uid == self.h.get("TG_BACKUP_CHAT_ID"):
             return
+        self.resume_delivery(uid)
+        record = self.panels().get(str(uid))
         if record and record.get("disabled") and not is_start and not self.always_visible(uid):
-            return
-        if record and record.get("message_id") and record.get("pin_attempted") == "v2" and not is_start:
             return
         async with self.lock:
             try:
-                if await self.update_panel(context.bot, uid, explicit=True):
-                    self.panels()[str(uid)]["pin_attempted"] = "v2"
-                    await self.p.persist(context.bot, wait_remote=False)
+                await self.update_panel(context.bot, uid, explicit=is_start or not record or not record.get("message_id"))
             except Exception as exc:
                 self.h["logger"].warning("public_achievements_display type=%s", type(exc).__name__)
 
@@ -406,25 +496,47 @@ class ProtectionConsole:
         """One reusable text workspace; photo/PDF messages cannot become text."""
         from types import SimpleNamespace
         panel = self.panels().setdefault(str(uid), {"disabled": True})
+        if panel.get("delivery_blocked") or panel.get("retry_at", 0) > time.time():
+            return None
         mid = panel.get("workspace_id")
-        if not mid:
+        async def create():
+            nonlocal mid
             if panel.get("workspace_uncertain"):
                 return None
             panel["workspace_uncertain"] = True
             if not await self.p.persist(bot):
                 panel.pop("workspace_uncertain", None)
                 return None
-            sent = await bot.send_message(chat_id=uid, text="مساحة إدارة الحماية", disable_notification=True)
+            sent = await self.panel_request(bot, uid, "workspace_send", bot.send_message,
+                chat_id=uid, text="مساحة إدارة الحماية", disable_notification=True)
             mid = panel["workspace_id"] = sent.message_id
             panel.pop("workspace_uncertain", None)
             await self.p.persist(bot, wait_remote=False)
+            return mid
+        if not mid and not await create():
+            return None
         async def edit(**kwargs):
-            return await bot.edit_message_text(chat_id=uid, message_id=mid, **kwargs)
+            try:
+                return await self.panel_request(bot, uid, "workspace_edit", bot.edit_message_text,
+                    chat_id=uid, message_id=mid, **kwargs)
+            except Exception as exc:
+                if not self.missing_message(exc):
+                    raise
+                panel.pop("workspace_id", None)
+                await self.p.persist(bot, wait_remote=False)
+                if not await create():
+                    raise
+                proxy.message.message_id = mid
+                self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (uid, mid)
+                return await self.panel_request(bot, uid, "workspace_edit", bot.edit_message_text,
+                    chat_id=uid, message_id=mid, **kwargs)
         async def reply(text, **kwargs):
             return await bot.send_message(chat_id=uid, text=text, **kwargs)
         self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (uid, mid)
-        return SimpleNamespace(from_user=query.from_user, message=SimpleNamespace(chat_id=uid, message_id=mid, reply_text=reply),
-                               edit_message_text=edit, answer=query.answer)
+        proxy = SimpleNamespace(from_user=query.from_user, data=getattr(query, "data", ""),
+            message=SimpleNamespace(chat_id=uid, message_id=mid, reply_text=reply),
+            edit_message_text=edit, answer=query.answer)
+        return proxy
 
     def install(self, app):
         if app.job_queue and not app.job_queue.get_jobs_by_name("ok_security_console"):
@@ -438,10 +550,12 @@ class ProtectionConsole:
                 self.description_at = time.monotonic()
                 counts = self.stats()
                 # Keep this compact: Telegram can collapse the lower lines behind START.
-                footer = "✦ © 2026 جميع الحقوق محفوظة لأبو ثامر الطيب ✦"
+                footer = "✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦"
                 description = (
                     "🛡️ OK | إدارة النشر وحماية المحتوى\n"
-                    f"🌐 مجموعات: {self.network_groups():,}  •  🔎 رصد: {sum(v[0] for v in counts.values()):,}  •  ✅ معالجة: {sum(v[1] for v in counts.values()):,}\n"
+                    "📢 نشر • 🗳️ استطلاعات • 📊 تقارير • 🛡️ حماية\n"
+                    f"🌐 حضور مؤكد: {self.network_groups():,} مجموعة\n"
+                    f"🔎 مرصودة وقيد المراجعة: {sum(v[0] for v in counts.values()):,} • ✅ حذف وتقييد مؤكدان: {sum(v[1] for v in counts.values()):,}\n"
                     "📩 للتحقق: حوّل الرسالة من المجموعة إلى البوت\n"
                     + footer
                 )
@@ -458,14 +572,15 @@ class ProtectionConsole:
                         self.description_value = description
                     except Exception as exc:
                         self.h["logger"].warning("security_description type=%s", type(exc).__name__)
-            if not self.dirty:
-                return
+            # Visit a bounded cohort even without new events: deleted messages
+            # otherwise remain invisible forever. Per-panel checks are throttled.
+            if self.dirty:
+                await self.p.records.archive(context.bot)
             self.dirty = False
-            await self.p.records.archive(context.bot)
             counts = self.stats()
             cohorts = {name: [] for name in ("owners", "central", "private", "public")}
             for value, panel in sorted(self.panels().items()):
-                if panel.get("disabled"): continue
+                if panel.get("disabled") or panel.get("delivery_blocked") or panel.get("retry_at", 0) > time.time(): continue
                 name = "owners" if self.h["_is_bot_owner"](int(value)) else panel.get("audience", "private")
                 cohorts.get(name, cohorts["private"]).append((value, panel))
             # The same worker serves all audiences. Public adoption cannot
@@ -478,7 +593,6 @@ class ProtectionConsole:
                         await self.update_panel(context.bot, int(value), counts=counts)
                     except Exception as exc:
                         self.h["logger"].warning("security_panel_update type=%s", type(exc).__name__)
-                        self.dirty = True
                     await asyncio.sleep(.25)
                 self.update_cursors[name] = start+2 if start+2<len(panels) else 0
                 if self.update_cursors[name]: self.dirty = True
@@ -628,29 +742,58 @@ class ProtectionConsole:
                                 caption="التقرير الأمني الإحصائي — خاص بالنطاق المصرح")
 
     def eligible_retry(self, item):
-        if (item.get("decision") != "violation" or item.get("corrected_decision") == "safe"
-                or not item.get("user_id") or item.get("sender_kind") == "channel"
-                or item.get("status") in ("processing", "action_uncertain") or item.get("pending_operation")
-                or item.get("failure_reason") in ("network_timeout", "TimedOut", "NetworkError", "TimeoutError")):
-            return False
+        return not self.exclusion_reasons(item, "resume")
+
+    def exclusion_reasons(self, item, operation="approve"):
+        """Explain the same conservative guards used by bulk execution."""
+        reasons = []
+        if item.get("cancelled"):
+            reasons.append("الحالة ملغاة")
+        if item.get("pending_operation") or item.get("status") in ("processing", "action_uncertain"):
+            reasons.append("عملية جارية أو نتيجتها غير محسومة")
+        if not item.get("user_id") or item.get("sender_kind") == "channel":
+            reasons.append("لا توجد هوية عضو قابلة للتقييد")
+        if operation == "approve":
+            if item.get("decision") or item.get("corrected_decision"):
+                reasons.append("يوجد قرار سابق؛ استخدم استكمال التنفيذ أو مراجعة التصحيح")
+        else:
+            if item.get("decision") != "violation" or item.get("corrected_decision") == "safe":
+                reasons.append("ليست مخالفة مقررة قابلة للاستكمال")
+            if fully_processed(item):
+                reasons.append("اكتمل الحذف والتقييد")
+        if item.get("failure_reason") in ("network_timeout", "TimedOut", "NetworkError", "TimeoutError"):
+            reasons.append("نتيجة طلب سابق غير محسومة؛ يلزم تحقق يدوي")
         source = self.p.sources.get(f"{item['chat_id']}:{item['message_id']}")
-        return bool(not fully_processed(item) and source and source.get("proof") == item.get("proof")
-                    and source.get("generation") == self.p.generation and self.p.mode(item["chat_id"]) == "ENFORCE")
+        if not source:
+            reasons.append("إثبات المصدر غير متاح في جلسة التشغيل؛ لا تُعاد أهلية الحالة تلقائياً")
+        else:
+            if source.get("proof") != item.get("proof"):
+                reasons.append("بصمة الأصل لا تطابق الحالة")
+            if source.get("generation") != self.p.generation:
+                reasons.append("إثبات المصدر سابق لتغيير إعدادات الحماية")
+            if source.get("user_id") != item.get("user_id"):
+                reasons.append("هوية صاحب المصدر لا تطابق الحالة")
+        if self.p.mode(item["chat_id"]) != "ENFORCE":
+            reasons.append("الحماية الفعلية غير مفعلة؛ الاعتماد الجماعي يتطلب وضع الحماية التلقائية")
+        if not self.p.incident_sample(item):
+            reasons.append("عينة المحتوى غير متاحة")
+        return reasons
 
     def eligible_approval(self, item):
-        source = self.p.sources.get(f"{item['chat_id']}:{item['message_id']}")
-        return bool(not item.get("decision") and not item.get("corrected_decision")
-                    and not item.get("cancelled") and not item.get("pending_operation")
-                    and item.get("user_id") and item.get("sender_kind") != "channel"
-                    and source and source.get("proof") == item.get("proof")
-                    and source.get("generation") == self.p.generation
-                    and source.get("user_id") == item.get("user_id")
-                    and self.p.mode(item["chat_id"]) == "ENFORCE"
-                    and self.p.incident_sample(item))
+        return not self.exclusion_reasons(item, "approve")
 
-    async def batch_plan(self, bot, uid, operation):
+    async def case_exclusions(self, bot, uid, item, operation="approve"):
+        reasons = self.exclusion_reasons(item, operation)
+        capability = "decide" if operation == "approve" else "execute"
+        if not await self.p.authorized(bot, uid, item["chat_id"], group_only=True, capability=capability):
+            reasons.append("لم تتأكد صلاحية صاحب الطلب لهذه المجموعة")
+        return reasons
+
+    async def batch_plan(self, bot, uid, operation, *, diagnostics=None, scope_filter=0, bucket_filter=None):
         from group_protection import incident_pending
         scope = await self.central_scope(bot, uid)
+        if scope_filter:
+            scope = scope & {scope_filter}
         if not scope:
             return [], 0
         state = await self.p.records.report_state(bot, scope)
@@ -659,11 +802,18 @@ class ProtectionConsole:
             for iid, item in state.get("incidents", {}).items():
                 if item["chat_id"] not in scope:
                     continue
+                decided = bool(item.get("decision") or item.get("corrected_decision"))
+                if (bucket_filter == "p" and (decided or not incident_pending(item))
+                        or bucket_filter == "r" and (not decided or not incident_pending(item))
+                        or bucket_filter == "h" and incident_pending(item)):
+                    continue
                 if operation == "approve":
-                    eligible = self.eligible_approval(item) and await self.p.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide")
+                    reasons = await self.case_exclusions(bot, uid, item, operation)
+                    eligible = not reasons
                     consider = incident_pending(item)
                 elif operation == "resume":
-                    eligible = self.eligible_retry(item)
+                    reasons = await self.case_exclusions(bot, uid, item, operation)
+                    eligible = not reasons
                     consider = incident_pending(item)
                 else:
                     from group_protection import incident_pending
@@ -673,6 +823,8 @@ class ProtectionConsole:
                     plan.append((iid, item["proof"]))
                 elif consider:
                     excluded += 1
+                    if diagnostics is not None and operation in ("approve", "resume"):
+                        diagnostics.append({"id": iid, "chat_id": item["chat_id"], "reasons": reasons})
         elif operation == "examples":
             entries = dict(self.p.knowledge()["entries"])
             for ref in self.p.records.metadata():
@@ -696,21 +848,44 @@ class ProtectionConsole:
                 else: excluded += 1
         return plan, excluded
 
-    async def batch_prompt(self, query, bot, uid, operation, page=0):
+    async def batch_prompt(self, query, bot, uid, operation, page=0, bucket="p", scope=0):
         if operation not in BATCH_LABELS or not await self.central_scope(bot, uid):
             return
         generation = self.p.generation
-        plan, excluded = await self.batch_plan(bot, uid, operation)
+        diagnostics = []
+        plan, excluded = await self.batch_plan(bot, uid, operation, diagnostics=diagnostics,
+                                              scope_filter=scope, bucket_filter=bucket)
         if generation != self.p.generation:
             return
         token = secrets.token_hex(6)
         self.confirmations[token] = {"uid": uid, "operation": operation, "plan": plan, "excluded": excluded,
-                                     "page": page, "generation": generation, "expires": time.monotonic()+600}
+                                     "page": page, "bucket": bucket, "scope": scope, "diagnostics": diagnostics,
+                                     "generation": generation, "expires": time.monotonic()+600}
         while len(self.confirmations)>16: self.confirmations.popitem(last=False)
         rows = [[("تأكيد العملية", f"protect:batch:apply:{token}")]] if plan else []
-        rows.append([("رجوع إلى الحالات", f"protect:cases:p:{page}:0")])
+        if diagnostics:
+            rows.append([("أسباب استثناء كل حالة", f"protect:batch:excluded:{token}:0")])
+        rows.append([("رجوع إلى الحالات", f"protect:cases:{bucket}:{page}:{scope}")])
         await self.h["_panel_replace"](query, f"{BATCH_LABELS[operation]}\nمؤهلة عبر جميع الصفحات: {len(plan)}\nمستثناة: {excluded}" + ("\nالتأكيد يعتمد الحالات المؤهلة كمخالفات وينفذ الحذف والتقييد وفق السياسة." if operation == "approve" else ""),
             reply_markup=self.p.markup(rows))
+
+    async def batch_exclusions(self, query, bot, uid, token, page=0):
+        record = self.confirmations.get(token)
+        if not record or record["uid"] != uid or record["expires"] < time.monotonic():
+            return
+        scope = await self.central_scope(bot, uid)
+        items = [item for item in record.get("diagnostics", ()) if item["chat_id"] in scope]
+        page = min(max(0, page), max(0, (len(items)-1)//6))
+        lines = ["أسباب الاستثناء وقت إعداد العملية — لا ينفذ هذا العرض أي إجراء", f"الصفحة {page+1}"]
+        for item in items[page*6:page*6+6]:
+            lines.append(f"الحالة {item['id']}: " + "؛ ".join(item["reasons"]))
+        rows = []
+        if page:
+            rows.append([("السابق", f"protect:batch:excluded:{token}:{page-1}")])
+        if (page+1)*6 < len(items):
+            rows.append([("التالي", f"protect:batch:excluded:{token}:{page+1}")])
+        rows.append([("رجوع إلى الحالات", f"protect:cases:{record['bucket']}:{record['page']}:{record['scope']}")])
+        await self.h["_panel_replace"](query, "\n".join(lines), reply_markup=self.p.markup(rows))
 
     async def batch_apply(self, query, bot, uid, token):
         record = self.confirmations.pop(token, None)
@@ -740,7 +915,7 @@ class ProtectionConsole:
                             await self.p.decide(bot, item, "violation", uid)
                             ok = fully_processed(item)
                         elif operation == "resume":
-                            if not self.eligible_retry(item):
+                            if self.p.generation != rule_generation or await self.case_exclusions(bot, uid, item, "resume"):
                                 excluded += 1
                                 continue
                             item["execution_actor_id"] = uid
@@ -797,4 +972,4 @@ class ProtectionConsole:
             self.p._durable_knowledge_index_key = None
             await self.p.persist(bot)
             await self.h["_panel_replace"](query, f"نتيجة العملية الجماعية\nمكتملة: {completed}\nمتعثرة: {failed}\nمستثناة: {excluded}",
-                reply_markup=self.p.markup([[("رجوع إلى نفس صفحة الحالات", f"protect:cases:p:{record['page']}:0")]]))
+                reply_markup=self.p.markup([[("رجوع إلى نفس صفحة الحالات", f"protect:cases:{record.get('bucket', 'p')}:{record['page']}:{record.get('scope', 0)}")]]))

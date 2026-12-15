@@ -1078,7 +1078,7 @@ def confirmed_context(profile):
 
 
 def context_model_key(category):
-    if category not in {"medical", "financial", "sexual"}:
+    if category not in {"medical", "financial", "sexual", "promotion"}:
         return ""
     return f"builtin_context:{category}:v1"
 

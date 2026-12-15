@@ -6357,7 +6357,7 @@ def _admin_navigation_markup(route, markup, uid):
         rows.append([InlineKeyboardButton("◀️ رجوع", callback_data=parent)])
     # The main admin panel is access-controlled; group moderators must never
     # receive a misleading navigation shortcut to a panel they cannot enter.
-    if uid is not None and _is_bot_owner(uid) and not has_home and "panel:back" not in destinations and route != "panel:back":
+    if uid is not None and (_is_bot_owner(uid) or uid in _ADMIN_PANEL_SESSIONS) and not has_home and "panel:back" not in destinations and route != "panel:back":
         rows.append([InlineKeyboardButton("🏠 الرئيسية", callback_data="panel:back")])
     return InlineKeyboardMarkup(rows)
 
@@ -6388,7 +6388,7 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
         logger.warning("admin_panel_edit_failed error=%s", type(exc).__name__)
         return False
     if uid is not None:
-        _ACTIVE_ADMIN_UI[uid] = current
+        _ACTIVE_ADMIN_UI[uid] = (query.message.chat_id, query.message.message_id)
     return True
 
 

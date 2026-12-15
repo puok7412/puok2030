@@ -51,7 +51,7 @@ AUTO_ARCHIVE_BATCH = 256
 AUTO_ARCHIVE_CACHE_PAGES = 2
 AUTO_ARCHIVE_MAX_BYTES = 2 * 1024 * 1024
 AUTO_ARCHIVE_RETRY_SECONDS = 60
-_AUTO_CATEGORIES = frozenset({"medical", "financial", "sexual"})
+_AUTO_CATEGORIES = frozenset((*adaptive.CATEGORIES, "promotion"))
 MEMBER_REPORT_QUEUE = 24
 MEMBER_REPORT_GLOBAL_PER_MINUTE = 30
 MEMBER_REPORT_USER_PER_HOUR = 5
@@ -400,6 +400,8 @@ def colloquial_review_category(text, profile, reference_enabled):
         and bool(_PRIVATE_CHANNEL.search(cleaned))
     )
     if reference_enabled.get("sexual", True):
+        if semantic_analysis.sexual_review_context(text, profile):
+            return "sexual"
         # Explicit vulgar sexual terms can justify private human review even
         # without an invitation. They never directly justify a punishment.
         if _COLLOQUIAL_SEXUAL_MARKER.search(cleaned):
@@ -642,13 +644,18 @@ def auto_knowledge_match(sample, profile, knowledge, *, correction_only=False):
     if entry:
         category = entry.get("category")
         prior = set(entry.get("profile", {}).get("signals", ()))
+        if entry.get("reuse_policy") == "review_only":
+            if (knowledge.get("reference_enabled", {}).get(category, True)
+                    and (sample.get("visual_hashes") or profile.get("strong"))):
+                return Verdict("suspect", f"automatic learned {category} evidence requires fresh analysis")
+            entry = None
         # A previously corroborated AI decision can include one extracted
         # local signal (e.g. private contact). Exact normalized replay may
         # reuse that evidence, but never a new or merely similar message.
         stable = len(signals - {"cars", "legitimate", "warning", "question"}) >= 2
-        if entry.get("reason") == "free_ai_sexual_corroborated" and category == "sexual":
+        if entry and entry.get("reason") == "free_ai_sexual_corroborated" and category == "sexual":
             stable = stable or bool(signals & {"contact", "link", "request"})
-        if (category in _AUTO_CATEGORIES
+        if (entry and category in _AUTO_CATEGORIES
                 and knowledge.get("reference_enabled", {}).get(category, True)
                 and signals == prior and stable
                 and not (signals & {"warning", "question"})
@@ -657,8 +664,6 @@ def auto_knowledge_match(sample, profile, knowledge, *, correction_only=False):
                            adaptive.context_model_key(category), key)
     # Similar examples may guide the next local/remote examination, never make
     # an automatic sanction on similarity alone. Numbers/layout may vary.
-    if len(signals) < 3 or not signals & {"contact", "link", "request"}:
-        return None
     template = learning_template_fingerprint(sample)
     tokens = set(profile.get("tokens", ()))
     for previous in tuple(entries.values()):
@@ -668,6 +673,13 @@ def auto_knowledge_match(sample, profile, knowledge, *, correction_only=False):
                 or not knowledge.get("reference_enabled", {}).get(category, True)):
             continue
         former = previous.get("profile", {})
+        visuals = previous.get("visual_hashes", ())
+        if (sample.get("visual_hashes") and visuals and category == "sexual"
+                and any(media_analysis.visual_distance(left, right) <= 6
+                        for left in sample["visual_hashes"] for right in visuals)):
+            return Verdict("suspect", "automatic learned visual resemblance; fresh analysis required")
+        if len(signals) < 3 or not signals & {"contact", "link", "request"}:
+            continue
         overlap = signals & set(former.get("signals", ())) - {"cars", "legitimate", "warning", "question"}
         if (len(overlap) >= 3 and signals & {"contact", "link", "request"}
                 and ((template and template == previous.get("template_fingerprint"))
@@ -1648,35 +1660,33 @@ class GroupProtection:
         return entry.get("enabled") is True
 
     def learn_automatic(self, incident, verdict, sample):
-        """Capture independently confirmed content AFTER Telegram acknowledges deletion.
+        """Capture confirmed execution in the existing acquired-knowledge store.
 
         Store bounded normalized fingerprints and context, not raw media; existing
         human knowledge and sanctions are untouched. A failed save never enables
         a newly acquired rule. Replays cannot create more learned rules.
         """
+        from protection_console import fully_processed
         if not (verdict and verdict.level == "confirmed" and sample
-                and not incident.get("actor_id") and not incident.get("behavioral_policy")
+                and not incident.get("actor_id")
                 and not incident.get("cross_group_child")
                 and not incident.get("corrected_decision") and not incident.get("cancelled")
                 and self.execution_enabled(incident, incident.get("claim_generation"))
-                and incident.get("results", {}).get("delete") is True
-                and not incident.get("delete_confirmed_absent")):
+                and fully_processed(incident)):
             return None
-        if verdict.learning_id:
-            incident["knowledge_id"] = verdict.learning_id
-            incident["automatic_learning"] = "reused"
-            self.auto_archive_touch(verdict.learning_id)
-            return None
-        category = next((c for c in _AUTO_CATEGORIES if verdict.model == adaptive.context_model_key(c)), None)
-        if not category:
-            return None
+        category = next((c for c in _AUTO_CATEGORIES if adaptive.context_model_key(c)
+                         and verdict.model == adaptive.context_model_key(c)), None)
+        category = category or incident.get("category", "unsolicited")
+        if category not in _AUTO_CATEGORIES:
+            category = "unsolicited"
         reason = verdict.reason
-        if reason not in {category, "corroborated colloquial sexual solicitation", "free_ai_sexual_corroborated",
-                          "explicit directed sexual abuse",
-                          f"corroborated built-in {category} solicitation", f"corroborated semantic {category} solicitation"}:
-            return None  # Never treat a previously learned/flood rule as independent evidence.
+        independent = (not incident.get("behavioral_policy") and category in ("medical", "financial", "sexual", "promotion")
+                       and reason in {category, "corroborated colloquial sexual solicitation", "free_ai_sexual_corroborated",
+                                      "explicit directed sexual abuse", f"corroborated built-in {category} solicitation",
+                                      f"corroborated semantic {category} solicitation"})
         text = sample.get("analysis_text") or sample.get("text", "")
-        if not text or len(text.strip()) < 12 or semantic_analysis.free_child_safety_hold(text):
+        if (not text and not sample.get("visual_hashes") and not sample.get("attachments")
+                or semantic_analysis.free_child_safety_hold(text)):
             return None
         profile = adaptive.features(text)
         if profile.get("protected") or set(profile.get("signals", ())) & {"warning", "question"}:
@@ -1687,12 +1697,23 @@ class GroupProtection:
         key = auto_knowledge_key(sample)
         if not key:
             return None
+        def observe(entry):
+            evidence = entry.setdefault("evidence", [])
+            if not any(row.get("incident_id") == incident["id"] for row in evidence):
+                evidence.append({"incident_id": incident["id"], "chat_id": incident["chat_id"],
+                    "at": time.time(), "reason": reason[:160],
+                    "results": {name: incident["results"].get(name) for name in ("delete", "restrict")},
+                    "signals": list(profile.get("signals", ()))[:32],
+                    "scores": dict(list(sample.get("free_ai_scores", {}).items())[:8])})
+                del evidence[:-5]
+                store["revision"] += 1
         entries = store.setdefault("auto_entries", {})
         if key in entries:
             entry = entries[key]
             if entry.get("enabled") and not entry.get("corrected_safe"):
                 incident["knowledge_id"] = key
                 incident["automatic_learning"] = "reused"
+                observe(entry)
             return None
         # A moderator's explicit safe decision for this exact sample prevails.
         exact = sample.get("exact_fingerprint")
@@ -1717,7 +1738,12 @@ class GroupProtection:
             "model": verdict.model, "reason": reason, "history": [],
             "excerpt": semantic_analysis.free_moderation_input(text)[:400],
             "corrected_safe": False,
+            # A successful visual/behavioral/derived decision informs future
+            # analysis immediately, but never becomes a blanket punitive rule.
+            "reuse_policy": "corroborated_exact" if independent else "review_only",
+            "visual_hashes": list(sample.get("visual_hashes", ()))[:3],
         }
+        observe(entries[key])
         store["revision"] += 1
         incident["knowledge_id"] = key
         incident["automatic_learning"] = "stored_checkpoint_requested"
@@ -3916,6 +3942,7 @@ class GroupProtection:
                 self.arm_notice(cid)
 
     async def notify_job(self, context):
+        from protection_console import fully_processed
         cid = context.job.data["chat_id"]
         lock = self.notice_group_locks.setdefault(cid, asyncio.Lock())
         if lock.locked() or self.mode(cid) == "OFF":
@@ -3998,6 +4025,10 @@ class GroupProtection:
                     if not incident:
                         event["notice_attempts"][str(uid)] = "source_unavailable"
                         continue
+                    if event.get("notice_closed") or fully_processed(incident):
+                        event["notice_closed"] = True
+                        event["notice_attempts"][str(uid)] = "cancelled"
+                        continue
 
                     async def send(**kwargs):
                         if self.mode(cid) == "OFF" or not await self.authorized(
@@ -4005,11 +4036,14 @@ class GroupProtection:
                         ):
                             return None
                         if self.mode(cid) == "OFF" or (
+                            fully_processed(incident)
+                            or event.get("notice_closed")
+                            or
                             incident.get("decision")
                             and (
                                 incident.get("actor_id")
                                 or incident.get("status")
-                                in ("restricted_deleted", "safe_no_action")
+                                in ("restricted_deleted", "deleted_existing_restriction", "safe_no_action")
                             )
                         ):
                             return None
@@ -4527,13 +4561,17 @@ class GroupProtection:
     def free_ai_success(self, cid, mid, modality, status, flagged):
         now = time.monotonic()
         review_signal = bool(flagged)
+        sexual_score = None
         if isinstance(flagged, dict):
+            review_signal = any(not key.startswith("_") for key in flagged)
+            sexual_score = flagged.get("_scores", {}).get("sexual", flagged.get("sexual"))
             flagged = flagged.get("_provider_flagged", bool(flagged) and not flagged.get("_review_only"))
         # First successful live request is visible even if the input is clean;
         # subsequent clean calls are sampled. Flagged results remain visible.
         if review_signal or (status == "ok" and now - self.free_ai_last_success.get(modality, float("-inf")) >= 30):
             self.free_ai_last_success[modality] = now
-            self.trace("free_ai", cid, mid, modality=modality, result=status, flagged=bool(flagged), review_signal=review_signal)
+            self.trace("free_ai", cid, mid, modality=modality, result=status, flagged=bool(flagged),
+                       review_signal=review_signal, sexual_score=sexual_score)
 
     async def apply_visual_moderation(self, bot, cid, uid, mid, sample, generation, received, jpeg):
         if not self.current_proof(cid, mid, sample, generation) or time.monotonic() - received > 90:
@@ -4997,7 +5035,7 @@ class GroupProtection:
                 behavioral = bool(incident.get("behavioral_policy"))
                 builtin_context = verdict.model in {
                     adaptive.context_model_key(category)
-                    for category in ("medical", "financial", "sexual")
+                    for category in ("medical", "financial", "sexual", "promotion")
                 }
                 source = self.sources.get(f"{cid}:{mid}")
                 if (
@@ -5335,6 +5373,7 @@ class GroupProtection:
         rows = [
             [("إدارة حماية المجموعات", "protect:groups:0")],
             [("المخالفات بانتظار القرار", "protect:cases:p:0:0")],
+            [("بانتظار استكمال التنفيذ", "protect:cases:r:0:0")],
             [("المخالفات المعالجة", "protect:cases:h:0:0")],
             [("الحسابات المقيدة ورفع القيود", "protect:restricted:0")],
             [("التقارير والإحصائيات", "protect:reporthub")],
@@ -5342,11 +5381,20 @@ class GroupProtection:
             [("إعدادات الحماية المركزية", "protect:settingshub")],
         ]
         if not owner:
-            rows = [rows[index] for index in (0, 2, 3, 4)]
+            rows = [rows[index] for index in (0, 3, 4, 5)]
         return self.markup(rows)
 
     async def scoped_groups(self, bot, uid):
-        return sorted(await self.console.allowed(bot, uid, "details") | await self.console.allowed(bot, uid, "execute"))
+        return sorted(await self.console.allowed(bot, uid, "details") | await self.console.allowed(bot, uid, "execute")
+                      | await self.pending_scope(bot, uid, "decide"))
+
+    async def pending_scope(self, bot, uid, capability="decide"):
+        """Expose existing decision/execution grants, retaining live role checks."""
+        scope = set(await self.console.central_scope(bot, uid))
+        for cid in await self.console.allowed(bot, uid, capability) - scope:
+            if await self.authorized(bot, uid, cid, group_only=True, capability=capability):
+                scope.add(cid)
+        return scope
 
     async def navigation(self, bot, uid):
         if await self.central(bot, uid):
@@ -5354,6 +5402,9 @@ class GroupProtection:
         rows = []
         if await self.console.allowed(bot, uid, "execute"):
             rows += [[("إدارة حماية المجموعات", "protect:groups:0")], [("الحسابات المقيدة ورفع القيود", "protect:restricted:0")]]
+            rows.append([("بانتظار استكمال التنفيذ", "protect:cases:r:0:0")])
+        if await self.pending_scope(bot, uid, "decide"):
+            rows.append([("المخالفات بانتظار القرار", "protect:cases:p:0:0")])
         if await self.console.allowed(bot, uid, "details"):
             rows += [[("المخالفات المعالجة", "protect:cases:h:0:0")], [("التقارير والإحصائيات", "protect:reporthub")]]
         if await self.console.allowed(bot, uid, "live"):
@@ -5361,11 +5412,19 @@ class GroupProtection:
         return self.markup(rows)
 
     async def cases_page(self, query, bot, uid, bucket, page, scope=0, notice=""):
-        allowed = await self.console.central_scope(bot, uid) if bucket == "p" else await self.console.allowed(bot, uid, "details")
+        allowed = await self.pending_scope(bot, uid, "execute" if bucket == "r" else "decide") if bucket in ("p", "r") else await self.console.allowed(bot, uid, "details")
         if not allowed:
+            await query.answer("لم تتأكد صلاحية الاعتماد أو التنفيذ المطلوبة لهذه الحالات", show_alert=True)
             return
-        summaries = [row for row in self.records.summaries() if row[1] in allowed and (not scope or row[1] == scope) and bool(row[6]) == (bucket == "p")]
+        summaries = [row for row in self.records.summaries() if row[1] in allowed and (not scope or row[1] == scope) and bool(row[6]) == (bucket in ("p", "r"))]
         summaries.sort(key=lambda row: (row[2], row[0]), reverse=True)
+        if bucket in ("p", "r"):
+            filtered = []
+            for row in summaries:
+                item = await self.records.incident(bot, row[0], activate=False)
+                if item and bool(item.get("decision") or item.get("corrected_decision")) == (bucket == "r"):
+                    filtered.append(row)
+            summaries = filtered
         records = summaries
         page = min(max(0, page), max(0, (len(records)-1)//8))
         rows = []
@@ -5385,17 +5444,19 @@ class GroupProtection:
         if nav:
             rows.append(nav)
         if await self.central(bot, uid):
-            operations = ("approve", "resume", "close") if bucket == "p" else ("close",)
+            operations = ("approve", "resume", "close") if bucket in ("p", "r") else ("close",)
             for operation in operations:
                 from protection_console import BATCH_LABELS
-                rows.append([(BATCH_LABELS[operation], f"protect:batch:prompt:{operation}:{page}")])
+                rows.append([(BATCH_LABELS[operation], f"protect:batch:prompt:{operation}:{page}:{bucket}:{scope}")])
+            rows.append([("بانتظار القرار", f"protect:cases:p:0:{scope}"),
+                         ("استكمال التنفيذ", f"protect:cases:r:0:{scope}")])
         rows.append([("رجوع إلى الحماية", "protect:home")])
-        title = "المخالفات بانتظار القرار واستكمال التنفيذ" if bucket == "p" else "سجل المخالفات المعالجة"
+        title = "المخالفات بانتظار القرار" if bucket == "p" else "بانتظار استكمال التنفيذ أو مراجعة رفع القيد" if bucket == "r" else "سجل المخالفات المعالجة"
         await self.h["_panel_replace"](query, f"{title}: {len(records)}\nالصفحة {page+1}\n{notice}", reply_markup=self.markup(rows))
 
     async def case_page(self, query, bot, uid, iid, bucket, page, scope=0):
         item = await self.records.incident(bot, iid)
-        allowed = await self.console.central_scope(bot, uid) if item and incident_pending(item) else await self.console.allowed(bot, uid, "details")
+        allowed = await self.pending_scope(bot, uid, "execute" if item.get("decision") or item.get("corrected_decision") else "decide") if item and incident_pending(item) else await self.console.allowed(bot, uid, "details")
         if not item or item["chat_id"] not in allowed:
             return
         text, _ = self.review_message([iid])
@@ -5413,22 +5474,27 @@ class GroupProtection:
                 rows.append([("اعتماد المخالفة", f"protect:ca:{iid}:v:{token}"), ("محتوى سليم", f"protect:ca:{iid}:s:{token}")])
             elif item.get("decision") == "violation" and item.get("corrected_decision") != "safe":
                 rows.append([("تصحيح إلى سليمة ورفع أثر القرار", f"protect:ca:{iid}:s:{token}")])
-            record = (self.state() or {}).get("restrictions", {}).get(f"{item['chat_id']}:{item['user_id']}")
-            if can_execute and record and record.get("status") != "restored":
-                rows.append([("رفع القيد", f"protect:ca:{iid}:u:{token}")])
+        record = (self.state() or {}).get("restrictions", {}).get(f"{item['chat_id']}:{item['user_id']}")
+        if can_execute and self.mode(item["chat_id"]) != "OFF" and record and record.get("status") != "restored":
+            rows.append([("رفع القيد", f"protect:ca:{iid}:u:{token}")])
         if incident_pending(item) and item.get("corrected_decision") == "safe":
             text += "\nالرسالة سليمة؛ تحقق من القيود المتبقية وقرارات المجموعة قبل رفعها."
         elif incident_pending(item) and item.get("decision"):
             text += "\nالتنفيذ غير مكتمل."
             if can_execute and self.console.eligible_retry(item):
                 rows.append([("استكمال الإجراء", f"protect:ca:{iid}:r:{token}")])
+        if incident_pending(item):
+            operation = "resume" if item.get("decision") or item.get("corrected_decision") else "approve"
+            reasons = await self.console.case_exclusions(bot, uid, item, operation)
+            text += "\n\n" + ("أسباب الاستثناء من العملية الجماعية:\n" + "\n".join("• " + html.escape(reason) for reason in reasons)
+                                 if reasons else "مؤهلة مبدئياً للعملية الجماعية؛ يعاد التحقق عند التأكيد.")
         rows.append([("رجوع إلى نفس الصفحة", f"protect:cases:{bucket}:{page}:{scope}")])
         await self.h["_panel_replace"](query, text, reply_markup=self.markup(rows), parse_mode="HTML")
 
     async def dashboard_callback(self, query, context, uid, data):
         action, bot = data[1], context.bot
         if action == "cases":
-            if data[2] in ("p", "h"):
+            if data[2] in ("p", "r", "h"):
                 await self.cases_page(query, bot, uid, data[2], int(data[3]), int(data[4]))
         elif action == "case":
             await self.case_page(query, bot, uid, data[2], data[3], int(data[4]), int(data[5]))
@@ -5791,7 +5857,7 @@ class GroupProtection:
                 await self.console.open(update, context)
             return
         if data[1] == "cases" and query.message.message_id == panel.get("message_id"):
-            allowed = await self.console.central_scope(context.bot, uid) if data[2] == "p" else await self.console.allowed(context.bot, uid, "details")
+            allowed = await self.pending_scope(context.bot, uid, "execute" if data[2] == "r" else "decide") if data[2] in ("p", "r") else await self.console.allowed(context.bot, uid, "details")
             if not allowed:
                 await query.answer("انتهت صلاحية الوصول", show_alert=True)
                 await self.console.remove_panel(context.bot, uid)
@@ -5863,7 +5929,10 @@ class GroupProtection:
             return
         if action == "batch":
             if data[2] == "prompt":
-                await self.console.batch_prompt(query, context.bot, uid, data[3], int(data[4]) if len(data)>4 else 0)
+                await self.console.batch_prompt(query, context.bot, uid, data[3], int(data[4]) if len(data)>4 else 0,
+                    data[5] if len(data)>5 and data[5] in ("p", "r", "h") else "p", int(data[6]) if len(data)>6 else 0)
+            elif data[2] == "excluded":
+                await self.console.batch_exclusions(query, context.bot, uid, data[3], int(data[4]))
             elif data[2] == "apply":
                 self.h["_background_task"](self.console.batch_apply(query, context.bot, uid, data[3]), service=True)
             return
@@ -5878,7 +5947,7 @@ class GroupProtection:
             item = await self.records.incident(context.bot, data[iid_position[action]])
             if not item:
                 return
-            allowed = await self.console.central_scope(context.bot, uid) if incident_pending(item) else await self.console.allowed(context.bot, uid, "details")
+            allowed = await self.pending_scope(context.bot, uid, "execute" if item.get("decision") or item.get("corrected_decision") else "decide") if incident_pending(item) else await self.console.allowed(context.bot, uid, "details")
             if item["chat_id"] not in allowed:
                 return
         if action in ("groups", "cases", "case", "ca", "restricted", "reporthub", "settingshub"):
@@ -5917,6 +5986,13 @@ class GroupProtection:
             "central_cross_confirm", "central_cross_apply",
         ):
             if not self.h["_is_bot_owner"](uid):
+                if action == "central" and central:
+                    await self.h["_panel_replace"](query,
+                        "التحكم الجماعي بالحماية\nعمليات التعميم والإيقاف والاستثناء مقصورة على مالك البوت وفق الصلاحيات الحالية.\n"
+                        "يمكنك متابعة الحالات والتقارير ضمن نطاق تفويضك.",
+                        reply_markup=self.markup([[("رجوع إلى الحماية", "protect:home")],
+                                                 [("التقارير والإحصائيات", "protect:reporthub")]]))
+                    return
                 await query.answer("\u063a\u064a\u0631 \u0645\u0635\u0631\u062d \u0644\u0643", show_alert=True)
                 return
             if action in ("central", "central_groups", "central_status"):
@@ -6174,12 +6250,7 @@ class GroupProtection:
             return
         if action == "home":
             owner = self.h["_is_bot_owner"](uid)
-            allowed = [
-                cid
-                for cid, chat in list(self.h["known_chats"].items())
-                if chat.get("type") in ("group", "supergroup")
-                and await self.authorized(context.bot, uid, cid)
-            ]
+            allowed = await self.scoped_groups(context.bot, uid)
             if owner:
                 allowed = [
                     cid
@@ -6391,9 +6462,9 @@ class GroupProtection:
                 "الحماية نشطة: تنفيذ صامت للمطابقة المؤكدة ومراجعة بقية الحالات.\n"
                 "رد على الأصل بـ /x: حذف الأصل ورد المشرف وتقييد الإرسال وحفظ التعلم؛ النجاح في السجل فقط.\n"
                 "التحويل بالخاص خارج جلسة النشر يتطلب مصدرًا موثوقًا؛ إن تعذر الربط استخدم /x.\n"
-                "الإيقاف الفوري يمنع الإجراءات الجديدة ولا يرفع القيود السابقة. بعد التشغيل يلزم إعادة تفعيل التنفيذ التلقائي يدويًا.\n"
+                "الإيقاف الفوري يمنع الإجراءات الجديدة ولا يرفع القيود السابقة. عند بدء التشغيل يستعاد التفعيل المحفوظ بعد التحقق من الصلاحيات والاستثناءات.\n"
                 "البطاقات خاصة بمشرفي المجموعة؛ أول قرار يغلقها. زر حسنا يغلق نسختك فقط.\n"
-                "التحليل محلي بمؤشرات سياقية؛ ليس فهمًا لغويًا شاملاً، ولا قراءة لمحتوى الصور أو فتحًا للروابط.\n"
+                "التحليل يستخدم مؤشرات سياقية وقراءة النصوص في الوسائط، وفحص الصور الجديدة عند تفعيل خدمة التحليل. الإيحاء والتشابه قد يطلبان مراجعة؛ لا تُفتح الروابط.\n"
                 "الحفظ المحلي ليس تأكيدًا للحفظ البعيد؛ راجع سجل النسخ الخاصة.",
                 reply_markup=self.markup([[("↩️ رجوع إلى إعدادات المجموعة", f"protect:group:{cid}")]]),
             )
@@ -6551,6 +6622,10 @@ class GroupProtection:
             rows.append([("حذف رسائل النظام: " + ("مفعّل" if self.cleanup_enabled(cid) else "متوقف"), f"protect:cleanup:{cid}")])
             if central:
                 rows.append([("الحذف الجماعي في هذه المجموعة: " + ("مسموح" if group.get("cross_group_cleanup") else "مستثناة"), f"protect:cross_group:{cid}")])
+                rows.append([("قياسات أداء الحماية", f"protect:metrics:{cid}")])
+                if self.mode(cid) == "MONITOR":
+                    rows.append([("تأكيد مراجعة وضع المراقبة", f"protect:review:{cid}")])
+            rows.append([("شرح إعدادات الحماية", f"protect:help:{cid}")])
             rows.append([("↩️ رجوع إلى المجموعة", f"protect:group:{cid}")])
             title = f"إعدادات {self.group_title(cid)}"
         else:

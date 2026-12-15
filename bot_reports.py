@@ -110,10 +110,12 @@ class BotReports:
         )
         if not public_allowed and not allowed:
             return
-        await update.effective_message.reply_text(
+        sent = await update.effective_message.reply_text(
             "التقارير والإحصائيات — تقارير الحماية خاصة فقط.",
             reply_markup=self.home(central, bool(public_allowed), bool(allowed)),
         )
+        self.h.setdefault("_ACTIVE_ADMIN_UI", {})[update.effective_user.id] = (
+            update.effective_chat.id, sent.message_id)
 
     def home(self, central, has_public=True, has_admin=True):
         rows = []
