@@ -2998,6 +2998,8 @@ def build_next_hint(sess: Session, saved_type: str) -> str:
 async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if _release_locked():
         return
+    if await protection.console.input(update, context):
+        return
     if await protection.private_input(update, context):
         return
     if await _admin_access_input(update, context):
@@ -5852,9 +5854,10 @@ async def auto_register_chat(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # --- لوحات فرعية ---
 
 
-def permissions_root_keyboard() -> InlineKeyboardMarkup:
+def permissions_root_keyboard(user_id=None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
+            *([[InlineKeyboardButton("مشاهدة لوحة الأداء الأمني الحية", callback_data="protect:access:list:0")]] if _is_bot_owner(user_id) else []),
             [
                 InlineKeyboardButton(
                     "👑 الملاك العامون", callback_data="perm:list:owners:0"
@@ -6390,7 +6393,7 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
     context.user_data.pop("permission_search_pending", None)
     if data == "perm:search_cancel":
         await _panel_replace(
-            query, "🛡️ إدارة الأذونات", reply_markup=permissions_root_keyboard()
+            query, "🛡️ إدارة الأذونات", reply_markup=permissions_root_keyboard(query.from_user.id)
         )
         return
     if data.startswith("perm:list:"):
@@ -6415,7 +6418,7 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
             await _panel_replace(
                 query,
                 "أعد فتح البحث لإدخال اسم أو معرّف.",
-                reply_markup=permissions_root_keyboard(),
+                reply_markup=permissions_root_keyboard(query.from_user.id),
             )
             return
         await _panel_replace(query, caption, reply_markup=keyboard)
@@ -7233,7 +7236,7 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
             await _panel_replace(
                 query,
                 "🛡️ إدارة الأذونات\nاختر الفئة. لا تظهر سجلات الناخبين أو المستخدمون العاديون في قوائم الإدارة.",
-                reply_markup=permissions_root_keyboard(),
+                reply_markup=permissions_root_keyboard(query.from_user.id),
             )
         except Exception:
             pass
@@ -7623,7 +7626,8 @@ def _admin_access_keyboard(page=0):
                 InlineKeyboardButton(
                     "سحب: " + _permissions_user_label(uid, names),
                     callback_data=f"panel:access:revoke:{uid}",
-                )
+                ),
+                InlineKeyboardButton("نطاق الحماية", callback_data=f"protect:access:user:{uid}:0")
             ]
         )
     navigation = []
@@ -7679,6 +7683,7 @@ async def _admin_access_input(update, context):
     updated = copy.deepcopy(_admin_delegates())
     updated[str(target)] = {
         "active": True,
+        "protection_central": False,
         "revision": secrets.token_hex(12),
         "granted_by": uid,
         "granted_at": time.time(),
@@ -7724,6 +7729,7 @@ async def _handle_admin_access(query, context, data):
         updated[str(target)]["revoked_at"] = time.time()
         # Invalidate old callbacks/input immediately, before checkpoint waits.
         _ADMIN_PANEL_SESSIONS.pop(target, None)
+        await protection.console.remove_panel(context.bot, target, workspace=True)
         panel_state.pop(target, None)
         if not await _commit_admin_change(
             context,
@@ -8781,6 +8787,8 @@ def register_handlers():
     application.add_handler(CommandHandler("panel", cmd_panel))
     application.add_handler(CommandHandler("ping", cmd_ping))
     application.add_handler(CommandHandler("protection", protection.menu))
+    application.add_handler(CommandHandler("security", protection.console.open))
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE, protection.console.public_message, block=False), group=-6)
     application.add_handler(CommandHandler("reports", reports.menu))
     application.add_handler(CommandHandler("x", protection.spam_command))
     application.add_handler(CommandHandler("spam", protection.spam_command))
@@ -9111,6 +9119,7 @@ async def _startup():
         if application.job_queue:
             try:
                 daily_reports.install(application)
+                protection.console.install(application)
             except Exception as exc:
                 logger.warning("daily_protection_schedule_failed type=%s", type(exc).__name__)
         _background_task(_auto_setup_and_warmup(), service=True)

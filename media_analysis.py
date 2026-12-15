@@ -23,6 +23,7 @@ MAX_VIDEO_SECONDS = 180
 OCR_TIMEOUT_SECONDS = 4
 MODERATION_IMAGE_MAX_SIDE = 768
 MODERATION_IMAGE_MAX_BYTES = 512 * 1024
+_DCT_COS = tuple(tuple(math.cos((2*x+1)*u*math.pi/64) for x in range(32)) for u in range(8))
 
 
 def configure_tesseract() -> bool:
@@ -91,17 +92,14 @@ def _dct_phash(image: Any) -> str:
     small = ImageOps.grayscale(image).resize((32, 32), Image.Resampling.LANCZOS)
     pixels = list(small.get_flattened_data() if hasattr(small, "get_flattened_data") else small.getdata())
     rows = [pixels[y * 32 : (y + 1) * 32] for y in range(32)]
+    horizontal = [[sum(row[x] * _DCT_COS[u][x] for x in range(32))
+                   for row in rows] for u in range(8)]
     coeffs = []
     for u in range(8):
         cu = 1 / math.sqrt(2) if u == 0 else 1
         for v in range(8):
             cv = 1 / math.sqrt(2) if v == 0 else 1
-            total = 0.0
-            for y in range(32):
-                cy = math.cos((2 * y + 1) * v * math.pi / 64)
-                row = rows[y]
-                for x in range(32):
-                    total += row[x] * math.cos((2 * x + 1) * u * math.pi / 64) * cy
+            total = sum(horizontal[u][y] * _DCT_COS[v][y] for y in range(32))
             coeffs.append(0.25 * cu * cv * total)
     median = sorted(coeffs[1:])[len(coeffs[1:]) // 2]
     value = 0
@@ -222,7 +220,7 @@ def prepare_moderation_jpeg(data: bytes) -> bytes:
         return b""
 
 
-def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "") -> dict[str, Any]:
+def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "", *, include_visual=False) -> dict[str, Any]:
     started = time.perf_counter()
     result: dict[str, Any] = {"status": "unavailable", "ocr_text": "", "visual_hashes": [], "frames": 0, "elapsed_ms": 0.0}
     try:
@@ -236,7 +234,7 @@ def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "") -> dict
         if not frames:
             result["status"] = "decoder_unavailable_or_invalid"
             return result
-        hashes, texts = [], []
+        hashes, texts, visual_inputs = [], [], []
         for frame in frames[:MAX_FRAMES]:
             try:
                 hashes.append(_dct_phash(frame))
@@ -245,7 +243,19 @@ def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "") -> dict
             text = _ocr(frame)
             if text.strip():
                 texts.append(text.strip())
+            if include_visual:
+                from PIL import Image
+                clean = Image.new("RGB", frame.size)
+                clean.paste(frame.convert("RGB"))
+                clean.thumbnail((MODERATION_IMAGE_MAX_SIDE, MODERATION_IMAGE_MAX_SIDE))
+                buffer = io.BytesIO()
+                clean.save(buffer, format="JPEG", quality=78, optimize=True)
+                encoded = buffer.getvalue()
+                if len(encoded)<=MODERATION_IMAGE_MAX_BYTES:
+                    visual_inputs.append(encoded)
         result.update(status="analyzed", ocr_text="\n".join(texts)[:8192], visual_hashes=hashes, frames=len(frames[:MAX_FRAMES]))
+        if visual_inputs:
+            result["moderation_images"] = visual_inputs
         return result
     except Exception:
         result["status"] = "analysis_failed_open"

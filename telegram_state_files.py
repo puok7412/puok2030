@@ -21,7 +21,7 @@ ADMIN_BUCKETS = {
     "panel_state",
     "campaign_access",
 }
-ADMIN_SETTINGS = {"group_protection", "admin_access_delegates"}
+ADMIN_SETTINGS = {"group_protection", "admin_access_delegates", "protection_access", "security_live_panels", "ok_daily_protection_reports"}
 
 
 def encode(value):

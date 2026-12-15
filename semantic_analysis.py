@@ -354,15 +354,24 @@ def parse_free_moderation(payload, *, image_only=False):
         if image_only and (not isinstance(applied, dict) or "image" not in applied.get("sexual", ())):
             return None
         for key in (("sexual",) if image_only else _FREE_CATEGORIES):
-            if categories.get(key) is not True:
+            if key not in categories:
                 continue
             score = scores.get(key)
-            if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or not 0 <= score <= 1:
+            if (type(categories[key]) is not bool or isinstance(score, bool)
+                    or not isinstance(score, (int, float)) or not math.isfinite(score) or not 0 <= score <= 1):
                 return None
-            out[key] = float(score)
+            # Provider thresholds are not group policy thresholds. Scores below
+            # a provider flag can request review, never authorize a sanction.
+            review_threshold = (.25 if image_only else .45) if key == "sexual" else .55
+            if categories[key] or score >= review_threshold:
+                out[key] = float(score)
+                if not categories[key]:
+                    out["_review_only"] = True
         # Require an actual provider result, including a valid sexual flag.
         if type(categories.get("sexual")) is not bool:
             return None
+        if out:
+            out["_provider_flagged"] = any(value is True for value in categories.values())
         return out
     except (KeyError, TypeError, IndexError):
         return None
@@ -391,7 +400,7 @@ def free_moderation_overlay(flags, text, profile, reference_enabled):
                   ("تحذير","احذر","انتبه","بلاغ","تبليغ","تحرش","ضحايا","هل هذا","كيف امنع","مثال على","warning","report abuse"))
     if reference_enabled.get("sexual", True) and "sexual" in flags:
         corroborated = ((contact or invite) and (sexual_cue or offer_cue))
-        if (flags["sexual"] >= .90 and corroborated and not warning
+        if (not flags.get("_review_only") and flags["sexual"] >= .90 and corroborated and not warning
                 and not ("cars" in signals and not sexual_cue)
                 and "sexual/minors" not in flags):
             return ("confirmed", "sexual", "free_ai_sexual_corroborated")
@@ -415,7 +424,7 @@ def free_visual_overlay(flags, text, profile, reference_enabled):
             or "sexual" not in flags or free_visual_child_hold(text)):
         return None
     # Image-only scores are independent of caption/OCR context.
-    if not profile.get("protected") and flags["sexual"] >= .95:
+    if not flags.get("_review_only") and not profile.get("protected") and flags["sexual"] >= .95:
         context = free_moderation_overlay(flags, text, profile, reference_enabled)
         if context and context[0] == "confirmed":
             return ("confirmed", "sexual", "free_ai_visual_sexual_corroborated")
@@ -482,7 +491,7 @@ class FreeModeration:
             self.cache.move_to_end(key)
             return "cached", dict(cached[1])
         if key in self.pending:
-            return await self.pending[key]
+            return await asyncio.shield(self.pending[key])
         if now < self.cooldown_until or (image_only and now < self.image_cooldown_until):
             setattr(self, "last_image_status" if image_only else "last_status", "cooldown")
             return "cooldown", {}
@@ -505,7 +514,7 @@ class FreeModeration:
         task = asyncio.create_task(self._request(content, image_only=True) if image_only else self._request(content))
         self.pending[key] = task
         try:
-            status, flags = await task
+            status, flags = await asyncio.shield(task)
             if status == "ok":
                 self.cache[key] = (time.monotonic(), dict(flags))
                 self.cache.move_to_end(key)

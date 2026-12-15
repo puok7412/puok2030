@@ -1,28 +1,12 @@
 """Read-only projections and private report controls; never a backup/publish engine."""
 
 import asyncio
-import csv
 import html
 import io
-import json
 import secrets
 import time
 
 import poll_options
-
-
-def csv_bytes(rows):
-    stream = io.StringIO(newline="")
-    writer = csv.writer(stream)
-    for row in rows:
-        values = []
-        for value in row:
-            text = str(value if value is not None else "")
-            if text.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
-                text = "'" + text
-            values.append(text)
-        writer.writerow(values)
-    return stream.getvalue().encode("utf-8-sig")
 
 
 def pdf_bytes(lines):
@@ -74,13 +58,10 @@ class BotReports:
         )
 
     async def scope(self, bot, uid):
+        # Publishing authority keeps its existing role/session semantics.
+        # Security records use a separate, explicitly granted scope below.
         central = await self.h["_can_use_admin_panel"](bot, uid)
-        allowed = []
-        for cid, chat in list(self.h["known_chats"].items()):
-            if chat.get("type") in ("group", "supergroup", "channel") and (
-                central or await self.h["protection"].authorized(bot, uid, cid)
-            ):
-                allowed.append(cid)
+        allowed = list(await self.h["protection"].console.allowed(bot, uid, "details"))
         return central, sorted(allowed)
 
     async def publication_scope(self, bot, uid, central=False):
@@ -194,150 +175,6 @@ class BotReports:
         )
         return lines
 
-    def administrative(self, cid):
-        state = self.h["protection"].state() or {}
-        rows = [
-            ["type", "chat_id", "id", "at", "actor_id", "user_id", "status", "details"]
-        ]
-        rows.append(["mode", cid, "", "", "", "", self.h["protection"].mode(cid), ""])
-        rows.append(
-            [
-                "service_cleanup",
-                cid,
-                "",
-                "",
-                "",
-                "",
-                self.h["protection"].cleanup_enabled(cid),
-                "",
-            ]
-        )
-        for event in state.get("events", []):
-            if event.get("chat_id") == cid:
-                rows.append(
-                    [
-                        "event",
-                        cid,
-                        event.get("message_id"),
-                        event.get("at"),
-                        event.get("actor_id"),
-                        event.get("user_id"),
-                        event.get("status"),
-                        event.get("level"),
-                    ]
-                )
-        for iid, incident in state.get("incidents", {}).items():
-            if incident.get("chat_id") != cid:
-                continue
-            rows.append(
-                [
-                    "decision",
-                    cid,
-                    iid,
-                    incident.get("decided_at"),
-                    incident.get("actor_id"),
-                    incident.get("user_id"),
-                    incident.get("status"),
-                    incident.get("decision"),
-                ]
-            )
-            rows.append(
-                [
-                    "execution",
-                    cid,
-                    iid,
-                    incident.get("executed_at"),
-                    incident.get("actor_id"),
-                    incident.get("user_id"),
-                    incident.get("status"),
-                    json.dumps(
-                        {
-                            "actor_name": incident.get("actor_name"),
-                            "source": "moderator"
-                            if incident.get("actor_id")
-                            else "system",
-                            "category": incident.get("category"),
-                            "reason": incident.get("review_reason"),
-                            "mode": incident.get("mode_at_decision"),
-                            "results": incident.get("results", {}),
-                            "timing_ms": incident.get("timing_ms", {}),
-                        },
-                        ensure_ascii=False,
-                    ),
-                ]
-            )
-            for correction in incident.get("corrections", []):
-                rows.append(
-                    [
-                        "correction",
-                        cid,
-                        iid,
-                        correction.get("at"),
-                        correction.get("actor_id"),
-                        incident.get("user_id"),
-                        correction.get("status"),
-                        correction.get("decision"),
-                    ]
-                )
-        for key, restriction in state.get("restrictions", {}).items():
-            if restriction.get("chat_id") == cid:
-                rows.append(
-                    [
-                        "restriction",
-                        cid,
-                        key,
-                        restriction.get("at"),
-                        restriction.get("actor_id"),
-                        restriction.get("user_id"),
-                        restriction.get("status"),
-                        restriction.get("model"),
-                    ]
-                )
-        for key, model in state.get("models", {}).items():
-            if model.get("scope") != "exact" or str(cid) in model.get(
-                "exact_chats", {}
-            ):
-                rows.append(
-                    [
-                        "model",
-                        cid,
-                        key,
-                        model.get("at"),
-                        model.get("reported_by"),
-                        "",
-                        model.get("enabled"),
-                        model.get("scope", "shared"),
-                    ]
-                )
-                for change in model.get("history", []):
-                    rows.append(
-                        [
-                            "rule_decision",
-                            cid,
-                            key,
-                            change.get("at"),
-                            change.get("by"),
-                            "",
-                            change.get("action"),
-                            model.get("approved_by"),
-                        ]
-                    )
-        for key, entry in state.get("knowledge", {}).get("entries", {}).items():
-            if entry.get("chat_id") == cid:
-                rows.append(
-                    [
-                        "knowledge",
-                        cid,
-                        key,
-                        entry.get("at"),
-                        entry.get("actor_id"),
-                        "",
-                        entry.get("level"),
-                        json.dumps(entry, ensure_ascii=False),
-                    ]
-                )
-        return rows
-
     async def callback(self, update, context):
         query = update.callback_query
         uid = query.from_user.id
@@ -420,49 +257,7 @@ class BotReports:
                 )
                 return
             if action in ("admin", "csv"):
-                rows = self.administrative(cid)
-                if action == "csv":
-                    file = io.BytesIO(csv_bytes(rows))
-                    file.name = "administrative-report.csv"
-                    await bot.send_document(
-                        chat_id=uid,
-                        document=file,
-                        caption="سجل خاص بالمجموعة؛ يمنع نشره للعامة.",
-                    )
-                    return
-                page = max(0, int(parts[3]))
-                text = [
-                    "تقرير الحماية والإدارة — خاص",
-                    f"المجموعة: {self.h['protection'].group_title(cid)}",
-                    f"وضع الحماية: {self.h['protection'].mode_label(cid)}",
-                ]
-                for kind in ("event", "decision", "correction", "restriction", "model"):
-                    text.append(
-                        f"{self.h['protection'].label(kind)}: {sum(row[0] == kind for row in rows[1:])}"
-                    )
-                text.extend(
-                    " · ".join(
-                        (
-                            self.h["protection"].label(row[0]),
-                            self.h["protection"].actor_name(row[4]),
-                            self.h["protection"].label(row[6]),
-                        )
-                    )
-                    for row in rows[1 + page * 10 : 1 + page * 10 + 10]
-                )
-                controls = [[("CSV UTF-8 — خاص", f"report:csv:{cid}:0")]]
-                nav = []
-                if page:
-                    nav.append(("◀", f"report:admin:{cid}:{page - 1}"))
-                if 1 + (page + 1) * 10 < len(rows):
-                    nav.append(("▶", f"report:admin:{cid}:{page + 1}"))
-                if nav:
-                    controls.append(nav)
-                controls.append([("السجل والتصحيح ورفع القيود", f"protect:log:{cid}")])
-                controls.append([("رجوع", "report:home")])
-                await self.h["_panel_replace"](
-                    query, "\n".join(text), reply_markup=self.markup(controls)
-                )
+                await self.h["protection"].console.export(query, bot, uid, scope={cid})
                 return
             lines = self.public_lines(cid, int(parts[3]))
             token = secrets.token_hex(5)
@@ -585,58 +380,77 @@ class BotReports:
 
 # Daily private group protection report. Reuses the existing PDF renderer
 # dependency and the existing authenticated owner/delegate roles.
-from datetime import datetime, timedelta, time as clock_time, timezone
+from datetime import datetime, timedelta, time as clock_time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-RIYADH = timezone(timedelta(hours=3))
+RIYADH = ZoneInfo("Asia/Riyadh")
 DAILY_DETAIL_LIMIT = 300
 
 
-def daily_protection_data(protection, day):
+def daily_protection_data(protection, day, *, state=None, scope=None):
     from collections import defaultdict
-    start = datetime.combine(day, clock_time.min, RIYADH).timestamp()
-    end = start + 86400
+    from group_protection import incident_pending, decision_explanation
+    start = datetime.combine(day, clock_time.min, RIYADH).timestamp() if day else float("-inf")
+    end = start + 86400 if day else time.time()+1
     within = lambda stamp: isinstance(stamp, (int, float)) and start <= stamp < end
-    state = protection.state() or {}
+    state = state if state is not None else protection.state() or {}
     events = {e.get("incident_id"): e for e in state.get("events", []) if e.get("incident_id")}
     metrics = ("detected", "notified", "reviewed", "deleted", "paired", "new_restrictions", "pending", "incomplete")
     rows = defaultdict(lambda: dict.fromkeys(metrics, 0))
     staff = defaultdict(int)
+    staff_execution = defaultdict(lambda: [0, 0, 0])
     details = []
     restricted_accounts = set()
     deleted_messages = set()
+    paired_messages = set()
     for iid, item in state.get("incidents", {}).items():
         if not isinstance(item, dict):
             continue
         cid, mid, uid = item.get("chat_id"), item.get("message_id"), item.get("user_id")
         if cid is None or mid is None:
             continue
+        if scope is not None and cid not in scope:
+            continue
         event = events.get(iid, {})
         result = item.get("results", {})
         at, decided, executed = item.get("at"), item.get("decided_at"), item.get("executed_at")
         action_at = item.get("confirmed_action_at", {})
-        detected = within(at)
+        detected = within(at) and item.get("decision") != "safe" and item.get("corrected_decision") != "safe"
         sent_at = item.get("notice_accepted_at")
         # Old records without acceptance time are estimated only from the
         # original event date, explicitly disclosed in the report.
         if not sent_at and "sent" in event.get("notice_attempts", {}).values():
             sent_at = event.get("at")
         notified = within(sent_at)
-        reviewed = bool(item.get("actor_id") and item.get("decision") and within(decided))
+        reviewers = set()
+        if item.get("actor_id") and item.get("decision") and within(decided):
+            reviewers.add((item["actor_id"], item.get("actor_name") or protection.actor_name(item["actor_id"])))
+        if item.get("execution_actor_id") and within(executed):
+            reviewers.add((item["execution_actor_id"], item.get("execution_actor_name") or protection.actor_name(item["execution_actor_id"])))
+        for correction in item.get("corrections", ()):
+            if correction.get("actor_id") and within(correction.get("at")):
+                actor = correction["actor_id"]
+                reviewers.add((actor, protection.actor_name(actor)))
+        reviewed = bool(reviewers)
         deleted = result.get("delete") is True and not item.get("delete_confirmed_absent") and within(action_at.get("delete", executed))
         existing = item.get("existing_restriction") is True or item.get("status") == "deleted_existing_restriction"
         restricted = result.get("restrict") is True and not existing and within(action_at.get("restrict", executed))
-        paired = deleted and result.get("restrict") is True
-        pending = not item.get("decision") and detected
-        incomplete = item.get("decision") == "violation" and (within(decided) or within(executed)) and (
+        from protection_console import fully_processed
+        paired = fully_processed(item) and within(max(action_at.get("delete", executed) or 0, action_at.get("restrict", executed) or 0))
+        pending = incident_pending(item) and isinstance(at, (int, float)) and at < end
+        incomplete = item.get("decision") == "violation" and item.get("corrected_decision") != "safe" and (within(decided) or within(executed)) and (
             result.get("delete") is not True or result.get("restrict") is not True
             or item.get("status") in ("action_incomplete", "action_uncertain"))
-        if not any((detected, notified, reviewed, deleted, restricted, incomplete)) and not any(within(t) for t in item.get("related_deletion_at", {}).values()):
+        if not any((detected, notified, reviewed, deleted, restricted, incomplete, pending)) and not any(within(t) for t in item.get("related_deletion_at", {}).values()):
             continue
         group = rows[cid]
         for key, value in (("detected", detected), ("notified", notified), ("reviewed", reviewed),
-                           ("paired", paired), ("pending", pending), ("incomplete", incomplete)):
+                           ("pending", pending), ("incomplete", incomplete)):
             group[key] += int(bool(value))
+        if paired and (cid, str(mid)) not in paired_messages:
+            group["paired"] += 1
+            paired_messages.add((cid, str(mid)))
         if deleted and (cid, str(mid)) not in deleted_messages:
             group["deleted"] += 1
             deleted_messages.add((cid, str(mid)))
@@ -648,9 +462,11 @@ def daily_protection_data(protection, day):
         if restricted and uid and (cid, uid) not in restricted_accounts:
             restricted_accounts.add((cid, uid))
             group["new_restrictions"] += 1
-        if reviewed:
-            actor = item.get("actor_id")
-            staff[(cid, actor, item.get("actor_name") or protection.actor_name(actor))] += 1
+        for actor, name in reviewers:
+            staff[(cid, actor, name)] += 1
+            action_counts = staff_execution[(cid, actor, name)]
+            for index, flag in enumerate((deleted, restricted, incomplete)):
+                action_counts[index] += int(bool(flag))
         sample = protection.incident_sample(item) or {}
         text = sample.get("text") or sample.get("analysis_text") or sample.get("ocr_text") or ""
         # If the actual incident content has been compacted, do not substitute
@@ -665,21 +481,26 @@ def daily_protection_data(protection, day):
         categories = {"sexual":"محتوى جنسي","medical":"إعلانات وثائق طبية","financial":"إعلان مالي مشبوه",
                       "unsolicited":"إعلان أو بلاغ","fraud":"اشتباه احتيال"}
         category = next((name for key,name in categories.items() if key in category_key), "مخالفة / بلاغ")
-        status = ("حذف وقيد مؤكدان" if paired else "حذف مؤكد" if deleted else
+        status = ("صُححت إلى سليمة" if item.get("corrected_decision") == "safe" else "حذف وقيد مؤكدان" if paired else "حذف مؤكد" if deleted else
                   "إجراء غير مكتمل" if incomplete else "قرار مشرف" if reviewed else
                   "بانتظار المراجعة" if pending else "تم الرصد")
         details.append({"at": at, "cid": cid, "group": protection.group_title(cid),
                         "message_id": mid, "user_id": uid, "sender": item.get("sender_name") or source.get("sender_name") or "غير متاح",
-                        "status": status, "category":category, "actor": item.get("actor_name") or (protection.actor_name(item["actor_id"]) if item.get("actor_id") else "النظام" if item.get("decision") else "لم يراجع"),
+                        "status": status, "category":category, "actor": item.get("execution_actor_name") or item.get("actor_name") or (protection.actor_name(item["actor_id"]) if item.get("actor_id") else "النظام" if item.get("decision") else "لم يراجع"),
                         "notice": "مؤكد" if notified else "غير مؤكد خلال اليوم",
-                        "text": text[:320] if text else "النص الأصلي غير متاح في السجل",
-                        "truncated": len(text)>320})
+                        "text": text if text else "النص الأصلي غير متاح في السجل",
+                        "reason": decision_explanation(item.get("review_reason") or item.get("free_ai_review", {}).get("reason")),
+                        "execution": "الحذف: "+("مؤكد" if result.get("delete") is True and not item.get("delete_confirmed_absent") else "غير مؤكد")+" · التقييد: "+("مؤكد" if result.get("restrict") is True else "غير مؤكد"),
+                        "action_time": protection.saudi_time(executed or decided) if executed or decided else "لم يُنفذ إجراء",
+                        "truncated": False})
     totals = {key: sum(r[key] for r in rows.values()) for key in metrics}
     details.sort(key=lambda r: r["at"] or 0, reverse=True)
-    return {"date": day.isoformat(), "totals": totals,
+    return {"date": day.isoformat() if day else "ملخص شامل", "totals": totals,
+            "period": "يوم كامل من 00:00 إلى 23:59 بتوقيت السعودية" if day else "من بداية السجل المحفوظ حتى وقت إعداد التقرير",
             "groups": [(cid, protection.group_title(cid), counts) for cid, counts in sorted(rows.items(), key=lambda x: str(x[0]))],
             "staff": [(protection.group_title(cid), uid, name, count) for (cid, uid, name), count in sorted(staff.items(), key=lambda x:-x[1])],
-            "details": details[:DAILY_DETAIL_LIMIT], "detail_count": len(details)}
+            "staff_execution": [(protection.group_title(cid), uid, name, count, *staff_execution[(cid, uid, name)]) for (cid, uid, name), count in sorted(staff.items(), key=lambda x:-x[1])],
+            "details": details, "detail_count": len(details)}
 
 
 def daily_protection_pdf(data):
@@ -704,9 +525,9 @@ def daily_protection_pdf(data):
              f'<div dir="rtl" style="text-align:{align};font-family:sans-serif;font-size:{size}px;color:#{color};line-height:1.3">{text}</div>', scale_low=0.7)
         if spare < 0:
             raise ValueError("daily PDF content overflow")
-    def new(title):
+    def new(title, height=842):
         nonlocal logo_xref
-        page=doc.new_page(width=595,height=842)
+        page=doc.new_page(width=595,height=height)
         rect(page,(0,0,595,96),navy)
         if logo.is_file():
             if logo_xref:
@@ -715,16 +536,16 @@ def daily_protection_pdf(data):
                 pix=pymupdf.Pixmap(str(logo))
                 while pix.width>260 or pix.height>260: pix.shrink(1)
                 logo_xref=page.insert_image(pymupdf.Rect(27,16,91,80),pixmap=pix)
-        label(page,(104,19,567,51),"OK | مركز النشر وحماية المجموعات",20,"FFFFFF",True)
-        label(page,(104,53,567,83),f"التقرير الأمني اليومي  ·  {date}  ·  توقيت السعودية",12,"C9E5F4")
+        label(page,(104,19,567,51),"مركز النشر وإدارة المحتوى",20,"FFFFFF",True)
+        label(page,(104,53,567,83),f"التقرير الأمني الإحصائي  ·  {date}  ·  توقيت السعودية",12,"C9E5F4")
         label(page,(28,112,567,144),title,18,blue,True)
-        page.draw_line(pymupdf.Point(28,806),pymupdf.Point(567,806),color=rgb("C2D5E1"))
-        label(page,(28,811,567,835),f"خاص وسري · الإدارة المخولة فقط · صفحة {len(doc)}",10,"597488")
+        page.draw_line(pymupdf.Point(28,height-36),pymupdf.Point(567,height-36),color=rgb("C2D5E1"))
+        label(page,(28,height-31,567,height-7),f"خاص وسري · الإدارة المخولة فقط · صفحة {len(doc)}",10,"597488")
         return page
     m=data["totals"]
-    cards=[("رسائل مرصودة",m["detected"],"light"),("أُحيلت بإشعار مؤكد",m["notified"],"light"),
+    cards=[("إجمالي المخالفات المرصودة",m["detected"],"light"),("أُحيلت بإشعار مؤكد",m["notified"],"light"),
            ("راجعها المشرفون",m["reviewed"],"light"),("رسائل حُذفت فعلاً",m["deleted"],"green"),
-           ("حذف وقيد مؤكدان",m["paired"],"green"),("حسابات قُيّدت حديثاً",m["new_restrictions"],"green"),
+           ("إجمالي المخالفات المعالجة",m["paired"],"green"),("حسابات قُيّدت فعليًا",m["new_restrictions"],"green"),
            ("بانتظار المراجعة",m["pending"],"amber"),("إجراءات غير مكتملة",m["incomplete"],"red")]
     page=new("ملخص الأداء الأمني")
     for i,(name,n,kind) in enumerate(cards):
@@ -736,10 +557,8 @@ def daily_protection_pdf(data):
         label(page,(x+9,y+5,x+250,y+37),str(n),24,fg,True)
         label(page,(x+9,y+39,x+250,y+66),name,13,fg)
     label(page,(28,480,567,530),f"المجموعات التي بها نشاط مسجل: {len(data['groups'])}  ·  الحالات التفصيلية: {data['detail_count']}",13,blue,True)
-    lines=("الفترة: يوم كامل من 00:00 إلى 23:59 بتوقيت السعودية. الحذف والقيد من نتائج مؤكدة فقط؛ الحسابات المقيدة سابقاً لا تُحسب كقيود جديدة. "
+    lines=("الفترة: "+data.get("period", "يوم كامل بتوقيت السعودية")+". الحذف والقيد من نتائج مؤكدة فقط؛ الحسابات المقيدة سابقاً لا تُحسب كقيود جديدة. "
            "الإحالة تعني قبول إرسال الإشعار من تيليجرام، لا قراءة المشرف له. الأرقام من السجل المتاح، ولا تشمل رسائل لم يستقبلها البوت. توقيت بعض الإشعارات القديمة تقديري من السجل.")
-    if data["detail_count"]>DAILY_DETAIL_LIMIT:
-        lines+=f" يعرض السجل أحدث {DAILY_DETAIL_LIMIT} حالة، بينما يشمل الملخص جميع الحالات المسجلة."
     label(page,(28,534,567,654),lines,12,"465F72")
     rect(page,(28,675,567,755),"EAF4F9")
     label(page,(40,686,554,743),"للتعامل مع الحالات المعلقة، استخدم زر المراجعات أسفل ملف التقرير المرسل في تيليجرام.",13,blue,True)
@@ -761,22 +580,35 @@ def daily_protection_pdf(data):
                 y+=height
     group_rows=[(name[:70],c["detected"],c["notified"],c["reviewed"],c["deleted"],c["new_restrictions"],c["pending"]) for cid,name,c in data["groups"]]
     table("إحصائيات المجموعات",["المجموعة","رصد","إحالة","مراجعة","حذف","قيد جديد","معلق"],[173,61,61,61,61,61,61],group_rows,10)
-    staff_rows=[(name[:70],group[:70],uid,count) for group,uid,name,count in data["staff"]]
-    table("أعمال المشرفين",["المشرف","المجموعة","معرف الحساب","عدد القرارات"],[140,195,114,90],staff_rows,10)
-    for offset in range(0,len(data["details"]),3):
-        page=new("سجل الحالات والمخالفات")
-        for i,row in enumerate(data["details"][offset:offset+3]):
-            y=155+i*213
+    staff_rows=[(name[:70],group[:70],uid,count, f"حذف {deleted}\nقيد {restricted}\nتعثر {failed}") for group,uid,name,count,deleted,restricted,failed in data.get("staff_execution", [])]
+    table("أعمال المشرفين",["المشرف","المجموعة","الحساب","حالات راجعها","نتائج التنفيذ"],[124,160,90,75,90],staff_rows,10)
+    detail_page, next_y = None, 155
+    for row in data["details"]:
+        # Short cases share an A4 page. A long case gets one taller page;
+        # content from an individual incident is never split across pages.
+        block = max(285, 235+((len(row["text"])+54)//55)*18)
+        if block>625:
+            page=new("تفاصيل المخالفة", block+215)
+            y=155
+            detail_page=None
+        else:
+            if detail_page is None or next_y+block>790:
+                detail_page=new("تفاصيل المخالفات")
+                next_y=155
+            page, y = detail_page, next_y
+            next_y += block+16
+        for i in (0,):
             stamp=datetime.fromtimestamp(row["at"],RIYADH).strftime("%d-%m %H:%M") if row["at"] else "غير متاح"
             status=row["status"]
             kind="green" if "مؤكد" in status else "red" if "غير مكتمل" in status else "amber"
             bg,fg=palette[kind]
-            rect(page,(28,y,567,y+200),"FFFFFF","CEDFE8")
+            rect(page,(28,y,567,y+block),"FFFFFF","CEDFE8")
             rect(page,(28,y,567,y+35),bg)
             label(page,(36,y+6,559,y+32),f"{status} · {stamp} · {row['group'][:65]}",12,fg,True)
-            label(page,(36,y+42,559,y+92),f"المرسل: {row['sender'][:70]} · ID: {row['user_id']} · الرسالة: {row['message_id']}\nالمراجع: {row['actor'][:70]} · الإشعار: {row['notice']} · {row['category']}",11)
-            label(page,(36,y+94,559,y+194),"السياق: "+row["text"]+(" … (مقتطف)" if row["truncated"] else ""),11)
-    doc.set_metadata({"title":f"OK - تقرير الحماية اليومي {date}","author":"OK"})
+            label(page,(36,y+42,559,y+120),f"المرسل: {row['sender'][:70]} · الحساب: {row['user_id']} · الرسالة: {row['message_id']}\nالمنفذ: {row['actor'][:70]} · الإشعار: {row['notice']}\nالتصنيف: {row['category']}\nوقت الإجراء: {row.get('action_time', 'غير متاح')}",11)
+            label(page,(36,y+126,559,y+159),row.get("execution", "نتيجة التنفيذ غير متاحة"),11,blue,True)
+            label(page,(36,y+170,559,y+block-15),"السبب: "+row.get("reason", "قرار المشرف")+"\n\nنص الرسالة:\n"+row["text"],12)
+    doc.set_metadata({"title":f"OK - التقرير الأمني الإحصائي {date}","author":"OK"})
     raw=doc.tobytes(garbage=4,deflate=True)
     doc.close()
     return raw
@@ -799,7 +631,8 @@ class DailyProtectionReports:
         # Use daily midnight plus a bounded catch-up for a sleeping/free service.
         # First deployment does not unexpectedly mail yesterday's historical logs.
         if not self.h["_release_locked"]():
-            self.settings().setdefault("first_day", datetime.now(RIYADH).date().isoformat())
+            self.settings().setdefault("first_day", (datetime.now(RIYADH).date()-timedelta(days=1)).isoformat())
+            self.settings().setdefault("next_day", self.settings()["first_day"])
             self.h["save_state"](sync=True)
         jq = app.job_queue
         if not jq.get_jobs_by_name("ok_protection_daily_midnight"):
@@ -810,10 +643,7 @@ class DailyProtectionReports:
     async def eligible(self, bot, uid):
         if self.h["_is_bot_owner"](uid):
             return True
-        grant = self.h["_admin_delegates"]().get(str(uid), {})
-        if not isinstance(grant, dict) or grant.get("active") is not True:
-            return False
-        return bool(await self.h["_is_current_group_admin"](bot, uid)) and self.h["_admin_delegates"]().get(str(uid)) is grant and grant.get("active") is True
+        return bool(await self.protection.console.central_scope(bot, uid))
 
     def recipient_enabled(self, uid, cfg):
         return str(uid) not in cfg.get("muted", []) and cfg.get("owner_enabled" if self.h["_is_bot_owner"](uid) else "assistants_enabled", True) is True
@@ -830,11 +660,11 @@ class DailyProtectionReports:
     async def deliver(self, bot, now=None):
         now = now or datetime.now(RIYADH)
         day = now.astimezone(RIYADH).date() - timedelta(days=1)
-        date = day.isoformat()
         cfg = self.settings()
-        if not cfg.get("first_day"):
-            cfg["first_day"] = now.astimezone(RIYADH).date().isoformat()
-            self.h["save_state"](sync=True)
+        cfg.setdefault("first_day", day.isoformat())
+        day = datetime.fromisoformat(cfg.setdefault("next_day", cfg["first_day"])).date()
+        date = day.isoformat()
+        if day >= now.astimezone(RIYADH).date():
             return
         if date < cfg["first_day"]:
             return
@@ -843,25 +673,32 @@ class DailyProtectionReports:
                      if str(uid).isdigit() and isinstance(grant,dict) and grant.get("active") is True}
         delivery=cfg["deliveries"].setdefault(date,{})
         candidates=[uid for uid in sorted(owners|delegates)
-                    if self.recipient_enabled(uid,cfg) and str(uid) not in delivery]
+                    if self.recipient_enabled(uid,cfg) and str(uid) not in delivery and await self.eligible(bot,uid)]
         if not candidates:
+            cfg["next_day"] = (day+timedelta(days=1)).isoformat()
+            await self.protection.persist(bot, wait_remote=False)
             return
-        recipients=[uid for uid in candidates if await self.eligible(bot,uid)]
-        if not recipients:
-            return
-        data=daily_protection_data(self.protection,day)
-        raw=await asyncio.to_thread(daily_protection_pdf,data)
+        recipients=candidates
+        state = await self.protection.records.report_state(bot)
+        reports = {}
         for uid in recipients:
             # Verify the active permission again immediately before transmission.
             if self.h["_release_locked"]() or not self.recipient_enabled(uid,cfg) or not await self.eligible(bot,uid):
                 continue
+            scope = await self.protection.console.central_scope(bot, uid)
+            key = tuple(sorted(scope))
+            if key not in reports:
+                data = daily_protection_data(self.protection, day, state=state, scope=scope)
+                reports[key] = await asyncio.to_thread(daily_protection_pdf, data)
+            raw = reports[key]
             delivery[str(uid)]={"state":"claimed","at":time.time()}
             # Claim durably before send: no duplicate PDF after restart or uncertain API response.
             if not await self.protection.persist(bot):
                 delivery.pop(str(uid),None)
                 self.h["save_state"](sync=True)
                 continue
-            if self.h["_release_locked"]() or not self.recipient_enabled(uid,cfg) or not await self.eligible(bot,uid):
+            if (self.h["_release_locked"]() or not self.recipient_enabled(uid,cfg) or not await self.eligible(bot,uid)
+                    or await self.protection.console.central_scope(bot, uid) != scope):
                 delivery[str(uid)]={"state":"cancelled","at":time.time()}
                 self.h["save_state"](sync=True)
                 continue
@@ -881,3 +718,6 @@ class DailyProtectionReports:
             for old in sorted(cfg["deliveries"])[:-7]:
                 cfg["deliveries"].pop(old,None)
             await self.protection.persist(bot,wait_remote=False)
+        if all(str(uid) in delivery for uid in candidates):
+            cfg["next_day"] = (day+timedelta(days=1)).isoformat()
+            await self.protection.persist(bot, wait_remote=False)
