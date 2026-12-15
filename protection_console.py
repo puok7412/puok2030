@@ -69,7 +69,7 @@ def render_card(values, *, central=False, protection="", logo=None):
     label((45, 100, 816, 137), "OK  |  لوحة الأداء الأمني الحية", 22, cyan)
     metrics = [("المخالفات المرصودة", values["detected"], cyan), ("المخالفات المعالجة", values["processed"], green)]
     if values.get("public"):
-        metrics.append(("المجموعات المتصلة", values["network_groups"], cyan))
+        metrics.append(("مجموعات تحت الحماية", values["network_groups"], cyan))
     if central:
         metrics.append(("بانتظار المراجعة", values["pending"], orange if values["pending"] else green))
     width = (916 - 18*(len(metrics)-1))/len(metrics)
@@ -82,7 +82,7 @@ def render_card(values, *, central=False, protection="", logo=None):
         page.draw_polyline(points, color=rgb(color), width=1.4)
         label((x+48, 194, x+width-18, 235), title, 20, color, True)
         label((x+18, 243, x+width-18, 345), f"{count:,}", 76, color, True, "center")
-        label((x+18, 348, x+width-18, 377), "حالة مؤكدة التنفيذ" if index == 1 else "مجموعة متصلة" if values.get("public") and index == 2 else "ضمن النطاق المصرح", 15, "9FBAD0", False, "center")
+        label((x+18, 348, x+width-18, 377), "حالة مؤكدة التنفيذ" if index == 1 else "حماية مفعلة" if values.get("public") and index == 2 else "ضمن النطاق المصرح", 15, "9FBAD0", False, "center")
     footer = ("لا تدخل إداري مطلوب" if not values.get("pending") else "حالات بانتظار المراجعة") if central else "إنجازات حماية المحتوى" if values.get("public") else "إحصائيات مجموعاتك المصرح بها"
     label((45, 416, 705, 464), footer, 22, green if not values.get("pending") else orange, True)
     if central:
@@ -156,7 +156,12 @@ class ProtectionConsole:
         return {int(cid) for cid, chat in self.h["known_chats"].items() if chat.get("type") in ("group", "supergroup")}
 
     def network_groups(self):
-        return sum(1 for cid in self.groups() if cid != self.h.get("TG_BACKUP_CHAT_ID") and self.h["known_chats"].get(cid, {}).get("ok_bot_present") is True)
+        # Count groups with protection actually armed and in ENFORCE mode;
+        # the cached membership flag alone is not a reliable live-presence test.
+        backup_id = self.h.get("TG_BACKUP_CHAT_ID")
+        return sum(1 for cid in self.groups()
+                   if str(cid) != str(backup_id)
+                   and cid in self.p.armed and self.p.mode(cid) == "ENFORCE")
 
     def grants(self):
         return self.h["global_settings"].setdefault("protection_access", {})
@@ -232,7 +237,7 @@ class ProtectionConsole:
     def caption(self, data):
         value = f"🛡️ <b>OK</b>  🔵 رصد {data['detected']:,}  🟢 عولج {data['processed']:,}"
         if data.get("public"):
-            value += f"  🌐 المجموعات المتصلة {data['network_groups']:,}"
+            value += f"  🛡️ مجموعات تحت الحماية {data['network_groups']:,}"
         else:
             value += f"  🌐 مجموعات النطاق {len(data.get('groups', [])):,}"
         if "pending" in data:
@@ -549,23 +554,23 @@ class ProtectionConsole:
             if time.monotonic() - self.description_at >= 300:
                 self.description_at = time.monotonic()
                 counts = self.stats()
-                # Keep this compact: Telegram can collapse the lower lines behind START.
+                # Brief text for Telegram's pre-START description; no backup writes.
                 footer = "✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦"
-                description = (
-                    "🛡️ OK | إدارة النشر وحماية المحتوى\n"
-                    "📢 نشر • 🗳️ استطلاعات • 📊 تقارير • 🛡️ حماية\n"
-                    f"🌐 حضور مؤكد: {self.network_groups():,} مجموعة\n"
-                    f"🔎 مرصودة وقيد المراجعة: {sum(v[0] for v in counts.values()):,} • ✅ حذف وتقييد مؤكدان: {sum(v[1] for v in counts.values()):,}\n"
-                    "📩 للتحقق: حوّل الرسالة من المجموعة إلى البوت\n"
-                    + footer
+                header = (
+                    "🛡️ OK | مركز إدارة النشر وحماية المحتوى\n"
+                    "📢 النشر  •  🗳️ الاستطلاعات\n"
+                    "📊 الإحصائيات  •  🛡️ الحماية\n"
                 )
-                if not self.public_enabled():
+                if self.public_enabled():
                     description = (
-                        "🛡️ OK | إدارة النشر وحماية المحتوى\n"
-                        "📢 نشر • 🗳️ استطلاعات • 📊 تقارير • 🛡️ حماية\n"
-                        "📩 للتحقق: حوّل الرسالة من المجموعة إلى البوت\n"
-                        + footer
+                        header
+                        + f"\n🛡️ مجموعات تحت الحماية: {self.network_groups():,}\n"
+                        + f"🔎 مخالفات مرصودة: {sum(v[0] for v in counts.values()):,}\n"
+                        + f"✅ مخالفات تمت معالجتها: {sum(v[1] for v in counts.values()):,}\n"
+                        + "\n" + footer
                     )
+                else:
+                    description = header + "\n" + footer
                 if description != self.description_value:
                     try:
                         await context.bot.set_my_description(description=description)
