@@ -1560,7 +1560,7 @@ def _publishing_restriction(user_id, sess=None, chat_id=None):
     if global_settings.get("maintenance_mode", False):
         return "🛠️ النشر متوقف للصيانة."
     is_global_admin = _is_bot_owner(user_id)
-    if not is_global_admin and (not s.get("publishing_enabled", True) or (
+    if not _feature_allowed(user_id, "publishing_enabled") or (not is_global_admin and (
         s.get("permissions_mode") == "whitelist"
         and user_id not in s.get("whitelist", set())
     )):
@@ -1584,11 +1584,92 @@ def _publishing_restriction(user_id, sess=None, chat_id=None):
     return None
 
 
+_PUBLISHING_FEATURES = {
+    "publish": ("publishing_enabled", "النشر"),
+    "tools": ("tools_enabled", "أدوات إعداد المنشور"),
+    "schedule": ("scheduling_enabled", "الجدولة وإعادة النشر"),
+    "pin": ("pin_feature_enabled", "تثبيت المنشور"),
+    "react": ("reactions_feature_enabled", "التفاعلات والاستطلاعات"),
+    "binary": ("binary_reactions_enabled", "التفاعل الثنائي ورموزه"),
+    "poll": ("custom_polls_enabled", "الاستطلاع المخصص وخياراته"),
+    "dest": ("choose_chats_enabled", "اختيار وجهات النشر"),
+    "preview": ("preview_enabled", "معاينة المنشور"),
+    "edit": ("edit_content_enabled", "تعديل محتوى المسودة"),
+    "clear": ("clear_draft_enabled", "مسح المسودة"),
+}
+_PUBLISHING_ROLES = {"owner": "المالك", "assistant": "المساعد المفوض", "admin": "المشرف", "member": "العضو المصرح له"}
+
+
+def _publishing_role(uid):
+    if _is_bot_owner(uid):
+        return "owner"
+    if _admin_delegates().get(str(uid), {}).get("active") is True:
+        return "assistant"
+    if any(uid in admins or str(uid) in admins for admins in known_chats_admins.values()):
+        return "admin"
+    return "member"
+
+
+def _feature_value(user_id, feature, field):
+    profile = get_settings(user_id)
+    defaults = global_settings.get("publishing_feature_roles", {}).get(feature, {}).get(_publishing_role(user_id), {})
+    individual = profile.get(feature) if field == "enabled" else profile.get("publishing_feature_visibility", {}).get(feature)
+    return individual if type(individual) is bool else defaults.get(field, True) is True
+
+
 def _feature_allowed(user_id, feature):
-    s = get_settings(user_id)
-    if _is_bot_owner(user_id):
-        return bool(global_settings.get(feature, True))
-    return bool(global_settings.get(feature, True) and s.get(feature, True))
+    if not global_settings.get(feature, True) or not _feature_value(user_id, feature, "enabled"):
+        return False
+    return feature not in ("binary_reactions_enabled", "custom_polls_enabled") or _feature_allowed(user_id, "reactions_feature_enabled")
+
+
+def _feature_visible(user_id, feature):
+    return _feature_value(user_id, feature, "visible") and (
+        feature in ("publishing_enabled", "tools_enabled")
+        or _feature_value(user_id, "tools_enabled", "visible")
+    )
+
+
+def _feature_denial(user_id, feature):
+    if not global_settings.get(feature, True):
+        return "🔒 الخدمة مقفلة مركزياً للجميع."
+    if feature in ("binary_reactions_enabled", "custom_polls_enabled") and not _feature_allowed(user_id, "reactions_feature_enabled"):
+        return _feature_denial(user_id, "reactions_feature_enabled")
+    return "🔒 استخدام الخدمة غير متاح لهذا الحساب وفق صلاحياته الحالية."
+
+
+def _publishing_button_feature(data):
+    if data == "done": return "tools_enabled"
+    if data == "publish": return "publishing_enabled"
+    if data == "preview": return "preview_enabled"
+    if data == "back_to_collect": return "edit_content_enabled"
+    if data == "clear": return "clear_draft_enabled"
+    if data == "toggle_pin": return "pin_feature_enabled"
+    if data.startswith(("ssched", "schedule_menu")): return "scheduling_enabled"
+    if data.startswith(("choose_chats", "chats_page:", "toggle_chat:")) or data in ("select_all", "done_chats"):
+        return "choose_chats_enabled"
+    if data.startswith("reactions_set:") or data == "toggle_reactions": return "binary_reactions_enabled"
+    if data == "reactions_menu": return "reactions_feature_enabled"
+    if data.startswith("pollui:"):
+        action = data.split(":", 2)[-1]
+        if action == "type:binary" or action == "styles" or action.startswith("style:"): return "binary_reactions_enabled"
+        if action == "type:custom": return "custom_polls_enabled"
+    return None
+
+
+def _publishing_keyboard(markup, uid):
+    if uid is None: return markup
+    rows = []
+    for row in markup.inline_keyboard:
+        buttons = []
+        for button in row:
+            feature = _publishing_button_feature(button.callback_data or "")
+            if feature and not _feature_visible(uid, feature): continue
+            if feature and not _feature_allowed(uid, feature):
+                button = InlineKeyboardButton("🔒 " + button.text.lstrip("🔒 "), callback_data=button.callback_data)
+            buttons.append(button)
+        if buttons: rows.append(buttons)
+    return InlineKeyboardMarkup(rows)
 
 
 async def _refresh_publishing_keyboards(bot, user_ids=None):
@@ -1600,7 +1681,7 @@ async def _refresh_publishing_keyboards(bot, user_ids=None):
             continue
         s = get_settings(uid)
         restricted = _publishing_restriction(uid, sess) or (
-            not _is_bot_owner(uid) and not s.get("tools_enabled", True)
+            not _feature_allowed(uid, "tools_enabled")
         )
         cancel = InlineKeyboardMarkup(
             [[InlineKeyboardButton("❌ إنهاء", callback_data="cancel")]]
@@ -1646,11 +1727,15 @@ async def _refresh_publishing_keyboards(bot, user_ids=None):
                 logger.warning("Draft keyboard refresh deferred for %s", uid)
 
 
-async def _commit_admin_change(context, message, mapping, *, actor_id=None, **changes):
+async def _commit_admin_change(context, message, mapping, *, actor_id=None, remove_fields=(), **changes):
     if actor_id is not None and not await _can_use_admin_panel(context.bot, actor_id):
         await message.reply_text(_ADMIN_DENIED)
         return False
+    removed = {key: copy.deepcopy(mapping[key]) for key in remove_fields if key in mapping}
+    for key in remove_fields:
+        mapping.pop(key, None)
     if not _commit_mapping_changes(mapping, **changes):
+        mapping.update(removed)
         await message.reply_text("\u26a0\ufe0f \u062a\u0639\u0630\u0651\u0631 \u062d\u0641\u0638 \u0627\u0644\u062a\u063a\u064a\u064a\u0631. \u0628\u0642\u064a \u0627\u0644\u0625\u0639\u062f\u0627\u062f \u0627\u0644\u0633\u0627\u0628\u0642 \u0641\u0639\u0627\u0644\u064b\u0627.")
         return False
     if set(changes) == {"admin_access_delegates"}:
@@ -1678,6 +1763,99 @@ async def _commit_admin_change(context, message, mapping, *, actor_id=None, **ch
         )
         return False
     return True
+
+
+async def _publishing_permissions_panel(query, context, data):
+    """Administrative views over the existing global/account settings only."""
+    parts = data.split(":")
+    actor = query.from_user.id
+    action = parts[2] if len(parts) > 2 else "home"
+    code = parts[3] if len(parts) > 3 else None
+    back = [("◀️ رجوع", "panel:pub:home"), ("🏠 الرئيسية", "panel:back")]
+    def markup(rows):
+        return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=route) for label, route in row] for row in rows])
+    if action == "home":
+        rows = [[(title, f"panel:pub:f:{key}")] for key, (_, title) in _PUBLISHING_FEATURES.items()]
+        rows += [[("إعدادات الإعادة الحالية", "panel:schedule")], [("عرض الاستطلاعات وحدود الخيارات", "panel:reactions")],
+                 [("صلاحيات الحسابات والوجهات", "panel:permissions")], [("◀️ رجوع", "panel:publishing"), ("🏠 الرئيسية", "panel:back")]]
+        await _panel_replace(query, "صلاحيات ومميزات النشر\nاختر الميزة لإدارة استخدامها وظهورها والاستثناءات الفردية.\nالقفل المركزي يسبق أي تصريح؛ إظهار الزر لا يمنح استخدامه.", reply_markup=markup(rows))
+        return
+    if code not in _PUBLISHING_FEATURES:
+        return
+    feature, title = _PUBLISHING_FEATURES[code]
+    if action == "g":
+        if not await _commit_admin_change(context, query.message, global_settings, actor_id=actor,
+                                          **{feature: not global_settings.get(feature, True)}): return
+        action = "f"
+    if action == "r":
+        if len(parts) != 6 or parts[4] not in _PUBLISHING_ROLES or parts[5] not in ("enabled", "visible"): return
+        policy = copy.deepcopy(global_settings.get("publishing_feature_roles", {}))
+        record = policy.setdefault(feature, {}).setdefault(parts[4], {})
+        record[parts[5]] = not record.get(parts[5], True)
+        if not await _commit_admin_change(context, query.message, global_settings, actor_id=actor, publishing_feature_roles=policy): return
+        action = "f"
+    if action == "find":
+        context.user_data["permission_search_pending"] = True
+        context.user_data["publishing_feature_search"] = code
+        await _panel_replace(query, "أرسل معرّف Telegram موجباً للحساب أو اسمه المعروف. اختيار الحساب لا يمنحه حق النشر في أي مجموعة.",
+            reply_markup=markup([[("◀️ رجوع", f"panel:pub:f:{code}"), ("🏠 الرئيسية", "panel:back")]]))
+        return
+    if action == "xp":
+        caption, keyboard = _permissions_search_page(context.user_data.get("permission_search_query", ""), int(parts[4]), query.from_user, feature_code=code)
+        await _panel_replace(query, caption, reply_markup=keyboard)
+        return
+    if action in ("u", "ue", "uv"):
+        if len(parts) != 5 or not parts[4].isascii() or not parts[4].isdigit() or not 0 < int(parts[4]) < 2**63: return
+        uid = int(parts[4]); profile = get_settings(uid)
+        if action in ("ue", "uv"):
+            visibility = copy.deepcopy(profile.get("publishing_feature_visibility", {}))
+            current = profile.get(feature) if action == "ue" else visibility.get(feature)
+            value = True if current is None else False if current is True else None
+            if action == "ue":
+                kwargs = {feature: value} if value is not None else {}
+                if not await _commit_admin_change(context, query.message, profile, actor_id=actor,
+                    remove_fields=(feature,) if value is None else (), **kwargs): return
+            else:
+                if value is None: visibility.pop(feature, None)
+                else: visibility[feature] = value
+                if not await _commit_admin_change(context, query.message, profile, actor_id=actor, publishing_feature_visibility=visibility): return
+        def state(value): return "وراثة الفئة" if value is None else "مسموح" if value is True else "ممنوع"
+        label = _permissions_user_label(uid, _permissions_user_names(query.from_user))
+        text = (f"{title}\nالحساب: {label}\nالفئة المعروفة: {_PUBLISHING_ROLES[_publishing_role(uid)]}\n"
+                f"القفل المركزي: {'مفتوح' if global_settings.get(feature, True) else 'مقفل'}\n"
+                f"استثناء الاستخدام: {state(profile.get(feature))}\n"
+                f"استثناء الظهور: {state(profile.get('publishing_feature_visibility', {}).get(feature))}\n"
+                f"الإتاحة الفعلية: {'مسموح' if _feature_allowed(uid, feature) else 'ممنوع'}\n"
+                "اضغط للتبديل: وراثة ← سماح ← منع. السماح لا يتجاوز قفل الخدمة أو صلاحيات الوجهة.")
+        await _panel_replace(query, text, reply_markup=markup([
+            [("تغيير استثناء الاستخدام", f"panel:pub:ue:{code}:{uid}")],
+            [("تغيير استثناء الظهور", f"panel:pub:uv:{code}:{uid}")],
+            [("◀️ رجوع للاستثناءات", f"panel:pub:x:{code}:0"), ("🏠 الرئيسية", "panel:back")]]))
+        return
+    if action == "x":
+        users = sorted(uid for uid, profile in admin_settings.items()
+                       if feature in profile or feature in profile.get("publishing_feature_visibility", {}))
+        page = min(max(0, int(parts[4])), max(0, (len(users)-1)//8))
+        rows = [[(_permissions_user_label(uid, _permissions_user_names(query.from_user)), f"panel:pub:u:{code}:{uid}")]
+                for uid in users[page*8:page*8+8]]
+        if page: rows.append([("السابق", f"panel:pub:x:{code}:{page-1}")])
+        if (page+1)*8 < len(users): rows.append([("التالي", f"panel:pub:x:{code}:{page+1}")])
+        rows += [[("إضافة حساب أو البحث عنه", f"panel:pub:find:{code}")],
+                 [("◀️ رجوع للميزة", f"panel:pub:f:{code}"), ("🏠 الرئيسية", "panel:back")]]
+        await _panel_replace(query, f"{title} — استثناءات الحسابات\n{len(users)} حساب؛ الصفحة {page+1}", reply_markup=markup(rows))
+        return
+    if action == "f":
+        policy = global_settings.get("publishing_feature_roles", {}).get(feature, {})
+        rows = [[("قفل مركزي: " + ("مفتوح" if global_settings.get(feature, True) else "مقفل"), f"panel:pub:g:{code}")]]
+        for role, label in _PUBLISHING_ROLES.items():
+            value = policy.get(role, {})
+            rows.append([(label, "noop"),
+                ("استخدام: " + ("✅" if value.get("enabled", True) else "⛔"), f"panel:pub:r:{code}:{role}:enabled"),
+                ("ظهور: " + ("✅" if value.get("visible", True) else "⛔"), f"panel:pub:r:{code}:{role}:visible")])
+        rows += [[("الاستثناءات الفردية للحسابات", f"panel:pub:x:{code}:0")], back]
+        extra = "\nالتفاعلات والاستطلاعات يجب أن تكون مفتوحة أيضاً." if code in ("binary", "poll") else ""
+        await _panel_replace(query, title + "\nهذه افتراضات الفئات؛ استثناء الحساب يسبقها، والقفل المركزي يسبق الجميع."
+            "\nتظل حقوق الوجهة والتصريح المؤقت مطلوبة. الرجوع والإنهاء وإيقاف الإعادة متاحة لصاحب صلاحيتها دائماً." + extra, reply_markup=markup(rows))
 def _campaign_publisher(campaign_id):
     owner = campaign_access.get(campaign_id, {}).get("owner_id")
     if owner is None:
@@ -1719,7 +1897,7 @@ def _user_controls_keyboard(uid):
     rows = [
         [
             InlineKeyboardButton(
-                f"{'✅' if settings.get(key, True) else '⛔'} {label}",
+                f"{'✅' if _feature_allowed(uid, key) else '⛔'} {label}",
                 callback_data=f"perm:user_toggle:{uid}:{key}",
             )
         ]
@@ -1759,14 +1937,16 @@ def keyboard_collecting(user_id=None) -> InlineKeyboardMarkup:
     if user_id is not None and (
         _publishing_restriction(user_id, sessions.get(user_id))
         or (
-            not _is_bot_owner(user_id)
-            and not get_settings(user_id).get("tools_enabled", True)
+            not _feature_allowed(user_id, "tools_enabled")
         )
     ):
         return InlineKeyboardMarkup(
             [[InlineKeyboardButton("❌ إنهاء", callback_data="cancel")]]
         )
-    return InlineKeyboardMarkup([[InlineKeyboardButton("✅ تم", callback_data="done")]])
+    return _publishing_keyboard(InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ تم", callback_data="done")],
+        [InlineKeyboardButton("❌ إنهاء", callback_data="cancel")],
+    ]), user_id)
 
 
 def build_chats_keyboard(
@@ -1809,7 +1989,7 @@ def _fmt_interval(secs: int) -> str:
     return f"{h}س"
 
 
-def build_session_schedule_keyboard(sess: "Session") -> InlineKeyboardMarkup:
+def build_session_schedule_keyboard(sess: "Session", user_id=None) -> InlineKeyboardMarkup:
     if not global_settings.get("scheduling_enabled", True):
         return InlineKeyboardMarkup(
             [[InlineKeyboardButton("⬅️ رجوع", callback_data="back_main")]]
@@ -1891,7 +2071,7 @@ def build_session_schedule_keyboard(sess: "Session") -> InlineKeyboardMarkup:
 
     rows.append([InlineKeyboardButton(f"ℹ️ {status}", callback_data="noop")])
 
-    return InlineKeyboardMarkup(rows)
+    return _publishing_keyboard(InlineKeyboardMarkup(rows), user_id)
 
 
 def _get_reaction_pair(style: str) -> Tuple[str, str]:
@@ -1925,11 +2105,7 @@ def keyboard_ready_options(
     gs = global_settings
     btns: List[List[InlineKeyboardButton]] = []
     if (
-        (user_id is None or not _is_bot_owner(user_id))
-        and (
-            not settings.get("tools_enabled", True)
-            or not settings.get("publishing_enabled", True)
-        )
+        (user_id is not None and not _feature_allowed(user_id, "tools_enabled"))
         or gs.get("maintenance_mode", False)
         or (user_id is not None and _publishing_restriction(user_id, sess))
     ):
@@ -1939,12 +2115,10 @@ def keyboard_ready_options(
 
     # 🎭 التفاعلات — تُعرض فقط إذا مفعّلة مركزيًا + مفعّلة للمشرف + مفعّلة داخل الجلسة
     reactions_allowed = (
-        gs.get("reactions_feature_enabled", True)
-        and settings.get("reactions_feature_enabled", True)
-        and settings.get("default_reactions_enabled", True)
+        user_id is None or _feature_allowed(user_id, "reactions_feature_enabled")
     )
     if not reactions_allowed:
-        btns.append([InlineKeyboardButton("\u274c \u0627\u0644\u062a\u0641\u0627\u0639\u0644\u0627\u062a", callback_data="noop")])
+        btns.append([InlineKeyboardButton("🔒 التفاعلات", callback_data="reactions_menu")])
     else:
         poll_config = getattr(sess, "poll", None)
         if poll_config:
@@ -1975,7 +2149,7 @@ def keyboard_ready_options(
         )
 
     # ⏱️ الجدولة — تُعرض فقط إذا مفعّلة مركزيًا
-    if gs.get("scheduling_enabled", True) and settings.get("scheduling_enabled", True):
+    if user_id is None or _feature_visible(user_id, "scheduling_enabled"):
         if gs.get("schedule_locked", False):
             hrs = max(1, int(gs.get("rebroadcast_interval_seconds", 3600))) // 3600
             total = int(gs.get("rebroadcast_total", 0) or 0)
@@ -2012,9 +2186,7 @@ def keyboard_ready_options(
             btns.append([InlineKeyboardButton(label, callback_data="schedule_menu")])
 
     # 📌 التثبيت — يُعرض فقط إذا مفعّل مركزيًا
-    if gs.get("pin_feature_enabled", True) and settings.get(
-        "pin_feature_enabled", True
-    ):
+    if user_id is None or _feature_visible(user_id, "pin_feature_enabled"):
         pin_on = bool(getattr(sess, "pin_enabled", True))
         btns.append(
             [
@@ -2036,8 +2208,9 @@ def keyboard_ready_options(
         ]
     )
     btns.append([InlineKeyboardButton("👁️ معاينة", callback_data="preview")])
+    btns.append([InlineKeyboardButton("🚀 نشر الآن", callback_data="publish")])
 
-    return InlineKeyboardMarkup(btns)
+    return _publishing_keyboard(InlineKeyboardMarkup(btns), user_id)
 
 
 # =============================
@@ -2088,14 +2261,14 @@ def status_text(sess: "Session", user_id=None) -> str:
         user_id is not None
         and not _feature_allowed(user_id, "reactions_feature_enabled")
     ):
-        reacts_part = "تفاعلات معطّلة مركزيًا"
+        reacts_part = "تفاعلات معطّلة مركزياً" if not gs.get("reactions_feature_enabled", True) else "تفاعلات غير متاحة للحساب"
     else:
         reacts_part = f"تفاعلات {check if use_reacts else cross}"
 
     if not gs.get("pin_feature_enabled", True) or (
         user_id is not None and not _feature_allowed(user_id, "pin_feature_enabled")
     ):
-        pin_part = "تثبيت معطّل مركزيًا"
+        pin_part = "تثبيت معطّل مركزياً" if not gs.get("pin_feature_enabled", True) else "تثبيت غير متاح للحساب"
     else:
         pin_part = f"تثبيت {'📌' if pin_enabled else cross}"
 
@@ -2309,7 +2482,7 @@ def _poll_ui_markup(sess, user_id=None):
         ]
     elif stage == "input":
         rows = [[button("رجوع", "back_options"), button("إلغاء", "cancel")]]
-    return InlineKeyboardMarkup(rows)
+    return _publishing_keyboard(InlineKeyboardMarkup(rows), user_id)
 
 
 def _poll_ui_status(sess):
@@ -2518,6 +2691,7 @@ async def _handle_poll_ui_callback(query, context, sess, action, revision):
             if kind == "binary":
                 sess.poll = None
                 sess.use_reactions = True
+                get_settings(uid)["default_reactions_enabled"] = True
                 sess.poll_ui = None
                 await push_panel(context, uid, sess, "تم اختيار التفاعل الثنائي. تابع إعداد النشر.")
                 save_state()
@@ -2626,6 +2800,7 @@ async def _handle_poll_ui_callback(query, context, sess, action, revision):
                 return
             sess.poll = copy.deepcopy(ui["poll"])
             sess.use_reactions = True
+            get_settings(uid)["default_reactions_enabled"] = True
             sess.poll_ui = None
             sess.poll_edit_pending = False
             await push_panel(context, uid, sess, "تم اعتماد التفاعلات. تابع إلى اختيار المجموعات أو الجدولة أو النشر.")
@@ -2816,7 +2991,7 @@ async def cmd_temp_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     granter = update.effective_user
-    if not get_settings(granter.id).get("tools_enabled", True):
+    if not _feature_allowed(granter.id, "tools_enabled"):
         await update.message.reply_text("🔒 أدوات النشر متوقفة لهذا المستخدم.")
         return
     if not await is_admin_in_chat(context, chat.id, granter.id):
@@ -3089,11 +3264,13 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     }:
         return
 
+    if not _feature_allowed(user_id, "tools_enabled"):
+        await msg.reply_text(_feature_denial(user_id, "tools_enabled"))
+        return
+
     # تجاهل نص فارغ صِرف
     if sess and sess.poll_ui and sess.poll_ui.get("stage") == "input" and msg.text is not None:
-        if not _feature_allowed(user_id, "reactions_feature_enabled") or (
-            not _is_bot_owner(user_id) and not s.get("tools_enabled", True)
-        ):
+        if not _feature_allowed(user_id, "custom_polls_enabled"):
             await msg.reply_text("إعداد التفاعلات متوقف لهذا الحساب.")
             return
         if await _handle_poll_ui_text(update, context, sess):
@@ -3114,6 +3291,9 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     # --------- استقبال المحتوى ---------
+    if sess.stage in ("ready_options", "choosing_chats") and not _feature_allowed(user_id, "edit_content_enabled"):
+        await msg.reply_text(_feature_denial(user_id, "edit_content_enabled"))
+        return
 
     # نص منفرد (ليس ضمن ألبوم)
     if msg.text is not None and not getattr(msg, "media_group_id", None):
@@ -3270,10 +3450,15 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
+    feature = _publishing_button_feature(data)
+    if feature and not _feature_allowed(user_id, feature):
+        await query.answer(_feature_denial(user_id, feature), show_alert=True)
+        return
+
     if data not in ("cancel", "clear", "noop"):
         restriction = _publishing_restriction(user_id, sess)
         if restriction or (
-            not _is_bot_owner(user_id) and not s.get("tools_enabled", True)
+            not _feature_allowed(user_id, "tools_enabled")
         ):
             await query.message.reply_text(
                 restriction or "🔒 أدوات النشر متوقفة لهذا المستخدم."
@@ -3281,7 +3466,6 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if data.startswith(("reactions_", "toggle_reactions")) and (
             not _feature_allowed(user_id, "reactions_feature_enabled")
-            or not s.get("default_reactions_enabled", True)
         ):
             await query.answer(
                 "🔒 أدوات التفاعلات متوقفة لهذا المستخدم.", show_alert=True
@@ -3308,6 +3492,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             revision = int(raw_revision)
         except (TypeError, ValueError):
             await query.answer("هذا الزر غير صالح.", show_alert=True)
+            return
+        if (sess.poll_ui and sess.poll_ui.get("stage") not in ("reaction", "styles")
+                and action not in ("cancel", "back", "back_options", "type:none")
+                and not _feature_allowed(user_id, "custom_polls_enabled")):
+            await query.answer(_feature_denial(user_id, "custom_polls_enabled"), show_alert=True)
             return
         await _handle_poll_ui_callback(query, context, sess, action, revision)
         return
@@ -3437,7 +3626,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await push_panel(context, user_id, sess, f"\u0627\u0644\u062c\u062f\u0648\u0644\u0629 \u0645\u0642\u0641\u0644\u0629 \u0645\u0631\u0643\u0632\u064a\u0627\u064b: \u0643\u0644 {hours} \u0633\u0627\u0639\u0629\u060c {global_settings['rebroadcast_total']} \u0645\u0631\u0627\u062a.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("\u0631\u062c\u0648\u0639", callback_data="back_main")]]))
         else:
             schedule_label = "\u0645\u0641\u0639\u0644\u0629" if sess.schedule_active else "\u063a\u064a\u0631 \u0645\u0641\u0639\u0644\u0629"
-            await push_panel(context, user_id, sess, f"\u0627\u0644\u0625\u0639\u062f\u0627\u062f \u0627\u0644\u062d\u0627\u0644\u064a: \u0643\u0644 {sess.rebroadcast_interval_seconds // 3600} \u0633\u0627\u0639\u0629\u060c {sess.rebroadcast_total} \u0645\u0631\u0627\u062a.\n\u0627\u0644\u062d\u0627\u0644\u0629: {schedule_label}", reply_markup=build_session_schedule_keyboard(sess))
+            await push_panel(context, user_id, sess, f"\u0627\u0644\u0625\u0639\u062f\u0627\u062f \u0627\u0644\u062d\u0627\u0644\u064a: \u0643\u0644 {sess.rebroadcast_interval_seconds // 3600} \u0633\u0627\u0639\u0629\u060c {sess.rebroadcast_total} \u0645\u0631\u0627\u062a.\n\u0627\u0644\u062d\u0627\u0644\u0629: {schedule_label}", reply_markup=build_session_schedule_keyboard(sess, user_id))
         return
 
     if data.startswith("ssched_count:") or data.startswith("ssched_int:"):
@@ -3454,7 +3643,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             sess.rebroadcast_interval_seconds = max(1, value)
         hours = max(1, int(sess.rebroadcast_interval_seconds)) // 3600
-        await push_panel(context, user_id, sess, f"\u0627\u0644\u0625\u0639\u062f\u0627\u062f \u0627\u0644\u062d\u0627\u0644\u064a: \u0643\u0644 {hours} \u0633\u0627\u0639\u0629\u060c {sess.rebroadcast_total} \u0645\u0631\u0627\u062a.", reply_markup=build_session_schedule_keyboard(sess))
+        await push_panel(context, user_id, sess, f"\u0627\u0644\u0625\u0639\u062f\u0627\u062f \u0627\u0644\u062d\u0627\u0644\u064a: \u0643\u0644 {hours} \u0633\u0627\u0639\u0629\u060c {sess.rebroadcast_total} \u0645\u0631\u0627\u062a.", reply_markup=build_session_schedule_keyboard(sess, user_id))
         save_state()
         return
 
@@ -3937,7 +4126,7 @@ def _campaign_schedule_lines(campaign_id=None):
             else "\u0645\u062a\u0648\u0642\u0641"
             if global_settings.get("maintenance_mode", False)
             or not _feature_allowed(payload.get("owner_id"), "scheduling_enabled")
-            or not get_settings(payload.get("owner_id")).get("publishing_enabled", True)
+            or not _feature_allowed(payload.get("owner_id"), "publishing_enabled")
             else "\u0628\u0627\u0646\u062a\u0638\u0627\u0631 \u0627\u0644\u0627\u0633\u062a\u0639\u0627\u062f\u0629"
             if rec.get("recovery_issue")
             else "\u062c\u0627\u0631\u064d"
@@ -4645,6 +4834,7 @@ async def send_post_one_chat(
         publisher_id is not None
         and (
             not _feature_allowed(publisher_id, "reactions_feature_enabled")
+            or not _feature_allowed(publisher_id, "custom_polls_enabled" if getattr(sess, "poll", None) else "binary_reactions_enabled")
             or not get_settings(publisher_id).get("default_reactions_enabled", True)
         )
     ):
@@ -4879,8 +5069,7 @@ async def publish_to_chats(
         if mid:
             if (
                 (not is_rebroadcast)
-                and global_settings.get("pin_feature_enabled", True)
-                and get_settings(user_id).get("pin_feature_enabled", True)
+                and _feature_allowed(user_id, "pin_feature_enabled")
                 and getattr(sess, "pin_enabled", True)
             ):
                 try:
@@ -4921,9 +5110,7 @@ async def rebroadcast_job(ctx: ContextTypes.DEFAULT_TYPE):
         _release_locked()
         or global_settings.get("maintenance_mode", False)
         or not _feature_allowed(ctx.job.data.get("owner_id"), "scheduling_enabled")
-        or not get_settings(ctx.job.data.get("owner_id")).get(
-            "publishing_enabled", True
-        )
+        or not _feature_allowed(ctx.job.data.get("owner_id"), "publishing_enabled")
     ):
         return
     name = ctx.job.name
@@ -5059,9 +5246,7 @@ def _install_rebroadcast_job(app_or_ctx, name, rec):
         _release_locked()
         or global_settings.get("maintenance_mode", False)
         or not _feature_allowed(rec["payload"].get("owner_id"), "scheduling_enabled")
-        or not get_settings(rec["payload"].get("owner_id")).get(
-            "publishing_enabled", True
-        )
+        or not _feature_allowed(rec["payload"].get("owner_id"), "publishing_enabled")
     ):
         for job in existing:
             job.schedule_removal()
@@ -5202,9 +5387,7 @@ async def schedule_rebroadcast(
             )
         _install_rebroadcast_job(app_or_ctx, name, active_rebroadcasts[name])
         return
-    if not _feature_allowed(user_id, "scheduling_enabled") or not get_settings(
-        user_id
-    ).get("publishing_enabled", True):
+    if not _feature_allowed(user_id, "scheduling_enabled") or not _feature_allowed(user_id, "publishing_enabled"):
         raise RuntimeError("Scheduling permission is disabled for this publisher")
     interval_seconds, total_times = int(interval_seconds), int(total_times)
     if interval_seconds <= 0 or total_times <= 0:
@@ -6068,7 +6251,7 @@ def _permissions_admin_page(chat_id, admins, page):
     )
 
 
-def _permissions_search_page(text, page, known_user=None):
+def _permissions_search_page(text, page, known_user=None, *, feature_code=None):
     names = _permissions_user_names(known_user)
     term = text.strip().removeprefix("name:").strip()
     if not term or len(term) > 128:
@@ -6091,12 +6274,13 @@ def _permissions_search_page(text, page, known_user=None):
     keyboard, caption = _permissions_page(
         entries,
         page,
-        "perm:search_page",
+        f"panel:pub:xp:{feature_code}" if feature_code in _PUBLISHING_FEATURES else "perm:search_page",
         lambda uid: [
             InlineKeyboardButton(
-                _permissions_user_label(uid, names), callback_data=f"perm:user:{uid}"
+                _permissions_user_label(uid, names), callback_data=f"panel:pub:u:{feature_code}:{uid}" if feature_code in _PUBLISHING_FEATURES else f"perm:user:{uid}"
             )
         ],
+        back=f"panel:pub:x:{feature_code}:0" if feature_code in _PUBLISHING_FEATURES else "panel:permissions",
     )
     return f"🔎 نتائج البحث\n{caption}\nالعرض والبحث لا يمنحان أي صلاحيات.", keyboard
 
@@ -6115,7 +6299,8 @@ async def _permissions_search_input(update, context):
         await update.effective_message.reply_text("أرسل الاسم المعروف أو المعرّف كنص.")
         return True
     try:
-        caption, keyboard = _permissions_search_page(text, 0, update.effective_user)
+        caption, keyboard = _permissions_search_page(text, 0, update.effective_user,
+            feature_code=context.user_data.get("publishing_feature_search"))
     except ValueError:
         await update.effective_message.reply_text(
             "أرسل اسماً معروفاً أو معرّف مستخدم موجباً صالحاً (128 حرفاً كحد أقصى)."
@@ -6123,7 +6308,8 @@ async def _permissions_search_input(update, context):
         return True
     context.user_data["permission_search_query"] = text.strip()
     context.user_data.pop("permission_search_pending", None)
-    await update.effective_message.reply_text(caption, reply_markup=keyboard)
+    sent = await update.effective_message.reply_text(caption, reply_markup=keyboard)
+    _ACTIVE_ADMIN_UI[update.effective_user.id] = (update.effective_chat.id, sent.message_id)
     return True
 
 
@@ -6144,6 +6330,7 @@ async def list_authorized_chats(
         try:
             member = await context.bot.get_chat_member(cid, user_id)
             if member.status in ("administrator", "creator"):
+                known_chats_admins.setdefault(cid, {})[user_id] = member.user.full_name
                 # استبعد المحظورين لهذه الوجهة
                 blocked = group_permissions.setdefault(cid, {}).setdefault(
                     "blocked_admins", set()
@@ -6151,6 +6338,9 @@ async def list_authorized_chats(
                 if user_id in blocked:
                     continue
                 admin_chats.append(cid)
+            else:
+                known_chats_admins.get(cid, {}).pop(user_id, None)
+                known_chats_admins.get(cid, {}).pop(str(user_id), None)
         except Exception:
             continue
     admin_chats = sorted(
@@ -6222,6 +6412,7 @@ def _admin_schedule_keyboard():
 def panel_main_keyboard(user_id=None) -> InlineKeyboardMarkup:
     gs = global_settings
     rows = [
+        [InlineKeyboardButton("📢 إدارة النشر", callback_data="panel:publishing")],
         [InlineKeyboardButton("🛡️ حماية المجموعات", callback_data="protect:home")],
         [InlineKeyboardButton("📊 التقارير والإحصائيات", callback_data="report:home")],
         [InlineKeyboardButton("🗂️ مجموعات وقنوات النشر", callback_data="panel:destinations")],
@@ -6332,6 +6523,10 @@ def _admin_navigation_parent(route):
         return None
     family, action = parts[:2]
     if family == "panel":
+        if action == "publishing":
+            return "panel:back"
+        if action == "pub":
+            return "panel:publishing" if len(parts) < 3 or parts[2] == "home" else "panel:pub:home"
         if action in ("back", "exit"):
             return None
         if action == "sched_stop_menu" or action == "sched_stop":
@@ -6484,11 +6679,28 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
 
     if not await _can_use_admin_panel(context.bot, user_id):
         return
+
+    if data == "panel:publishing":
+        await _panel_replace(query, "إدارة النشر", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("صلاحيات ومميزات النشر", callback_data="panel:pub:home")],
+            [InlineKeyboardButton("مجموعات وقنوات النشر", callback_data="panel:destinations")],
+            [InlineKeyboardButton("◀️ رجوع", callback_data="panel:back"), InlineKeyboardButton("🏠 الرئيسية", callback_data="panel:back")],
+        ]))
+        return
+    if data.startswith("panel:pub:"):
+        if data.split(":")[2] != "find":
+            context.user_data.pop("permission_search_pending", None)
+        try:
+            await _publishing_permissions_panel(query, context, data)
+        except (ValueError, IndexError):
+            await query.answer("قائمة أو حساب غير صالح.", show_alert=True)
+        return
     if data.startswith("panel:access"):
         await _handle_admin_access(query, context, data)
         return
     _ADMIN_ACCESS_PENDING.discard(user_id)
     if data == "perm:search":
+        context.user_data.pop("publishing_feature_search", None)
         if panel_state.get(user_id) == PANEL_WAIT_REACTION_PROMPT:
             panel_state.pop(user_id, None)
         context.user_data["permission_search_pending"] = True
@@ -6564,7 +6776,7 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 query.message,
                 policy,
                 actor_id=user_id,
-                **{field: not policy.get(field, True)},
+                **{field: not _feature_value(target, field, "enabled")},
             ):
                 return
         await _panel_replace(

@@ -450,7 +450,7 @@ class ProtectionConsole:
         return True
 
     async def ensure_pin(self, bot, uid, mid):
-        if uid == self.h.get("TG_BACKUP_CHAT_ID"):
+        if uid <= 0 or uid == self.h.get("TG_BACKUP_CHAT_ID"):
             return
         record = self.panels().get(str(uid), {})
         if record.get("delivery_blocked") or record.get("pin_blocked") or record.get("retry_at", 0) > time.time():
@@ -459,7 +459,9 @@ class ProtectionConsole:
             chat = await self.panel_request(bot, uid, "pin_lookup", bot.get_chat, chat_id=uid)
             pinned = getattr(chat, "pinned_message", None)
             record["pin_confirmed"] = bool(pinned and pinned.message_id == mid)
-            if not pinned:
+            # Telegram can keep multiple pins; its latest pin is not an obstacle.
+            # Pin only our message, without unpinning or deleting any other one.
+            if not record["pin_confirmed"]:
                 await self.panel_request(bot, uid, "pin", bot.pin_chat_message,
                     chat_id=uid, message_id=mid, disable_notification=True)
                 record["pin_confirmed"] = True
