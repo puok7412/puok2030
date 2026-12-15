@@ -417,17 +417,24 @@ def free_moderation_overlay(flags, text, profile, reference_enabled):
 
 
 def free_visual_overlay(flags, text, profile, reference_enabled):
-    """Standalone image flags go to review; independent solicitation is
-    required for automatic sanctions. Never use a vision score alone as proof.
+    """Evaluate fresh images without requiring a known image hash or caption.
+
+    Only an actual provider sexual flag at a very high score can confirm a
+    standalone image. Weaker signals remain review-only, and corrections,
+    protected discussion, minor-safety holds and category opt-outs are retained.
     """
     if (not flags or not reference_enabled.get("sexual", True)
             or "sexual" not in flags or free_visual_child_hold(text)):
         return None
-    # Image-only scores are independent of caption/OCR context.
-    if not flags.get("_review_only") and not profile.get("protected") and flags["sexual"] >= .95:
-        context = free_moderation_overlay(flags, text, profile, reference_enabled)
-        if context and context[0] == "confirmed":
-            return ("confirmed", "sexual", "free_ai_visual_sexual_corroborated")
+    if not flags.get("_review_only") and not profile.get("protected"):
+        # Treat the provider's own flagged classification as required evidence;
+        # never turn a near-threshold numeric score into a punitive decision.
+        if flags.get("_provider_flagged") is True and flags["sexual"] >= .98:
+            return ("confirmed", "sexual", "free_ai_visual_explicit_high_confidence")
+        if flags["sexual"] >= .95:
+            context = free_moderation_overlay(flags, text, profile, reference_enabled)
+            if context and context[0] == "confirmed":
+                return ("confirmed", "sexual", "free_ai_visual_sexual_corroborated")
     return ("suspect", "sexual", "free_ai_visual_sexual_review")
 
 

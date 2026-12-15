@@ -4323,6 +4323,8 @@ class GroupProtection:
                                 if not images and result.get("frames") == 1:
                                     jpeg = await asyncio.to_thread(media_analysis.prepare_moderation_jpeg, bytes(payload))
                                     images = [jpeg] if jpeg else []
+                                if not images:
+                                    self.trace("free_ai", cid, mid, modality="image", result="no_moderation_frame")
                                 for jpeg in images[:media_analysis.MAX_FRAMES]:
                                     await self.apply_visual_moderation(bot, cid, uid, mid, enriched, generation, received, jpeg)
             except Exception as exc:
@@ -4561,6 +4563,9 @@ class GroupProtection:
             and archive_key not in view.get("auto_entries", {}) and archive_key not in view.get("auto_archive_overrides", {}))
         status, flags = await self.free_ai.scan_image(jpeg, text)
         if status not in ("ok", "cached"):
+            # Make image API failures visible in the operational diagnostics;
+            # never silently present an unscanned image as a clean verdict.
+            self.free_ai_diagnostic(cid, mid, "image_" + str(status))
             self.trace("free_ai", cid, mid, modality="image", result=status, local_protection="continues")
             return
         self.free_ai_success(cid, mid, "image", status, flags)
