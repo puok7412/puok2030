@@ -403,12 +403,26 @@ class ProtectionConsole:
             if time.monotonic() - self.description_at >= 300:
                 self.description_at = time.monotonic()
                 counts = self.stats()
-                description = ("OK | إدارة النشر وحماية المحتوى\n"
-                    f"المجموعات المتصلة: {self.network_groups()} مجموعة\n"
-                    f"رصد: {sum(v[0] for v in counts.values())} | معالجة: {sum(v[1] for v in counts.values())}\n"
-                    "أرسل المحتوى المشتبه به للتحقق. اضغط بدء التشغيل للاستفادة من الخدمات.")
+                footer = "✦ © 2026 جميع الحقوق محفوظة لأبو ثامر الطيب ✦"
+                description = (
+                    "🛡️ مركز إدارة النشر وحماية المحتوى\n"
+                    "🤖 OK | إدارة وحماية المجموعات\n\n"
+                    f"🌐 المجموعات المتصلة: {self.network_groups():,}\n"
+                    f"🔎 المحتوى المرصود: {sum(v[0] for v in counts.values()):,}\n"
+                    f"✅ المخالفات المعالجة: {sum(v[1] for v in counts.values()):,}\n\n"
+                    "📢 النشر والإعلان • 🗳️ الاستطلاعات\n"
+                    "📊 الإحصائيات والتقارير • 🛡️ رصد المخالفات\n\n"
+                    "📩 أرسل المحتوى المشتبه به للتحقق\n"
+                    "▶️ اضغط «بدء» للاستفادة من الخدمات\n\n"
+                    + footer
+                )
                 if not self.public_enabled():
-                    description = "OK | إدارة النشر وحماية المحتوى. اضغط بدء التشغيل للاستفادة من الخدمات."
+                    description = (
+                        "🛡️ مركز إدارة النشر وحماية المحتوى\n"
+                        "🤖 OK | نشر • استطلاعات • إحصائيات • حماية\n\n"
+                        "▶️ اضغط «بدء» للاستفادة من الخدمات\n\n"
+                        + footer
+                    )
                 if description != self.description_value:
                     try:
                         await context.bot.set_my_description(description=description)
