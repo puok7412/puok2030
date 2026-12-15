@@ -21,6 +21,8 @@ MAX_FRAMES = 3
 MAX_ANIMATION_FRAMES = 300
 MAX_VIDEO_SECONDS = 180
 OCR_TIMEOUT_SECONDS = 4
+MODERATION_IMAGE_MAX_SIDE = 768
+MODERATION_IMAGE_MAX_BYTES = 512 * 1024
 
 
 def configure_tesseract() -> bool:
@@ -190,6 +192,34 @@ def _video_inputs(data: bytes) -> list[Any]:
             except Exception:
                 continue
         return frames
+
+
+def prepare_moderation_jpeg(data: bytes) -> bytes:
+    """Decode one static image, downsample, re-encode without original metadata.
+
+    Never send the original file, metadata, animation or video. Limit size
+    before decode. This helper is local only and never persists image bytes.
+    """
+    from PIL import Image, ImageOps
+    if not isinstance(data, bytes) or not data or len(data) > MAX_DOWNLOAD_BYTES:
+        return b""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if (image.width * image.height > MAX_PIXELS
+                    or int(getattr(image, "n_frames", 1)) != 1):
+                return b""
+            oriented = ImageOps.exif_transpose(image)
+            rgb = oriented.convert("RGB")
+            rgb.thumbnail((MODERATION_IMAGE_MAX_SIDE, MODERATION_IMAGE_MAX_SIDE), Image.Resampling.LANCZOS)
+            # New pixel-only surface prevents EXIF/ICC/comment propagation.
+            clean = Image.new("RGB", rgb.size)
+            clean.paste(rgb)
+            buffer = io.BytesIO()
+            clean.save(buffer, format="JPEG", quality=82, optimize=True)
+            payload = buffer.getvalue()
+            return payload if 0 < len(payload) <= MODERATION_IMAGE_MAX_BYTES else b""
+    except Exception:
+        return b""
 
 
 def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "") -> dict[str, Any]:

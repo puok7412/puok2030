@@ -7,6 +7,7 @@ safe result to review; it never returns a punitive decision.
 from __future__ import annotations
 
 import os
+import base64
 import threading
 import unicodedata
 from pathlib import Path
@@ -277,6 +278,8 @@ _FREE_CACHE_MAX = 1024
 _FREE_CACHE_TTL = 600
 _FREE_RATE_WINDOW = 60
 _FREE_MAX_CALLS_PER_MINUTE = 120
+_FREE_MAX_IMAGE_CALLS_PER_MINUTE = 40
+_FREE_MAX_IMAGE_BYTES = 512 * 1024
 
 
 def free_moderation_enabled():
@@ -286,8 +289,8 @@ def free_moderation_enabled():
 def free_moderation_input(text):
     """Minimize contact identifiers. Only message text, never Telegram metadata.
 
-    Do not send actual/suspected CSAM, images, or attachments. Text containing
-    recognizable minor-related sexual danger stays in the local review flow.
+    This input builder handles text only. The separate image path has its own
+    child-safety gate. Recognizable minor-related sexual danger stays local.
     Redaction is not a guarantee of anonymity for names in free-form prose.
     """
     if not isinstance(text, str):
@@ -313,13 +316,30 @@ def free_child_safety_hold(text):
     return any(adaptive.dense(c) in body for c in minor) and any(adaptive.dense(c) in body for c in sexual)
 
 
+def free_visual_child_hold(text):
+    """Do not upload media with any known/suspected child-safety cues.
+
+    This cannot identify the age of a person in an unlabelled image; it is not
+    a CSAM classifier. Known/suspected CSAM must stay outside this endpoint.
+    """
+    import adaptive_protection as adaptive
+    dense = adaptive.dense(text)
+    words = ("طفل", "طفله", "اطفال", "قاصر", "قاصره", "قاصرين", "صغيره", "صغيرات",
+             "مراهق", "مراهقه", "تحت18", "دون18", "اقلمن18", "تحتالسن",
+             "minor", "child", "underage", "under18", "teen", "csam", "schoolgirl", "schoolboy")
+    normalized = adaptive.normalized(text)
+    return (free_child_safety_hold(text)
+            or any(adaptive.dense(word) in dense for word in words)
+            or bool(re.search(r"(?<!\d)(?:[1-9]|1[0-7])\s*(?:سنه|عاما|عام|years? old|yo)(?!\w)", normalized)))
+
+
 def free_moderation_candidate(level, reason, text):
     if level == "confirmed" or reason in _FREE_SKIP_REASONS or not free_moderation_enabled():
         return False
     return not free_child_safety_hold(text) and bool(free_moderation_input(text))
 
 
-def parse_free_moderation(payload):
+def parse_free_moderation(payload, *, image_only=False):
     """Strictly read a single moderation response; flags are not guilt scores."""
     try:
         result = payload["results"]
@@ -330,7 +350,10 @@ def parse_free_moderation(payload):
         if not isinstance(categories, dict) or not isinstance(scores, dict):
             return None
         out = {}
-        for key in _FREE_CATEGORIES:
+        applied = entry.get("category_applied_input_types", {})
+        if image_only and (not isinstance(applied, dict) or "image" not in applied.get("sexual", ())):
+            return None
+        for key in (("sexual",) if image_only else _FREE_CATEGORIES):
             if categories.get(key) is not True:
                 continue
             score = scores.get(key)
@@ -384,6 +407,21 @@ def free_moderation_overlay(flags, text, profile, reference_enabled):
     return None
 
 
+def free_visual_overlay(flags, text, profile, reference_enabled):
+    """Standalone image flags go to review; independent solicitation is
+    required for automatic sanctions. Never use a vision score alone as proof.
+    """
+    if (not flags or not reference_enabled.get("sexual", True)
+            or "sexual" not in flags or free_visual_child_hold(text)):
+        return None
+    # Image-only scores are independent of caption/OCR context.
+    if not profile.get("protected") and flags["sexual"] >= .95:
+        context = free_moderation_overlay(flags, text, profile, reference_enabled)
+        if context and context[0] == "confirmed":
+            return ("confirmed", "sexual", "free_ai_visual_sexual_corroborated")
+    return ("suspect", "sexual", "free_ai_visual_sexual_review")
+
+
 class FreeModeration:
     """Bounded cache and rate budget. API HTTP calls are triggered by input,
     never by a timer. No key/URLs/message text in logs or persisted storage.
@@ -392,8 +430,11 @@ class FreeModeration:
         self.cache = OrderedDict()
         self.pending = {}
         self.calls = deque()
+        self.image_calls = deque()
         self.cooldown_until = 0.0
+        self.image_cooldown_until = 0.0
         self.last_status = "not_checked"
+        self.last_image_status = "not_checked"
 
     def status_label(self):
         if not free_moderation_enabled():
@@ -404,13 +445,37 @@ class FreeModeration:
             return "بانتظار أول رسالة قابلة للفحص"
         return "متعذر مؤقتاً؛ الرصد المحلي مستمر"
 
+    def image_status_label(self):
+        if not free_moderation_enabled():
+            return "غير مفعل"
+        if self.last_image_status == "ok":
+            return "متاح (نجح آخر فحص بصري)"
+        if self.last_image_status == "not_checked":
+            return "بانتظار أول صورة قابلة للفحص"
+        return "متعذر مؤقتاً؛ OCR والرصد المحلي مستمران"
+
     async def scan(self, raw_text):
         if not free_moderation_enabled() or free_child_safety_hold(raw_text):
             return "skipped", {}
         text = free_moderation_input(raw_text)
         if not text:
             return "skipped", {}
-        key = hashlib.sha256(text.encode("utf-8")).digest()
+        key = hashlib.sha256(b"text:" + text.encode("utf-8")).digest()
+        return await self._scan(key, text, image_only=False)
+
+    async def scan_image(self, jpeg, context_text=""):
+        # No external URL, attachment metadata, raw identifiers, or captions
+        # are passed to the image API. OCR/caption stays local for corroboration.
+        if (not free_moderation_enabled() or free_visual_child_hold(context_text)
+                or not isinstance(jpeg, bytes) or not jpeg.startswith(b"\xff\xd8")
+                or not 4 <= len(jpeg) <= _FREE_MAX_IMAGE_BYTES):
+            return "skipped", {}
+        key = hashlib.sha256(b"image:" + jpeg).digest()
+        # A data URL is generated here; no user-provided URL is ever fetched.
+        data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+        return await self._scan(key, [{"type": "image_url", "image_url": {"url": data_url}}], image_only=True)
+
+    async def _scan(self, key, content, *, image_only):
         now = time.monotonic()
         cached = self.cache.get(key)
         if cached and now - cached[0] < _FREE_CACHE_TTL:
@@ -418,15 +483,26 @@ class FreeModeration:
             return "cached", dict(cached[1])
         if key in self.pending:
             return await self.pending[key]
-        if now < self.cooldown_until:
+        if now < self.cooldown_until or (image_only and now < self.image_cooldown_until):
+            setattr(self, "last_image_status" if image_only else "last_status", "cooldown")
             return "cooldown", {}
         while self.calls and now - self.calls[0] >= _FREE_RATE_WINDOW:
             self.calls.popleft()
         if len(self.calls) >= _FREE_MAX_CALLS_PER_MINUTE:
-            self.last_status = "local_rate_limit"
+            if image_only:
+                self.last_image_status = "local_rate_limit"
+            else:
+                self.last_status = "local_rate_limit"
             return "local_rate_limit", {}
+        if image_only:
+            while self.image_calls and now - self.image_calls[0] >= _FREE_RATE_WINDOW:
+                self.image_calls.popleft()
+            if len(self.image_calls) >= _FREE_MAX_IMAGE_CALLS_PER_MINUTE:
+                self.last_image_status = "local_rate_limit"
+                return "local_rate_limit", {}
+            self.image_calls.append(now)
         self.calls.append(now)
-        task = asyncio.create_task(self._request(text))
+        task = asyncio.create_task(self._request(content, image_only=True) if image_only else self._request(content))
         self.pending[key] = task
         try:
             status, flags = await task
@@ -440,33 +516,40 @@ class FreeModeration:
             if self.pending.get(key) is task:
                 self.pending.pop(key, None)
 
-    async def _request(self, text):
+    async def _request(self, content, *, image_only=False):
         # httpx is already a required dependency of python-telegram-bot.
         # Do not follow redirects, invoke Responses, Chat Completions, or
         # honor any override of the fixed free endpoint / fixed model.
         key = os.getenv(FREE_MODERATION_KEY, "").strip()
         if not key:
             return "skipped", {}
+        status_attr = "last_image_status" if image_only else "last_status"
         try:
             import httpx
-            async with httpx.AsyncClient(timeout=httpx.Timeout(3.5), follow_redirects=False,
+            timeout = 8 if image_only else 4
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout - .5), follow_redirects=False,
                                          trust_env=False) as client:
                 response = await asyncio.wait_for(
                     client.post(FREE_MODERATION_URL,
                                 headers={"Authorization":"Bearer "+key},
-                                json={"model":FREE_MODERATION_MODEL,"input":text}), timeout=4)
+                                json={"model":FREE_MODERATION_MODEL,"input":content}), timeout=timeout)
             if response.status_code != 200:
-                self.last_status = "http_unavailable"
-                self.cooldown_until = time.monotonic() + (300 if response.status_code in (401,402,403) else 60)
+                setattr(self, status_attr, "http_unavailable")
+                # The same key and account budget are shared, but malformed
+                # image input or an image-only transport failure must not pause text.
+                if image_only and response.status_code not in (401,402,403,429):
+                    self.image_cooldown_until = time.monotonic() + 60
+                else:
+                    self.cooldown_until = time.monotonic() + (300 if response.status_code in (401,402,403) else 60)
                 return f"http_{response.status_code}", {}
-            flags = parse_free_moderation(response.json())
+            flags = parse_free_moderation(response.json(), image_only=image_only)
             if flags is None:
-                self.last_status = "invalid_response"
-                self.cooldown_until = time.monotonic() + 30
+                setattr(self, status_attr, "invalid_response")
+                setattr(self, "image_cooldown_until" if image_only else "cooldown_until", time.monotonic() + 30)
                 return "invalid_response", {}
-            self.last_status = "ok"
+            setattr(self, status_attr, "ok")
             return "ok", flags
         except Exception:
-            self.last_status = "unavailable"
-            self.cooldown_until = time.monotonic() + 15
+            setattr(self, status_attr, "unavailable")
+            setattr(self, "image_cooldown_until" if image_only else "cooldown_until", time.monotonic() + 15)
             return "unavailable", {}

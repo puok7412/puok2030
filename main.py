@@ -9025,6 +9025,7 @@ async def _startup():
     protection.generation += 1
     media_status = media_analysis.runtime_tools_status()
     logger.info("free_moderation status=%s endpoint=moderations-only", protection.free_ai.status_label())
+    logger.info("free_visual_moderation status=%s endpoint=moderations-only", protection.free_ai.image_status_label())
     logger.info(
         "أدوات تحليل الوسائط | OCR=%s اللغات=%s FFmpeg=%s",
         "متاح" if media_status["ocr_available"] else "غير متاح",

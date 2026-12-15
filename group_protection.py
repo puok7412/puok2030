@@ -468,6 +468,16 @@ def contextual_arabic_verdict(text, profile, enabled):
         explicit = any(adaptive.dense(x) in dense for x in ("قحبة", "قحبات", "قحاب", "شرموطة", "شراميط", "متناكة", "متناك", "دعارة", "سكس", "اباحية"))
         offer = has("اللي يبي", "الي يبي", "من يبي", "مين يبي", "اللي يبغى", "عندي", "متوفر", "للتعارف", "لللقاء")
         person = has("بنت", "بنات", "حرمة", "حريم", "جسم", "لقاء", "صور")
+        explicit_media = has("مقاطع جنسية", "مقاطع اباحية", "صور جنسية", "صور اباحية",
+                             "فيديوهات جنسية", "فيديوهات اباحية", "محتوى اباحي", "محتوى جنسي صريح")
+        media_offer = offer or has("للراغبين", "لمن يرغب", "من يريد", "للمشاهدة", "مشاهدة", "للبيع")
+        # Questions, reports and education never become punishable on these terms alone.
+        if (explicit_media and media_offer and invite
+                and not profile.get("protected")
+                and not set(profile.get("signals", ())) & {"warning", "question"}
+                and not _REPORT_OR_EXPLANATION.search(cleaned)
+                and not has("تعليم جنسي", "توعية", "توعيه", "مكافحة", "منع انتشار", "حذف المقاطع", "لا تشاهد")):
+            return Verdict("confirmed", "sexual", adaptive.context_model_key("sexual"))
         if explicit and offer and person and invite:
             return Verdict("confirmed", "sexual", adaptive.context_model_key("sexual"))
         if explicit:
@@ -909,6 +919,7 @@ class GroupProtection:
         self.free_ai_serial = 0
         self.free_ai_seen = OrderedDict()
         self.free_ai_last_diagnostic = 0.0
+        self.free_ai_last_success = {}
         self.auto_archive_cache = OrderedDict()
         self.auto_archive_last_used = OrderedDict()
         self.auto_archive_worker = None
@@ -3224,6 +3235,10 @@ class GroupProtection:
         reason = "ترابط مؤشرات السياق يستدعي مراجعة بشرية، ولا يمثل حكمًا مؤكدًا."
         if request.get("review_reason") == "fragmented_sender_context":
             reason = "مؤشرات متكاملة في رسائل متتابعة من المرسل نفسه داخل هذه المجموعة."
+        if str(request.get("free_ai_review", {}).get("reason", "")).startswith("free_ai_visual_"):
+            if not (sample.get("analysis_text") or sample.get("text") or sample.get("ocr_text")):
+                body = "صورة فحصها محرك الذكاء البصري؛ الأصل متاح للمشرف عبر الزر أدناه."
+            reason = "رصد الذكاء البصري مؤشرات محتوى جنسي؛ الاشتباه لا يثبت المخالفة وحده."
         lines = [
             "<b>🛡️ OK | تنبيه أمني</b>",
             divider,
@@ -4277,6 +4292,20 @@ class GroupProtection:
                     closed = state.get("incidents", {}).get(iid, {})
                     if not closed.get("decision"):
                         await self.process(bot, cid, uid, mid, enriched, generation, received)
+                        if (semantic_analysis.free_moderation_enabled()
+                                and ref["kind"] in ("photo", "document")
+                                and (ref["kind"] == "photo" or ref["mime_type"].startswith("image/"))
+                                and result.get("frames") == 1
+                                and self.current_proof(cid, mid, enriched, generation)):
+                            # No photo bytes in persistent state, archive, logs, or text queue.
+                            # The text/OCR gate prevents suspected CSAM from reaching the API.
+                            context_text = enriched.get("analysis_text", "")
+                            if semantic_analysis.free_visual_child_hold(context_text):
+                                self.trace("free_ai", cid, mid, modality="image", result="child_safety_local_hold")
+                            else:
+                                jpeg = await asyncio.to_thread(media_analysis.prepare_moderation_jpeg, bytes(payload))
+                                if jpeg:
+                                    await self.apply_visual_moderation(bot, cid, uid, mid, enriched, generation, received, jpeg)
             except Exception as exc:
                 self.h["logger"].warning("حماية_وسائط_فشل_مفتوح | المجموعة=%s | السبب=%s", cid, api_failure(exc))
             finally:
@@ -4463,6 +4492,73 @@ class GroupProtection:
             self.free_ai_last_diagnostic = now
             self.trace("free_ai", cid, mid, result=status, local_protection="continues")
 
+    def free_ai_success(self, cid, mid, modality, status, flagged):
+        now = time.monotonic()
+        # First successful live request is visible even if the input is clean;
+        # subsequent clean calls are sampled. Flagged results remain visible.
+        if flagged or (status == "ok" and now - self.free_ai_last_success.get(modality, float("-inf")) >= 30):
+            self.free_ai_last_success[modality] = now
+            self.trace("free_ai", cid, mid, modality=modality, result=status, flagged=bool(flagged))
+
+    async def apply_visual_moderation(self, bot, cid, uid, mid, sample, generation, received, jpeg):
+        if not self.current_proof(cid, mid, sample, generation) or time.monotonic() - received > 90:
+            return
+        text = sample.get("analysis_text") or sample.get("text", "")
+        if semantic_analysis.free_visual_child_hold(text):
+            # Never upload a known/suspected child-safety case. Do not make
+            # automatic accusations, copy the image, or apply a sanction here.
+            self.trace("free_ai", cid, mid, modality="image", result="child_safety_local_hold")
+            return
+        state = self.state() or {}
+        base = self.incident_id(cid, mid)
+        current = state.get("incidents", {}).get(state.get("message_incidents", {}).get(base, base), {})
+        if current.get("decision") or current.get("cancelled"):
+            return
+        store = self.knowledge()
+        # Explicit safe/corrected knowledge trumps a later provider result.
+        # An archive miss for an existing pattern is review-only, never a sanction.
+        view = await self.auto_knowledge_view(bot, sample, store)
+        profile = adaptive.features(text)
+        correction = auto_knowledge_match(sample, profile, view, correction_only=True)
+        if (correction or adaptive.positive_match(sample, profile, view.get("entries", {}))
+                or not self.current_proof(cid, mid, sample, generation)):
+            return
+        archive_key = auto_knowledge_key(sample)
+        unresolved_archive = bool(archive_page_for(view, archive_key)
+            and archive_key not in view.get("auto_entries", {}) and archive_key not in view.get("auto_archive_overrides", {}))
+        status, flags = await self.free_ai.scan_image(jpeg, text)
+        if status not in ("ok", "cached"):
+            self.trace("free_ai", cid, mid, modality="image", result=status, local_protection="continues")
+            return
+        self.free_ai_success(cid, mid, "image", status, flags)
+        if not flags or not self.current_proof(cid, mid, sample, generation) or time.monotonic() - received > 90:
+            return
+        state = self.state() or {}
+        current = state.get("incidents", {}).get(state.get("message_incidents", {}).get(base, base), {})
+        if current.get("decision") or current.get("cancelled"):
+            return
+        # Recheck a human safe decision after API I/O; a changed generation
+        # invalidates the source. Image-only detections never teach auto rules.
+        latest = self.knowledge()
+        if (latest.get("auto_archive_overrides", {}).get(archive_key, {}).get("safe")
+                or auto_knowledge_match(sample, profile, latest, correction_only=True)
+                or adaptive.positive_match(sample, profile, latest.get("entries", {}))):
+            return
+        overlay = semantic_analysis.free_visual_overlay(flags, text, profile, latest.get("reference_enabled", {}))
+        if not overlay:
+            return
+        level, category, reason = overlay
+        if unresolved_archive and level == "confirmed":
+            level, reason = "suspect", "free_ai_visual_archive_review"
+        self.trace("free_ai", cid, mid, modality="image", result=level, category=category)
+        if current.get("review_level") in ("suspect", "confirmed") and level == "suspect":
+            current["free_ai_review"] = {"reason": reason, "category": category}
+            await self.persist(bot, wait_remote=False)
+            return
+        sample = {**sample, "free_ai_reason": reason, "free_ai_category": category}
+        verdict = Verdict(level, reason, adaptive.context_model_key(category) if level == "confirmed" else "")
+        await self._apply_classified(bot, cid, uid, mid, sample, generation, verdict, time.perf_counter())
+
     async def drain_free_ai(self, bot):
         async def work(item):
             cid, uid, mid, sample, generation, received, baseline = item
@@ -4480,6 +4576,7 @@ class GroupProtection:
                     if status != "skipped":
                         self.free_ai_diagnostic(cid, mid, status)
                     return
+                self.free_ai_success(cid, mid, "text", status, flags)
                 if not flags or not self.current_proof(cid, mid, sample, generation) or time.monotonic() - received > 90:
                     return
                 state = self.state() or {}
@@ -5378,7 +5475,8 @@ class GroupProtection:
                      if chat.get("type") in ("group", "supergroup")]
             title = (f"إعدادات جميع المجموعات\nعدد المجموعات: {len(groups)}\n"
                      f"حماية تلقائية: {modes.count('ENFORCE')} | مراقبة فقط: {modes.count('MONITOR')} | متوقفة: {modes.count('OFF')}\n"
-                     f"الذكاء المجاني: {self.free_ai.status_label()}")
+                     f"ذكاء النصوص: {self.free_ai.status_label()}\n"
+                     f"ذكاء الصور: {self.free_ai.image_status_label()}")
             await self.h["_panel_replace"](query, title, reply_markup=self.central_keyboard())
             return
         report = await self.central_group_capabilities(bot)
