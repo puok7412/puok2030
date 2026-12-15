@@ -9115,7 +9115,12 @@ def register_handlers():
     application.add_handler(CommandHandler("ping", cmd_ping))
     application.add_handler(CommandHandler("protection", protection.menu))
     application.add_handler(CommandHandler("security", protection.console.open))
-    application.add_handler(MessageHandler(filters.ChatType.PRIVATE, protection.console.public_message, block=False), group=-6)
+    application.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & filters.Regex(r"^/start(?:@\w+)?(?:\s|$)"),
+        protection.console.public_message, block=True), group=-6)
+    application.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"^\s*بنر\s*$"),
+        protection.console.banner, block=True), group=-3)
     application.add_handler(CommandHandler("reports", reports.menu))
     application.add_handler(CommandHandler("x", protection.spam_command))
     application.add_handler(CommandHandler("spam", protection.spam_command))

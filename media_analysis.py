@@ -115,8 +115,10 @@ def visual_distance(left: str, right: str) -> int:
         return 64
 
 
-def _ocr(image: Any) -> str:
+def _ocr(image: Any, *, diagnostics=None) -> str:
     if not configure_tesseract():
+        if diagnostics is not None:
+            diagnostics["status"] = "tool_unavailable"
         return ""
     try:
         import pytesseract
@@ -126,15 +128,20 @@ def _ocr(image: Any) -> str:
         if max(gray.size) < 1200:
             scale = min(2.0, 1200 / max(gray.size))
             gray = gray.resize((int(gray.width * scale), int(gray.height * scale)))
-        return pytesseract.image_to_string(
+        text = pytesseract.image_to_string(
             gray, lang="ara+eng", config="--oem 1 --psm 11", timeout=OCR_TIMEOUT_SECONDS
         )[:8192]
+        if diagnostics is not None:
+            diagnostics["status"] = "text" if text.strip() else "no_text"
+        return text
     except Exception:
+        if diagnostics is not None:
+            diagnostics["status"] = "error"
         return ""
 
 
 def _image_inputs(data: bytes, kind: str) -> list[Any]:
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     image = Image.open(io.BytesIO(data))
     if image.width * image.height > MAX_PIXELS:
@@ -143,7 +150,7 @@ def _image_inputs(data: bytes, kind: str) -> list[Any]:
     if nframes > MAX_ANIMATION_FRAMES:
         return []
     if nframes <= 1:
-        return [image.copy()]
+        return [ImageOps.exif_transpose(image).copy()]
     picks = sorted(set((0, nframes // 2, nframes - 1)))[:MAX_FRAMES]
     frames = []
     for index in picks:
@@ -222,7 +229,7 @@ def prepare_moderation_jpeg(data: bytes) -> bytes:
 
 def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "", *, include_visual=False) -> dict[str, Any]:
     started = time.perf_counter()
-    result: dict[str, Any] = {"status": "unavailable", "ocr_text": "", "visual_hashes": [], "frames": 0, "elapsed_ms": 0.0}
+    result: dict[str, Any] = {"status": "unavailable", "ocr_text": "", "ocr_status": "not_run", "visual_hashes": [], "frames": 0, "elapsed_ms": 0.0}
     try:
         if not isinstance(data, (bytes, bytearray)) or not data or len(data) > MAX_DOWNLOAD_BYTES:
             result["status"] = "size_limit"
@@ -234,13 +241,15 @@ def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "", *, incl
         if not frames:
             result["status"] = "decoder_unavailable_or_invalid"
             return result
-        hashes, texts, visual_inputs = [], [], []
+        hashes, texts, visual_inputs, ocr_statuses = [], [], [], []
         for frame in frames[:MAX_FRAMES]:
             try:
                 hashes.append(_dct_phash(frame))
             except Exception:
                 pass
-            text = _ocr(frame)
+            diagnostic = {}
+            text = _ocr(frame, diagnostics=diagnostic)
+            ocr_statuses.append(diagnostic.get("status", "unknown"))
             if text.strip():
                 texts.append(text.strip())
             if include_visual:
@@ -253,7 +262,9 @@ def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "", *, incl
                 encoded = buffer.getvalue()
                 if len(encoded)<=MODERATION_IMAGE_MAX_BYTES:
                     visual_inputs.append(encoded)
-        result.update(status="analyzed", ocr_text="\n".join(texts)[:8192], visual_hashes=hashes, frames=len(frames[:MAX_FRAMES]))
+        result.update(status="analyzed", ocr_text="\n".join(texts)[:8192],
+                      ocr_status="text" if texts else ",".join(sorted(set(ocr_statuses))),
+                      visual_hashes=hashes, frames=len(frames[:MAX_FRAMES]))
         if visual_inputs:
             result["moderation_images"] = visual_inputs
         return result

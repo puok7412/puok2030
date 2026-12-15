@@ -698,6 +698,15 @@ def features(text):
             dense("اعذار مرضية"), dense("عذر طبي"),
         )
     )
+    # Keep the document relation when an adjective separates its two anchors.
+    # This is only a topic cue; seller intent and contact are checked below.
+    composed_medical_document = bool(re.search(
+        r"(?<!\w)(?:اجازه|اجازات|اعذار|تقرير|تقارير)\s+(?:(?:معتمده|الكترونيه|رسميه)\s+){0,2}(?:مرضيه?|طبي|طبيه)(?!\w)",
+        cleaned,
+    ))
+    medical_context = medical_context or composed_medical_document
+    if composed_medical_document:
+        signals.add("document")
     health_platform = dense("صحتي") in compacted
     medical_service_intent = any(
         dense(phrase) in compacted
@@ -796,6 +805,15 @@ def features(text):
         and (
             medical_seller_action
             or ("offer" in signals and (medical_fee_context or "bypass" in signals))
+            or (
+                "document" in signals
+                and medical_fee_context
+                and "bypass" in signals
+                and re.search(
+                    r"(?<!\w)(?:اجهز|نجهز|اصدر|نصدر|اوفر|نوفر|استخرج|نستخرج)(?:ه|ها)?(?!\w)",
+                    cleaned,
+                )
+            )
         )
         and not medical_procedure_question
     ):
@@ -911,11 +929,17 @@ def features(text):
     explicit_image_solicitation = has_any((
             "صور جريئة", "صور خاصة", "صور شخصية", "intimate images", "explicit pictures", "explicit photos", "private images",
             "личные фото", "откровенные фото", "私密照片", "个人照片", " интим",
+        )) or bool(re.search(
+            r"(?<!\w)(?:ال)?صور(?:ا|ك|كم|ي|ها)?\s+(?:(?:ال)?(?:شخصيه|خاصه)\s+)?(?:ال)?(?:عاريه|حميمه|جرييه)(?!\w)",
+            cleaned,
         ))
     secret_meeting = has_any((
             "لقاء سري", "لقاء خاص", "لقاءات حميمة سرية", "تعارف خاص", "secret intimate", "secret adult meetup",
             "discreet adult meetup", "секретное интимное", "тайная интимная встреча",
             "秘密约会", "秘密见面", "私密成人约会",
+        )) or bool(re.search(
+            r"(?<!\w)(?:لقاء|لقاءات)\s+(?:(?:جنسي|جنسيه|حميم|حميمه)\s+)?(?:سري|سريه|حميم|حميمه)(?!\w)",
+            cleaned,
         ))
     image_request = has_any(("ارسل", "أرسل", "send", "пришлите", "发送", "发来", "先发", "发个人照片"))
     if explicit_image_solicitation and secret_meeting and image_request:

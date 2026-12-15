@@ -276,6 +276,21 @@ class ProtectionConsole:
         return isinstance(exc, BadRequest) and any(value in str(exc).lower() for value in
             ("message to edit not found", "message not found", "message_id_invalid"))
 
+    async def save_panel(self, bot, uid):
+        """Require the local journal; let the existing backup run independently."""
+        record = self.panels().setdefault(str(uid), {})
+        record.pop("save_pending", None)
+        try:
+            saved = await self.p.persist(bot, wait_remote=False)
+        except Exception as exc:
+            saved = False
+            self.h["logger"].warning("security_panel_checkpoint type=%s", type(exc).__name__)
+        if not saved:
+            record["save_pending"] = True
+            record["retry_at"] = max(record.get("retry_at", 0), time.time() + 300)
+            self.h["logger"].warning("security_panel_checkpoint result=local_failed retry=backoff")
+        return bool(saved)
+
     async def panel_request(self, bot, uid, stage, method, **kwargs):
         """Classify failures at their origin; never retry an uncertain send."""
         from telegram.error import BadRequest, Forbidden, RetryAfter
@@ -297,6 +312,8 @@ class ProtectionConsole:
                     ("initiate", "private_chat_not_started"), ("rights", "insufficient_rights"))
                     if needle in message), "telegram_forbidden")
                 record["pin_blocked" if stage == "pin" else "delivery_blocked"] = True
+                if stage == "pin":
+                    record["retry_at"] = max(record.get("retry_at", 0), time.time() + 300)
             elif isinstance(exc, RetryAfter):
                 delay = exc.retry_after
                 delay = delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
@@ -309,20 +326,21 @@ class ProtectionConsole:
             record["last_delivery_error"] = {"stage": stage, "type": type(exc).__name__, "reason": reason}
             self.h["logger"].warning("security_delivery stage=%s type=%s reason=%s retry=%s",
                 stage, type(exc).__name__, reason, "user_contact_required" if isinstance(exc, Forbidden) else "backoff")
-            await self.p.persist(bot, wait_remote=False)
+            await self.save_panel(bot, uid)
             raise
 
     def resume_delivery(self, uid):
         # A new private message proves that the user can contact the bot again.
         # It does not prove whether a previous timed-out send was delivered.
         record = self.panels().get(str(uid), {})
-        for key in ("delivery_blocked", "pin_blocked", "delivery_failures"):
-            record.pop(key, None)
+        reason = record.get("last_delivery_error", {}).get("reason")
+        if reason in ("bot_blocked", "account_deactivated", "private_chat_not_started"):
+            record.pop("delivery_blocked", None)
+        if record.get("pin_blocked") and record.get("retry_at", 0) <= time.time():
+            record.pop("pin_blocked", None)  # One explicit retry after the cooldown.
+        # Repeated /start or banner requests must not cancel a failure cooldown.
         if record.get("rate_limit_until", 0) > time.time():
             record["retry_at"] = max(record.get("retry_at", 0), record["rate_limit_until"])
-        else:
-            record.pop("rate_limit_until", None)
-            record.pop("retry_at", None)
 
     async def remove_panel(self, bot, uid, *, workspace=False):
         record = self.panels().get(str(uid), {})
@@ -359,7 +377,7 @@ class ProtectionConsole:
                 record["retry_at"] = time.time() + 300
                 record["last_delivery_error"] = {"stage": "prepare_panel", "type": type(exc).__name__, "reason": "preparation_failed"}
                 self.h["logger"].warning("security_delivery stage=prepare_panel type=%s retry=backoff", type(exc).__name__)
-                await self.p.persist(bot, wait_remote=False)
+                await self.save_panel(bot, uid)
             raise
 
     async def _update_panel(self, bot, uid, *, explicit=False, counts=None):
@@ -371,6 +389,8 @@ class ProtectionConsole:
         if record.get("delivery_blocked") or record.get("retry_at", 0) > time.time():
             return False
         if record.get("send_uncertain") and not record.get("message_id"):
+            return False
+        if record.get("save_pending") and not await self.save_panel(bot, uid):
             return False
         data = await self.projection(bot, uid, counts)
         record = self.panels().get(str(uid))
@@ -386,7 +406,7 @@ class ProtectionConsole:
         fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
         unchanged = bool(record and record.get("message_id") and record.get("fingerprint") == fingerprint and not record.get("disabled"))
         if unchanged:
-            if not explicit and time.monotonic() - self.panel_checks.get(uid, float("-inf")) < 300:
+            if not explicit and time.monotonic() - self.panel_checks.get(uid, float("-inf")) < 60:
                 return True
         # A caption check verifies existence without rendering/uploading the card.
         raw = None if unchanged else (await self.image(data))[1]
@@ -411,7 +431,8 @@ class ProtectionConsole:
                     record.pop("fingerprint", None)
                     record.pop("pin_attempted", None)
                     record.pop("pin_confirmed", None)
-                    await self.p.persist(bot, wait_remote=False)
+                    if not await self.save_panel(bot, uid):
+                        return False
                     return await self.update_panel(bot, uid, explicit=True, counts=counts)
                 if "message is not modified" not in error:
                     raise
@@ -419,19 +440,20 @@ class ProtectionConsole:
             if record.get("send_uncertain"):
                 return False  # Telegram has no idempotent send key; never duplicate blindly.
             record["send_uncertain"] = True
-            if not await self.p.persist(bot):
+            if not await self.save_panel(bot, uid):
                 record.pop("send_uncertain", None)
                 return False
             if await self.projection(bot, uid, counts) != data:
                 record.pop("send_uncertain", None)
-                await self.p.persist(bot, wait_remote=False)
+                await self.save_panel(bot, uid)
                 return False
             sent = await self.panel_request(bot, uid, "send_photo", bot.send_photo,
                 chat_id=uid, photo=io.BytesIO(raw), caption=self.caption(data), parse_mode="HTML",
                 reply_markup=keyboard, disable_notification=True)
             record["message_id"] = sent.message_id
             record.pop("send_uncertain", None)
-            await self.p.persist(bot, wait_remote=False)
+            if not await self.save_panel(bot, uid):
+                return False
         else:
             return False
         if await self.projection(bot, uid, counts) != data:
@@ -446,8 +468,7 @@ class ProtectionConsole:
         record.pop("delivery_failures", None)
         record.update(fingerprint=fingerprint, disabled=False,
                       audience="public" if data.get("public") else "central" if "pending" in data else "private")
-        await self.p.persist(bot, wait_remote=False)
-        return True
+        return await self.save_panel(bot, uid)
 
     async def ensure_pin(self, bot, uid, mid):
         if uid <= 0 or uid == self.h.get("TG_BACKUP_CHAT_ID"):
@@ -462,14 +483,15 @@ class ProtectionConsole:
             # Telegram can keep multiple pins; its latest pin is not an obstacle.
             # Pin only our message, without unpinning or deleting any other one.
             if not record["pin_confirmed"]:
-                await self.panel_request(bot, uid, "pin", bot.pin_chat_message,
+                confirmed = await self.panel_request(bot, uid, "pin", bot.pin_chat_message,
                     chat_id=uid, message_id=mid, disable_notification=True)
-                record["pin_confirmed"] = True
+                record["pin_confirmed"] = confirmed is True
         except Exception:
             record["pin_confirmed"] = False
 
     async def open(self, update, context):
-        if update.effective_chat.type != "private":
+        if (self.h["_release_locked"]() or not update.effective_user
+                or update.effective_chat.type != "private"):
             return
         async with self.lock:
             uid = update.effective_user.id
@@ -487,7 +509,7 @@ class ProtectionConsole:
         text = getattr(update.effective_message, "text", "") or ""
         parts = text.split(maxsplit=1)
         is_start = bool(parts and parts[0].split("@")[0] == "/start")
-        if uid == self.h.get("TG_BACKUP_CHAT_ID"):
+        if not is_start or uid == self.h.get("TG_BACKUP_CHAT_ID"):
             return
         self.resume_delivery(uid)
         record = self.panels().get(str(uid))
@@ -498,6 +520,21 @@ class ProtectionConsole:
                 await self.update_panel(context.bot, uid, explicit=is_start or not record or not record.get("message_id"))
             except Exception as exc:
                 self.h["logger"].warning("public_achievements_display type=%s", type(exc).__name__)
+
+    async def banner(self, update, context):
+        """Consume only the standalone private shortcut outside input workflows."""
+        if (self.h["_release_locked"]() or not update.effective_user
+                or update.effective_chat.type != "private"
+                or (getattr(update.effective_message, "text", "") or "").strip() != "بنر"):
+            return False
+        uid = update.effective_user.id
+        if (uid in self.h.get("sessions", {}) or uid in self.inputs
+                or uid in self.p.pending
+                or getattr(context, "user_data", {}).get("permission_search_pending")):
+            return False
+        await self.open(update, context)
+        from telegram.ext import ApplicationHandlerStop
+        raise ApplicationHandlerStop
 
     async def workspace(self, query, bot, uid):
         """One reusable text workspace; photo/PDF messages cannot become text."""

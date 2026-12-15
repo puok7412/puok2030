@@ -231,9 +231,9 @@ def corroborated_enforcement_overlay(level: str, reason: str, signal, text: str)
         min_margin = float(os.environ.get("SEMANTIC_AUTO_MIN_MARGIN", AUTO_MIN_MARGIN))
         if profile.get("protected") or score < min_score or margin < min_margin:
             return None
-        if category == "medical" and {
-            "medical_solicitation",
-        } <= signals and signals & {"payment", "contact", "bypass"}:
+        # Reuse the independent local policy proof. Requiring extra body/request
+        # tokens here discarded valid solicitations merely because of phrasing.
+        if category in ("medical", "sexual") and adaptive.confirmed_context(profile) == category:
             return category
         if category == "financial" and "cars" not in signals and (
             {"money", "guarantee", "payment", "investment_solicitation"} <= signals
@@ -245,10 +245,6 @@ def corroborated_enforcement_overlay(level: str, reason: str, signal, text: str)
             return category
         if category == "employment" and {
             "job_offer", "job_fee", "money", "guarantee", "payment",
-        } <= signals:
-            return category
-        if category == "sexual" and {
-            "sexual_solicitation", "request", "body", "contact",
         } <= signals:
             return category
     except Exception:
@@ -425,7 +421,10 @@ def free_moderation_overlay(flags, text, profile, reference_enabled):
                   ("تحذير","احذر","انتبه","بلاغ","تبليغ","تحرش","ضحايا","هل هذا","كيف امنع","مثال على","warning","report abuse"))
     if reference_enabled.get("sexual", True) and "sexual" in flags:
         corroborated = ((contact or invite) and (sexual_cue or offer_cue))
-        if (not flags.get("_review_only") and flags["sexual"] >= .90 and corroborated and not warning
+        # A below-provider-threshold cue in another category must not veto a
+        # provider-confirmed sexual result. Require this category's own flag.
+        if (flags.get("_provider_flagged") is True and flags.get("_sexual_flagged") is True
+                and flags["sexual"] >= .90 and corroborated and not warning
                 and not ("cars" in signals and not sexual_cue)
                 and "sexual/minors" not in flags):
             return ("confirmed", "sexual", "free_ai_sexual_corroborated")
@@ -451,10 +450,11 @@ def free_visual_overlay(flags, text, profile, reference_enabled):
     if (not flags or not reference_enabled.get("sexual", True)
             or "sexual" not in flags or free_visual_child_hold(text)):
         return None
-    if not flags.get("_review_only") and not profile.get("protected"):
+    if (flags.get("_provider_flagged") is True and flags.get("_sexual_flagged") is True
+            and not profile.get("protected")):
         # Treat the provider's own flagged classification as required evidence;
         # never turn a near-threshold numeric score into a punitive decision.
-        if flags.get("_provider_flagged") is True and flags.get("_sexual_flagged", True) is True and flags["sexual"] >= .98:
+        if flags["sexual"] >= .98:
             return ("confirmed", "sexual", "free_ai_visual_explicit_high_confidence")
         if flags["sexual"] >= .95:
             context = free_moderation_overlay(flags, text, profile, reference_enabled)
