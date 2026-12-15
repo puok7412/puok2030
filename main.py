@@ -286,7 +286,7 @@ _ACTIVE_ADMIN_UI = {}  # user_id -> (chat_id, message_id); routing state only
 # =============================
 # Persistence & Panel constants
 # =============================
-OK25S_REGEX = r"(?i)^\s*ok25s\s*$"  # يطابق ok25s فقط
+OK_ADMIN_SECRET_REGEX = r"(?i)^\s*ok2030x\s*$"  # Private admin panel, case-insensitive
 OK_ONLY_REGEX = r"(?i)^\s*ok\s*$"  # يطابق ok فقط
 
 BACKUP_FILENAME = "puok-backup.json"  # اسم واضح للملف داخل تيليجرام
@@ -2727,46 +2727,60 @@ async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    sess = Session(
-        stage="waiting_first_input",
-        use_reactions=s.get("default_reactions_enabled", True),
-        rebroadcast_interval_seconds=global_settings["rebroadcast_interval_seconds"],
-        rebroadcast_total=global_settings["rebroadcast_total"],
-        schedule_active=False,
-    )
+    # Keep a live draft when /start is repeated; never erase previously collected content.
+    existing = sessions.get(user_id)
+    if existing and existing.stage in {
+        "waiting_first_input", "collecting", "ready_options", "choosing_chats",
+    }:
+        sess = existing
+    else:
+        sess = Session(
+            stage="waiting_first_input",
+            use_reactions=s.get("default_reactions_enabled", True),
+            rebroadcast_interval_seconds=global_settings["rebroadcast_interval_seconds"],
+            rebroadcast_total=global_settings["rebroadcast_total"],
+            schedule_active=False,
+        )
 
-    # تفعيل التصريح المؤقت إن وُجد
-    g = temp_grants.get(user_id)
-    if (
-        g
-        and not g.get("used")
-        and (not g.get("expires") or datetime.utcnow() <= g["expires"])
-    ):
-        sess.allowed_chats = {g["chat_id"]}
-        sess.is_temp_granted = True
-        sess.granted_by = g.get("granted_by")
-        sess.chosen_chats = set(sess.allowed_chats)
+        # Existing temporary group grant still limits publication to its approved destination.
+        g = temp_grants.get(user_id)
+        if (
+            g and not g.get("used")
+            and (not g.get("expires") or datetime.utcnow() <= g["expires"])
+        ):
+            sess.allowed_chats = {g["chat_id"]}
+            sess.is_temp_granted = True
+            sess.granted_by = g.get("granted_by")
+            sess.chosen_chats = set(sess.allowed_chats)
+        sessions[user_id] = sess
 
-    sessions[user_id] = sess
-
-    name = _md_escape(user.full_name or "")
-    sep = "\n────────────\n"  # فاصل نحيف/باهت
-
+    name = html.escape(user.full_name or "مرحباً بك")
     welcome = (
-        f"👋 *مرحبًا* _{name}_\n"
-        f"{sep}"
-        f"*وضع النشر*\n"
-        f"- أرسل *نصًا* أو *وسائط* **بأي ترتيب**.\n"
-        f"- بعد أول إدخال سيتم *الحفظ تلقائيًا* وتظهر لوحة الخيارات.\n"
-        f"{sep}"
-        f"*المدخلات المدعومة*\n"
-        f"- 📝 نص\n"
-        f"- 🖼️ صورة / 🎞️ فيديو / 🗂️ ألبوم\n"
-        f"- 📎 مستند\n"
-        f"- 🎵 صوت / 🎙️ فويس\n"
+        "✨ <b>أهلاً وسهلاً في مركز OK</b>\n"
+        f"<i>👤 {name}</i>\n\n"
+        "📢 <b>منظومة النشر الذكي</b>\n"
+        "إدارة منشورات المجموعات والقنوات من مكان واحد.\n\n"
+        "✦ <b>خدمات النشر</b>\n"
+        "📝 إعداد النصوص والمرفقات والألبومات\n"
+        "🗂️ اختيار وجهات النشر المصرح بها\n"
+        "🗳️ استطلاعات وتفاعلات للأعضاء\n"
+        "⏱️ جدولة النشر وإعادة النشر\n"
+        "📊 متابعة نتائج النشر والتقارير\n\n"
+        "━━━━━━━━━━━━\n"
+        "🚀 <b>جلسة النشر جاهزة</b>\n"
+        "أرسل النص أو الصورة أو الفيديو أو الملف، ثم اضغط «✅ تم» "
+        "لإظهار خيارات المنشور.\n\n"
+        "<i>✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦</i>"
     )
-
-    await context.bot.send_message(chat_id=user_id, text=welcome, parse_mode="Markdown")
+    keyboard = (
+        keyboard_collecting(user_id)
+        if sess.stage in ("waiting_first_input", "collecting")
+        else keyboard_ready_options(sess, s, user_id)
+    )
+    await context.bot.send_message(
+        chat_id=user_id, text=welcome, parse_mode=ParseMode.HTML,
+        reply_markup=keyboard,
+    )
     save_state()
 
 
@@ -2931,12 +2945,35 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
 
     if not args:
+        # /start is a publishing welcome, never an admin-panel shortcut.
+        # Authorization must be checked before showing publishing controls.
+        authorized = _is_bot_owner(user.id) or _user_has_active_grant(user.id)
+        if not authorized:
+            authorized = bool(await chats_where_user_is_admin(context, user.id))
+        if not authorized:
+            delegate = _admin_delegates().get(str(user.id))
+            if isinstance(delegate, dict) and delegate.get("active") is True:
+                authorized = await _is_current_group_admin(context.bot, user.id)
+        if authorized:
+            await start_publishing_session(user, context)
+            return
+
+        name = html.escape(user.full_name or "مرحباً بك")
         msg = (
-            f"*مرحبًا* _{_md_escape(user.full_name or '')}_\n"
-            f"- اطلب من المشرف منحك تصريحًا مؤقتًا بالأمر /ok في المجموعة.\n"
-            f"- بعد منْح التصريح اضغط زر *ابدأ النشر* لبدء الجلسة."
+            "✨ <b>أهلاً وسهلاً بك في مركز OK</b>\n"
+            f"<i>👤 {name}</i>\n\n"
+            "📢 <b>خدمات النشر الذكي</b>\n"
+            "📝 نشر النصوص والصور والفيديو والمرفقات\n"
+            "🗳️ استطلاعات وتفاعلات للأعضاء\n"
+            "⏱️ النشر المجدول وإعادة النشر\n"
+            "📊 تقارير وإحصائيات النشر\n\n"
+            "━━━━━━━━━━━━\n"
+            "🔐 <b>كيف تستفيد من الخدمة؟</b>\n"
+            "اطلب تصريح نشر مؤقتاً من مشرفي مجموعتك. "
+            "بعد منح التصريح، استخدم رابط بدء النشر الذي يصلك من البوت.\n\n"
+            "<i>✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦</i>"
         )
-        await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
+        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
         return
 
     token = args[0]
@@ -3016,10 +3053,10 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     msg = update.effective_message  # أكثر أماناً من update.message
     saved_type: Optional[str] = None
 
-    # --- سلوك ok / ok25s في الخاص (لهما هاندلرات مخصصة) ---
+    # --- سلوك ok / ok2030x في الخاص (لهما هاندلرات مخصصة) ---
     if msg and msg.text:
         raw = msg.text.strip().lower()
-        if raw in ("ok25s", "ok"):
+        if raw in ("ok2030x", "ok"):
             # يتم التقاطهما عبر هاندلرات منفصلة، لا نفعل شيئًا هنا
             return
     # --- نهاية السلوك ---
@@ -7776,7 +7813,7 @@ async def _admin_access_input(update, context):
         _ADMIN_PANEL_SESSIONS.pop(target, None)
         _ADMIN_ACCESS_PENDING.discard(uid)
         await update.effective_message.reply_text(
-            "تم منح التفويض وحفظه. يبدأ المفوض الدخول من /panel؛ لم تتغير صلاحيات النشر."
+            "تم منح التفويض وحفظه. يمكن للمفوض استخدام لوحة الإدارة عبر رمز الدخول المخصص؛ لم تتغير صلاحيات النشر."
         )
     return True
 
@@ -8863,7 +8900,6 @@ def register_handlers():
     application.add_handler(CommandHandler("ok", cmd_temp_ok))
     application.add_handler(CommandHandler("register", cmd_register))
     application.add_handler(CommandHandler("mychats", cmd_mychats))
-    application.add_handler(CommandHandler("panel", cmd_panel))
     application.add_handler(CommandHandler("ping", cmd_ping))
     application.add_handler(CommandHandler("protection", protection.menu))
     application.add_handler(CommandHandler("security", protection.console.open))
@@ -8943,10 +8979,10 @@ def register_handlers():
     )
 
     # ========= PRIVATE shortcuts =========
-    # ok25s: افتح لوحة التحكم مباشرة (أولوية أعلى من أي شيء في الخاص)
+    # ok2030x: افتح لوحة التحكم مباشرة (أولوية أعلى من أي شيء في الخاص)
     application.add_handler(
         MessageHandler(
-            filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(OK25S_REGEX),
+            filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(OK_ADMIN_SECRET_REGEX),
             cmd_panel,
             block=True,
         ),
@@ -8969,7 +9005,7 @@ def register_handlers():
             & ~filters.COMMAND
             & ~(
                 filters.TEXT
-                & (filters.Regex(OK25S_REGEX) | filters.Regex(OK_ONLY_REGEX))
+                & (filters.Regex(OK_ADMIN_SECRET_REGEX) | filters.Regex(OK_ONLY_REGEX))
             ),
             handle_admin_input,
         ),
