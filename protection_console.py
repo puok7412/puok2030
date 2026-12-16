@@ -14,7 +14,7 @@ import secrets
 import time
 
 CAPABILITIES = {
-    "live": "مشاهدة لوحة الأداء الأمني الحية",
+    "live": "مشاهدة لوحة الرصد والحماية | OK",
     "details": "مشاهدة تفاصيل المخالفات المعالجة",
     "decide": "اعتماد المخالفات واتخاذ القرارات",
     "execute": "تنفيذ الإجراءات ورفع القيود",
@@ -66,7 +66,7 @@ def render_card(values, *, central=False, protection="", logo=None):
     if logo.is_file():
         page.insert_image(fitz.Rect(852, 34, 958, 140), filename=str(logo), keep_proportion=True)
     label((45, 32, 816, 93), "إدارة النشر وحماية المحتوى", 38, "FFFFFF", True)
-    label((45, 100, 816, 137), "OK  |  لوحة الأداء الأمني الحية", 22, cyan)
+    label((45, 100, 816, 137), "لوحة الرصد والحماية | OK", 22, cyan)
     metrics = [("المخالفات المرصودة", values["detected"], cyan), ("المخالفات المعالجة", values["processed"], green)]
     if values.get("public"):
         metrics.append(("مجموعات تحت الحماية", values["network_groups"], cyan))
@@ -83,7 +83,7 @@ def render_card(values, *, central=False, protection="", logo=None):
         label((x+48, 194, x+width-18, 235), title, 20, color, True)
         label((x+18, 243, x+width-18, 345), f"{count:,}", 76, color, True, "center")
         label((x+18, 348, x+width-18, 377), "حالة مؤكدة التنفيذ" if index == 1 else "حماية مفعلة" if values.get("public") and index == 2 else "ضمن النطاق المصرح", 15, "9FBAD0", False, "center")
-    footer = ("لا تدخل إداري مطلوب" if not values.get("pending") else "حالات بانتظار المراجعة") if central else "إنجازات حماية المحتوى" if values.get("public") else "إحصائيات مجموعاتك المصرح بها"
+    footer = ("لا تدخل إداري مطلوب" if not values.get("pending") else "حالات بانتظار المراجعة") if central else "الرصد والحماية" if values.get("public") else "إحصائيات مجموعاتك المصرح بها"
     label((45, 416, 705, 464), footer, 22, green if not values.get("pending") else orange, True)
     if central:
         state_color = green if protection == "حماية فعلية" else orange
@@ -108,6 +108,7 @@ class ProtectionConsole:
         self.description_at = -300
         self.role_cache = {}  # Brief cache of group-admin status for public-only display.
         self.panel_checks = OrderedDict()  # Bounded, process-local health checks.
+        self.panel_diagnostics = OrderedDict()
 
     def public_enabled(self):
         return (self.p.state() or {}).get("public_achievements", True) is True
@@ -235,7 +236,7 @@ class ProtectionConsole:
         return data
 
     def caption(self, data):
-        value = f"🛡️ <b>OK</b>  🔵 رصد {data['detected']:,}  🟢 عولج {data['processed']:,}"
+        value = f"🛡️ <b>لوحة الرصد والحماية | OK</b>  🔵 رصد {data['detected']:,}  🟢 عولج {data['processed']:,}"
         if data.get("public"):
             value += f"  🛡️ مجموعات تحت الحماية {data['network_groups']:,}"
         else:
@@ -245,23 +246,71 @@ class ProtectionConsole:
         return value
 
     async def buttons(self, bot, uid, data):
-        if data.get("public"):
-            return None
         rows = []
-        if "pending" in data:
+        if not data.get("public") and "pending" in data:
             rows = [[("المخالفات المعالجة", "protect:cases:h:0:0"),
                      (f"مراجعة المخالفات ({data['pending']})", "protect:cases:p:0:0")]]
-        elif await self.allowed(bot, uid, "details"):
+        elif not data.get("public") and await self.allowed(bot, uid, "details"):
             rows = [[("المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
-        if not self.always_visible(uid):
+        if not data.get("public") and not self.always_visible(uid):
             rows.append([("إيقاف لوحتي", "protect:live:hide")])
+        # A persisted nonce identifies this bot's panel after an uncertain send.
+        # The existing live:open callback still checks the viewer's permissions.
+        record = self.panels().setdefault(str(uid), {})
+        token = record.setdefault("panel_key", secrets.token_hex(12))
+        rows.append([("تحديث اللوحة", f"protect:live:open:{token}")])
         return self.p.markup(rows)
 
     def panels(self):
         return self.h["global_settings"].setdefault("security_live_panels", {})
 
+    def panel_status(self, uid, reason):
+        """Bound diagnostics just like panel health checks; never log content."""
+        now = time.monotonic()
+        previous = self.panel_diagnostics.get(uid)
+        if previous and previous[0] == reason and now - previous[1] < 300:
+            return
+        self.panel_diagnostics[uid] = (reason, now)
+        self.panel_diagnostics.move_to_end(uid)
+        while len(self.panel_diagnostics) > 512:
+            self.panel_diagnostics.popitem(last=False)
+        self.h["logger"].warning("security_panel uid=%s status=%s", uid, reason)
+
+    async def recover_panel(self, bot, uid, message=None):
+        """Adopt only a positively identified panel; absence of a pin proves nothing."""
+        record = self.panels().get(str(uid), {})
+        if not record.get("send_uncertain") or record.get("message_id"):
+            return False
+        token = record.get("panel_key")
+        if not token:
+            self.panel_status(uid, "send_uncertain_legacy_no_identity")
+            return False
+        if message is None:
+            if record.get("recovery_checked_at", 0) > time.time() - 300:
+                return False
+            record["recovery_checked_at"] = time.time()
+            chat = await self.panel_request(bot, uid, "recover_lookup", bot.get_chat, chat_id=uid)
+            message = getattr(chat, "pinned_message", None)
+        markup = getattr(message, "reply_markup", None)
+        matches = any(getattr(button, "callback_data", None) == f"protect:live:open:{token}"
+                      for row in getattr(markup, "inline_keyboard", ()) for button in row)
+        mid = getattr(message, "message_id", None)
+        if not (matches and getattr(getattr(message, "from_user", None), "id", None) == bot.id
+                and getattr(getattr(message, "chat", None), "id", None) == uid
+                and getattr(message, "photo", None)
+                and isinstance(mid, int) and not isinstance(mid, bool) and mid > 0):
+            self.panel_status(uid, "send_uncertain_requires_original_panel_evidence")
+            return False
+        record["message_id"] = mid
+        record.pop("send_uncertain", None)
+        record.pop("recovery_checked_at", None)
+        record.pop("fingerprint", None)
+        self.panel_status(uid, "send_uncertain_recovered_existing_panel")
+        return await self.save_panel(bot, uid)
+
     async def image(self, data):
         visual = {key: data[key] for key in ("detected", "processed", "pending", "protection", "public", "network_groups") if key in data}
+        visual["identity"] = "monitoring_protection_ok_v1"
         key = hashlib.sha256(json.dumps(visual, sort_keys=True).encode()).hexdigest()
         if key not in self.image_cache:
             self.image_cache[key] = await asyncio.to_thread(render_card, data, central="pending" in data, protection=data.get("protection", ""))
@@ -284,11 +333,11 @@ class ProtectionConsole:
             saved = await self.p.persist(bot, wait_remote=False)
         except Exception as exc:
             saved = False
-            self.h["logger"].warning("security_panel_checkpoint type=%s", type(exc).__name__)
+            self.h["logger"].warning("security_panel_checkpoint uid=%s type=%s", uid, type(exc).__name__)
         if not saved:
             record["save_pending"] = True
             record["retry_at"] = max(record.get("retry_at", 0), time.time() + 300)
-            self.h["logger"].warning("security_panel_checkpoint result=local_failed retry=backoff")
+            self.h["logger"].warning("security_panel_checkpoint uid=%s result=local_failed retry=backoff", uid)
         return bool(saved)
 
     async def panel_request(self, bot, uid, stage, method, **kwargs):
@@ -298,7 +347,8 @@ class ProtectionConsole:
         try:
             return await method(**kwargs)
         except Exception as exc:
-            if self.missing_message(exc) or isinstance(exc, BadRequest) and "message is not modified" in str(exc).lower():
+            if stage != "send_photo" and (self.missing_message(exc)
+                    or isinstance(exc, BadRequest) and "message is not modified" in str(exc).lower()):
                 raise
             definite = isinstance(exc, (BadRequest, Forbidden, RetryAfter))
             marker = {"send_photo": "send_uncertain", "workspace_send": "workspace_uncertain"}.get(stage)
@@ -311,8 +361,10 @@ class ProtectionConsole:
                     ("blocked", "bot_blocked"), ("deactivated", "account_deactivated"),
                     ("initiate", "private_chat_not_started"), ("rights", "insufficient_rights"))
                     if needle in message), "telegram_forbidden")
-                record["pin_blocked" if stage == "pin" else "delivery_blocked"] = True
-                if stage == "pin":
+                pin_failure = stage in ("pin", "pin_lookup") and reason not in (
+                    "bot_blocked", "account_deactivated", "private_chat_not_started")
+                record["pin_blocked" if pin_failure else "delivery_blocked"] = True
+                if pin_failure:
                     record["retry_at"] = max(record.get("retry_at", 0), time.time() + 300)
             elif isinstance(exc, RetryAfter):
                 delay = exc.retry_after
@@ -324,8 +376,8 @@ class ProtectionConsole:
                 record["delivery_failures"] = failures
                 record["retry_at"] = time.time() + min(3600, 60 * 2**failures)
             record["last_delivery_error"] = {"stage": stage, "type": type(exc).__name__, "reason": reason}
-            self.h["logger"].warning("security_delivery stage=%s type=%s reason=%s retry=%s",
-                stage, type(exc).__name__, reason, "user_contact_required" if isinstance(exc, Forbidden) else "backoff")
+            self.h["logger"].warning("security_delivery uid=%s stage=%s type=%s reason=%s retry=%s",
+                uid, stage, type(exc).__name__, reason, "user_contact_required" if isinstance(exc, Forbidden) else "backoff")
             await self.save_panel(bot, uid)
             raise
 
@@ -338,7 +390,7 @@ class ProtectionConsole:
             record.pop("delivery_blocked", None)
         if record.get("pin_blocked") and record.get("retry_at", 0) <= time.time():
             record.pop("pin_blocked", None)  # One explicit retry after the cooldown.
-        # Repeated /start or banner requests must not cancel a failure cooldown.
+        # Repeated /start or OX requests must not cancel a failure cooldown.
         if record.get("rate_limit_until", 0) > time.time():
             record["retry_at"] = max(record.get("retry_at", 0), record["rate_limit_until"])
 
@@ -384,13 +436,7 @@ class ProtectionConsole:
         from telegram import InputMediaPhoto
         from telegram.error import BadRequest
         if uid == self.h.get("TG_BACKUP_CHAT_ID"):
-            return False
-        record = self.panels().get(str(uid), {})
-        if record.get("delivery_blocked") or record.get("retry_at", 0) > time.time():
-            return False
-        if record.get("send_uncertain") and not record.get("message_id"):
-            return False
-        if record.get("save_pending") and not await self.save_panel(bot, uid):
+            self.panel_status(uid, "backup_chat_excluded")
             return False
         data = await self.projection(bot, uid, counts)
         record = self.panels().get(str(uid))
@@ -398,12 +444,46 @@ class ProtectionConsole:
             await self.remove_panel(bot, uid, workspace=True)
             return False
         if not data:
+            self.panel_status(uid, "view_not_permitted_or_disabled")
             if record and not record.get("disabled"):
                 await self.remove_panel(bot, uid)
             return False
         if not explicit and (not record or record.get("disabled")):
+            self.panel_status(uid, "panel_disabled_or_not_requested")
             return False
-        fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+        record = self.panels().setdefault(str(uid), {})
+        if explicit and (record.get("disabled") or not record.get("requested")):
+            # Persist the user's display intent before rendering/sending. A
+            # definite failure must remain eligible for the bounded worker.
+            record.update(requested=True, disabled=False,
+                          audience="public" if data.get("public") else "central" if "pending" in data else "private")
+            if not await self.save_panel(bot, uid):
+                return False
+        if record.get("delivery_blocked"):
+            self.panel_status(uid, "delivery_blocked_user_contact_required")
+            return False
+        if record.get("retry_at", 0) > time.time():
+            self.panel_status(uid, "retry_backoff_active")
+            return False
+        if record.get("save_pending") and not await self.save_panel(bot, uid):
+            return False
+        mid = record.get("message_id")
+        if mid is not None:
+            try:
+                if isinstance(mid, bool) or int(mid) <= 0 or str(int(mid)) != str(mid):
+                    raise ValueError("invalid panel message id")
+                record["message_id"] = int(mid)
+            except (ValueError, TypeError, OverflowError):
+                # Corrupted identity does not prove the old message is absent.
+                record.pop("message_id", None)
+                record["send_uncertain"] = True
+                self.panel_status(uid, "invalid_message_id_requires_original_panel_evidence")
+                await self.save_panel(bot, uid)
+                return False
+        if record.get("send_uncertain") and not record.get("message_id"):
+            if not await self.recover_panel(bot, uid):
+                return False
+        fingerprint = hashlib.sha256(json.dumps({"identity": "monitoring_protection_ok_v1", "data": data}, sort_keys=True).encode()).hexdigest()
         unchanged = bool(record and record.get("message_id") and record.get("fingerprint") == fingerprint and not record.get("disabled"))
         if unchanged:
             if not explicit and time.monotonic() - self.panel_checks.get(uid, float("-inf")) < 60:
@@ -412,6 +492,7 @@ class ProtectionConsole:
         raw = None if unchanged else (await self.image(data))[1]
         # Revalidate immediately after CPU work, including scope changes/revocation.
         if await self.projection(bot, uid, counts) != data:
+            self.panel_status(uid, "view_changed_during_preparation")
             return False
         keyboard = await self.buttons(bot, uid, data)
         record = self.panels().setdefault(str(uid), {})
@@ -427,6 +508,7 @@ class ProtectionConsole:
             except BadRequest as exc:
                 error = str(exc).lower()
                 if self.missing_message(exc):
+                    self.panel_status(uid, "deleted_panel_confirmed_recreating")
                     record.pop("message_id", None)
                     record.pop("fingerprint", None)
                     record.pop("pin_attempted", None)
@@ -436,7 +518,7 @@ class ProtectionConsole:
                     return await self.update_panel(bot, uid, explicit=True, counts=counts)
                 if "message is not modified" not in error:
                     raise
-        elif explicit:
+        else:
             if record.get("send_uncertain"):
                 return False  # Telegram has no idempotent send key; never duplicate blindly.
             record["send_uncertain"] = True
@@ -450,12 +532,14 @@ class ProtectionConsole:
             sent = await self.panel_request(bot, uid, "send_photo", bot.send_photo,
                 chat_id=uid, photo=io.BytesIO(raw), caption=self.caption(data), parse_mode="HTML",
                 reply_markup=keyboard, disable_notification=True)
-            record["message_id"] = sent.message_id
+            mid = getattr(sent, "message_id", None)
+            if not (isinstance(mid, int) and not isinstance(mid, bool) and mid > 0):
+                self.panel_status(uid, "send_response_missing_valid_message_id")
+                raise ValueError("Panel send returned no valid message id")
+            record["message_id"] = mid
             record.pop("send_uncertain", None)
             if not await self.save_panel(bot, uid):
                 return False
-        else:
-            return False
         if await self.projection(bot, uid, counts) != data:
             await self.remove_panel(bot, uid)
             return False
@@ -474,8 +558,10 @@ class ProtectionConsole:
         if uid <= 0 or uid == self.h.get("TG_BACKUP_CHAT_ID"):
             return
         record = self.panels().get(str(uid), {})
-        if record.get("delivery_blocked") or record.get("pin_blocked") or record.get("retry_at", 0) > time.time():
+        if record.get("delivery_blocked") or record.get("retry_at", 0) > time.time():
+            self.panel_status(uid, "pin_delivery_blocked_or_backoff")
             return
+        record.pop("pin_blocked", None)  # One worker attempt after the cooldown.
         try:
             chat = await self.panel_request(bot, uid, "pin_lookup", bot.get_chat, chat_id=uid)
             pinned = getattr(chat, "pinned_message", None)
@@ -486,6 +572,11 @@ class ProtectionConsole:
                 confirmed = await self.panel_request(bot, uid, "pin", bot.pin_chat_message,
                     chat_id=uid, message_id=mid, disable_notification=True)
                 record["pin_confirmed"] = confirmed is True
+                if not record["pin_confirmed"]:
+                    record["pin_blocked"] = True
+                    record["retry_at"] = time.time() + 300
+                    record["last_delivery_error"] = {"stage": "pin", "reason": "pin_not_confirmed"}
+                    self.panel_status(uid, "pin_not_confirmed_backoff")
         except Exception:
             record["pin_confirmed"] = False
 
@@ -497,9 +588,18 @@ class ProtectionConsole:
             uid = update.effective_user.id
             self.resume_delivery(uid)
             try:
-                await self.update_panel(context.bot, uid, explicit=True)
-            except Exception:
-                pass  # panel_request recorded a sanitized, operation-specific diagnostic.
+                record = self.panels().get(str(uid), {})
+                if not record.get("delivery_blocked") and record.get("retry_at", 0) <= time.time():
+                    message = update.effective_message
+                    candidate = getattr(message, "reply_to_message", None)
+                    if candidate is None and getattr(update, "callback_query", None):
+                        candidate = message
+                    if candidate is not None:
+                        await self.recover_panel(context.bot, uid, candidate)
+                return await self.update_panel(context.bot, uid, explicit=True)
+            except Exception as exc:
+                self.h["logger"].warning("security_panel_open uid=%s type=%s", uid, type(exc).__name__)
+                return False
 
     async def public_message(self, update, context):
         if (self.h["_release_locked"]()
@@ -511,24 +611,23 @@ class ProtectionConsole:
         is_start = bool(parts and parts[0].split("@")[0] == "/start")
         if not is_start or uid == self.h.get("TG_BACKUP_CHAT_ID"):
             return
-        self.resume_delivery(uid)
-        record = self.panels().get(str(uid))
-        if record and record.get("disabled") and not is_start and not self.always_visible(uid):
-            return
-        async with self.lock:
-            try:
-                await self.update_panel(context.bot, uid, explicit=is_start or not record or not record.get("message_id"))
-            except Exception as exc:
-                self.h["logger"].warning("public_achievements_display type=%s", type(exc).__name__)
+        return await self.open(update, context)
 
-    async def banner(self, update, context):
+    async def ox(self, update, context):
         """Consume only the standalone private shortcut outside input workflows."""
         if (self.h["_release_locked"]() or not update.effective_user
                 or update.effective_chat.type != "private"
-                or (getattr(update.effective_message, "text", "") or "").strip() != "بنر"):
+                or (getattr(update.effective_message, "text", "") or "").strip().casefold() != "ox"):
             return False
         uid = update.effective_user.id
-        if (uid in self.h.get("sessions", {}) or uid in self.inputs
+        sess = self.h.get("sessions", {}).get(uid)
+        content_input = bool(sess and (
+            getattr(sess, "stage", None) == "collecting"
+            or (getattr(sess, "stage", None) == "waiting_first_input"
+                and not getattr(sess, "entry_idle", False))
+            or (getattr(sess, "poll_ui", None) or {}).get("stage") == "input"
+            or getattr(sess, "poll_edit_pending", False)))
+        if (content_input or uid in self.inputs
                 or uid in self.p.pending
                 or getattr(context, "user_data", {}).get("permission_search_pending")):
             return False
@@ -654,7 +753,7 @@ class ProtectionConsole:
             if page: rows.append([("السابق", f"protect:access:list:{page-1}")])
             if (page+1)*8 < len(entries): rows.append([("التالي", f"protect:access:list:{page+1}")])
             rows.append([("رجوع إلى الأذونات", "panel:permissions")])
-            text = "مشاهدة لوحة الأداء الأمني الحية\nتفويض مستقل بنطاق مجموعات محدد."
+            text = "مشاهدة لوحة الرصد والحماية | OK\nتفويض مستقل بنطاق مجموعات محدد."
         else:
             grant = self.grants().get(str(target), {})
             delegate = self.h["_admin_delegates"]().get(str(target), {})

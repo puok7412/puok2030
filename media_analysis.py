@@ -262,8 +262,9 @@ def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "", *, incl
                 encoded = buffer.getvalue()
                 if len(encoded)<=MODERATION_IMAGE_MAX_BYTES:
                     visual_inputs.append(encoded)
-        result.update(status="analyzed", ocr_text="\n".join(texts)[:8192],
-                      ocr_status="text" if texts else ",".join(sorted(set(ocr_statuses))),
+        ocr_complete = all(status in ("text", "no_text") for status in ocr_statuses)
+        result.update(status="analyzed" if ocr_complete else "partial", ocr_text="\n".join(texts)[:8192],
+                      ocr_status=",".join(sorted(set(ocr_statuses))), ocr_complete=ocr_complete,
                       visual_hashes=hashes, frames=len(frames[:MAX_FRAMES]))
         if visual_inputs:
             result["moderation_images"] = visual_inputs

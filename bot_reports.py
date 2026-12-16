@@ -387,10 +387,205 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 RIYADH = ZoneInfo("Asia/Riyadh")
-DAILY_DETAIL_LIMIT = 300
+DAILY_DETAIL_LIMIT = 30
+
+
+def _daily_protection_day_data(protection, day, *, state=None, scope=None):
+    """A reporting-only view: unique original messages and independently dated actions."""
+    from collections import Counter, defaultdict
+    from math import isfinite
+    from group_protection import incident_pending, decision_explanation
+    from protection_console import fully_processed
+
+    start = datetime.combine(day, clock_time.min, RIYADH).timestamp()
+    end = datetime.combine(day + timedelta(days=1), clock_time.min, RIYADH).timestamp()
+    def stamp(value):
+        return value if type(value) in (int, float) and isfinite(value) and value > 0 else None
+    def within(value):
+        value = stamp(value)
+        return value is not None and start <= value < end
+    def version_time(item):
+        values = [item.get(key) for key in ("at", "decided_at", "executed_at")]
+        values += [change.get("at") for change in item.get("corrections", ()) if isinstance(change, dict)]
+        return max((stamp(value) or 0 for value in values), default=0)
+
+    state = state if state is not None else protection.state() or {}
+    events = {event.get("incident_id"): event for event in state.get("events", []) if isinstance(event, dict)}
+    originals = defaultdict(list)
+    missing = Counter()
+    for iid, item in state.get("incidents", {}).items():
+        if not isinstance(item, dict):
+            missing["identity"] += 1
+            continue
+        cid, mid = item.get("chat_id"), item.get("message_id")
+        if scope is not None and (type(cid) is not int or cid not in scope):
+            continue
+        if type(cid) is not int or type(mid) is not int or mid <= 0:
+            missing["identity"] += 1
+            continue
+        if scope is None or cid in scope:
+            originals[(cid, mid)].append((iid, item))
+
+    metrics = ("detected", "notified", "reviewed", "deleted", "paired", "new_restrictions", "pending", "incomplete")
+    rows = defaultdict(lambda: dict.fromkeys(metrics, 0))
+    lifetime = {"detected": 0, "paired": 0, "network_groups": 0}
+    staff, staff_actions = Counter(), defaultdict(lambda: [0, 0, 0])
+    restricted_accounts = set()
+    details, processing = [], []
+    review_known = completed_earlier = completed_unknown_detection = 0
+    for (cid, mid), versions in originals.items():
+        _, item = max(versions, key=lambda row: (version_time(row[1]), str(row[0])))
+        observed = [stamp(record.get("at")) for _, record in versions]
+        at = min((value for value in observed if value is not None), default=None)
+        if at is None:
+            missing["detection_time"] += 1
+        violation = item.get("decision") != "safe" and item.get("corrected_decision") != "safe"
+        complete = fully_processed(item) and not incident_pending(item)
+        lifetime["detected"] += int(violation)
+        lifetime["paired"] += int(complete)
+
+        completions, action_times, notices, reviewers = [], defaultdict(list), [], set()
+        review_signal = review_dated = False
+        for iid, record in versions:
+            actions = record.get("confirmed_action_at") or {}
+            for operation in ("delete", "restrict"):
+                value = stamp(actions.get(operation))
+                if value is not None and record.get("results", {}).get(operation) is True:
+                    action_times[operation].append(value)
+            if fully_processed(record) and not incident_pending(record):
+                deleted_at, restricted_at = stamp(actions.get("delete")), stamp(actions.get("restrict"))
+                if deleted_at is not None and (restricted_at is not None or record.get("existing_restriction") is True):
+                    completed = max(deleted_at, restricted_at or deleted_at)
+                    if record.get("context_delete_results"):
+                        # Context deletions have no individual timestamps in
+                        # legacy records. Same-day lower/upper bounds prove
+                        # the day, never an exact completion clock time.
+                        upper = stamp(record.get("executed_at"))
+                        if upper is not None and upper >= completed and datetime.fromtimestamp(completed, RIYADH).date() == datetime.fromtimestamp(upper, RIYADH).date():
+                            completions.append((completed, False))
+                    else:
+                        completions.append((completed, True))
+            accepted = stamp(record.get("notice_accepted_at"))
+            if accepted is not None:
+                notices.append(accepted)
+            actor = record.get("actor_id")
+            if type(actor) is int and actor > 0:
+                review_dated |= stamp(record.get("decided_at")) is not None
+                if within(record.get("decided_at")):
+                    reviewers.add((actor, record.get("actor_name") or protection.actor_name(actor)))
+            for change in record.get("corrections", ()):
+                if isinstance(change, dict) and type(change.get("actor_id")) is int and change["actor_id"] > 0:
+                    review_signal = True
+                    review_dated |= stamp(change.get("at")) is not None
+                    if within(change.get("at")):
+                        reviewers.add((change["actor_id"], protection.actor_name(change["actor_id"])))
+            review_signal |= bool(actor or record.get("notices") or not record.get("decision")
+                                  or "sent" in events.get(iid, {}).get("notice_attempts", {}).values())
+        # executed_at records the last attempt, not necessarily completion.
+        completion = min(completions, default=None) if complete else None
+        completed_at = completion[0] if completion else None
+        if completed_at is not None and at is not None and completed_at < at:
+            completed_at = None
+        if complete and completed_at is None:
+            missing["completion_time"] += 1
+        detected, paired = violation and within(at), within(completed_at)
+        new_case = within(at)
+        notified, reviewed = any(within(value) for value in notices), bool(reviewers)
+        review_known += int(notified or reviewed)
+        if (new_case or paired) and review_signal and not (notices or review_dated):
+            missing["review_time"] += 1
+        result = item.get("results", {})
+        deleted = result.get("delete") is True and not item.get("delete_confirmed_absent") and within(min(action_times["delete"], default=None))
+        restricted = (result.get("restrict") is True and not item.get("existing_restriction")
+                      and within(min(action_times["restrict"], default=None)))
+        pending = new_case and incident_pending(item)
+        incomplete = (item.get("decision") == "violation" and violation and not complete
+                      and (new_case or reviewed or within(item.get("executed_at"))))
+        flags = dict(detected=detected, notified=notified, reviewed=reviewed, deleted=deleted,
+                     paired=paired, pending=pending, incomplete=incomplete)
+        if any(flags.values()) or restricted:
+            group = rows[cid]
+            for key, value in flags.items():
+                group[key] += int(bool(value))
+            uid = item.get("user_id")
+            if restricted and uid is not None and (cid, uid) not in restricted_accounts:
+                restricted_accounts.add((cid, uid))
+                group["new_restrictions"] += 1
+            for actor, name in reviewers:
+                staff[(cid, actor, name)] += 1
+                for index, flag in enumerate((deleted, restricted, incomplete)):
+                    staff_actions[(cid, actor, name)][index] += int(bool(flag))
+        if not new_case and not paired:
+            continue  # An old pending case is not a detail of this day.
+        sample = protection.incident_sample(item) or {}
+        text = sample.get("text") or sample.get("analysis_text") or sample.get("ocr_text") or ""
+        if not item.get("sample") and item.get("sample_ref"):
+            if state.get("models", {}).get(item["sample_ref"], {}).get("source_fingerprint") != item.get("proof"):
+                text = ""
+        text = " ".join(str(text).split())
+        category_key = str(item.get("category") or item.get("review_reason") or "")
+        categories = {"sexual": "محتوى جنسي", "medical": "إعلانات وثائق طبية", "financial": "إعلان مالي مشبوه",
+                      "unsolicited": "إعلان أو بلاغ", "fraud": "اشتباه احتيال", "job": "إعلان توظيف", "abuse": "إساءة"}
+        category = next((label for key, label in categories.items() if key in category_key), category_key or "التصنيف غير متاح")
+        decision = item.get("corrected_decision") or item.get("decision")
+        decision_label = {"safe": "محتوى سليم", "violation": "مخالفة معتمدة"}.get(decision, "لم يُحسم القرار")
+        status = "محتوى سليم" if decision == "safe" else "حذف وتقييد مؤكدان" if complete else "إجراء غير مكتمل" if incomplete else "بانتظار المراجعة" if pending else "تم الرصد"
+        row = {"at": at, "cid": cid, "group": protection.group_title(cid), "message_id": mid,
+               "user_id": item.get("user_id"), "sender": item.get("sender_name") or "غير متاح",
+               "status": status, "decision": decision_label, "category": category,
+               "actor": item.get("execution_actor_name") or item.get("actor_name") or "غير متاح",
+               "notice": "إحالة مؤرخة مؤكدة" if notices else "توقيت الإحالة غير متاح",
+               "text": (text[:120] + " [نص مختصر]" if len(text) > 120 else text) or "النص الأصلي غير متاح في السجل",
+               "reason": decision_explanation(item.get("review_reason") or ""),
+               "execution": "الحذف: " + ("مؤكد" if result.get("delete") is True and not item.get("delete_confirmed_absent") else "غير مؤكد")
+                            + " · التقييد: " + ("مؤكد" if result.get("restrict") is True else "غير مؤكد"),
+               "action_time": (protection.saudi_time(completed_at) if completion[1] else
+                               "اكتمال مؤكد خلال " + datetime.fromtimestamp(completed_at, RIYADH).strftime("%Y-%m-%d") + "؛ الساعة غير موثقة") if completed_at is not None else "وقت اكتمال التنفيذ غير متاح",
+               "completed_at": completed_at, "truncated": len(text) > 120,
+               "section": "تفاصيل حالات يوم التقرير" if new_case else "حالات سابقة اكتملت معالجتها خلال اليوم" if at is not None else "معالجات بتاريخ رصد غير متاح"}
+        if any(value is not True for value in item.get("context_delete_results", {}).values()):
+            row["execution"] += " · حذف رسائل السياق غير مكتمل"
+        if new_case:
+            details.append(row)
+        else:
+            processing.append(row)
+            completed_earlier += int(at is not None and at < start)
+            completed_unknown_detection += int(at is None)
+
+    backup = protection.h.get("TG_BACKUP_CHAT_ID")
+    lifetime["network_groups"] = sum(cid != backup and cid in protection.armed and protection.mode(cid) == "ENFORCE"
+                                     for cid in protection.console.groups() if scope is None or cid in scope)
+    details.sort(key=lambda row: (row["at"], row["cid"], row["message_id"]))
+    processing.sort(key=lambda row: (row["completed_at"], row["cid"], row["message_id"]))
+    count, processing_count = len(details), len(processing)
+    limit = max(0, DAILY_DETAIL_LIMIT)
+    shown_details, shown_processing = details[:limit], processing[:max(0, limit - len(details))]
+    omitted = details[len(shown_details):] + processing[len(shown_processing):]
+    summary = Counter((row["section"], row["group"], row["category"], row["status"]) for row in omitted)
+    notes = []
+    for key, label in (("identity", "سجلات بلا هوية رسالة صالحة لم يمكن إزالة تكرارها"),
+                       ("detection_time", "حالات بلا وقت رصد موثوق؛ لا تُنسب إلى يوم للرصد"),
+                       ("completion_time", "حالات مكتملة بلا وقت إتمام موثوق؛ بقيت في التراكمي دون إسناد يومي"),
+                       ("review_time", "حالات يومية بلا توقيت إحالة أو مراجعة موثوق؛ حصيلة المراجعة جزئية")):
+        if missing[key]:
+            notes.append(f"{label}: {missing[key]}")
+    return {"date": day.isoformat(), "report_scope": "day", "start": start, "end": end,
+            "period": f"{day.isoformat()} من 00:00:00 إلى 23:59:59 بتوقيت Asia/Riyadh",
+            "lifetime": lifetime, "totals": {key: sum(row[key] for row in rows.values()) for key in metrics},
+            "review_known": review_known, "review_unknown": missing["review_time"],
+            "completed_earlier": completed_earlier, "completed_unknown_detection": completed_unknown_detection,
+            "groups": [(cid, protection.group_title(cid), counts) for cid, counts in sorted(rows.items())],
+            "staff": [(protection.group_title(cid), uid, name, count) for (cid, uid, name), count in staff.items()],
+            "staff_execution": [(protection.group_title(cid), uid, name, count, *staff_actions[(cid, uid, name)]) for (cid, uid, name), count in staff.items()],
+            "details": shown_details, "detail_count": count, "processing_details": shown_processing,
+            "processing_count": processing_count, "omitted_count": len(omitted),
+            "omitted_summary": [(section, group, category, status, count) for (section, group, category, status), count in sorted(summary.items())],
+            "data_notes": notes}
 
 
 def daily_protection_data(protection, day, *, state=None, scope=None):
+    if day is not None:
+        return _daily_protection_day_data(protection, day, state=state, scope=scope)
     from collections import defaultdict
     from group_protection import incident_pending, decision_explanation
     start = datetime.combine(day, clock_time.min, RIYADH).timestamp() if day else float("-inf")
@@ -538,30 +733,67 @@ def daily_protection_pdf(data):
                 pix=pymupdf.Pixmap(str(logo))
                 while pix.width>260 or pix.height>260: pix.shrink(1)
                 logo_xref=page.insert_image(pymupdf.Rect(27,16,91,80),pixmap=pix)
-        label(page,(104,19,567,51),"مركز النشر وإدارة المحتوى",20,"FFFFFF",True)
+        label(page,(104,19,567,51),"مركز إدارة النشر وحماية المحتوى" if data.get("report_scope") == "day" else "مركز النشر وإدارة المحتوى",20,"FFFFFF",True)
         label(page,(104,53,567,83),f"التقرير الأمني الإحصائي  ·  {date}  ·  توقيت السعودية",12,"C9E5F4")
         label(page,(28,112,567,144),title,18,blue,True)
         page.draw_line(pymupdf.Point(28,height-36),pymupdf.Point(567,height-36),color=rgb("C2D5E1"))
         label(page,(28,height-31,567,height-7),f"خاص وسري · الإدارة المخولة فقط · صفحة {len(doc)}",10,"597488")
         return page
     m=data["totals"]
-    cards=[("إجمالي المخالفات المرصودة",m["detected"],"light"),("أُحيلت بإشعار مؤكد",m["notified"],"light"),
+    daily = data.get("report_scope") == "day"
+    if daily:
+        page = new("ملخص الأداء الأمني اليومي")
+        historical = data["lifetime"]
+        review = (str(data["review_known"]) + " موثقة" if data["review_known"] else "غير متاح") if data["review_unknown"] else data["review_known"]
+        sections = [
+            ("أ — إجمالي المنظومة منذ بدء التشغيل", 145, 174,
+             [("المخالفات المرصودة", historical["detected"], "light"),
+              ("المخالفات المكتملة المعالجة", historical["paired"], "green"),
+              ("المجموعات تحت الحماية الفعلية", historical["network_groups"], "light")]),
+            ("ب — حصيلة آخر 24 ساعة (يوم التقرير)", 334, 365,
+             [("المخالفات المرصودة خلال اليوم", m["detected"], "light"),
+              ("اكتملت معالجتها خلال اليوم", m["paired"], "green"),
+              ("احتاجت مراجعة المشرفين", review, "amber")]),
+        ]
+        for title, heading_y, cards_y, cards in sections:
+            label(page,(28,heading_y,567,heading_y+25),title,13,blue,True)
+            for i, (name, number, kind) in enumerate(cards):
+                x, y = (302 if i % 2 == 0 else 28), cards_y + (i // 2) * 79
+                bg, fg = palette[kind]
+                rect(page,(x,y,x+265,y+70),bg,"CEDFE8")
+                rect(page,(x+259,y,x+265,y+70),fg)
+                label(page,(x+9,y+5,x+250,y+37),str(number),24,fg,True)
+                label(page,(x+9,y+39,x+250,y+66),name,13,fg)
+        detail_note = (f"حالات جديدة مسجلة: {data['detail_count']}" if data["detail_count"]
+                       else "لم تُسجّل حالات جديدة في هذا اليوم.")
+        detail_note += f" · حالات سابقة اكتملت: {data['completed_earlier']}"
+        if data["completed_unknown_detection"]:
+            detail_note += f" · معالجة بتاريخ رصد غير متاح: {data['completed_unknown_detection']}"
+        if data["omitted_count"]:
+            detail_note += f" · حالات معروضة بتلخيص مجمع: {data['omitted_count']}"
+        label(page,(28,526,567,571),detail_note,12,blue,True)
+        lines = ("الفترة: " + data["period"] + ". الرصد حسب أول وقت موثق، والمعالجة حسب أول اكتمال مؤكد للحذف والتقييد، كل رسالة مرة واحدة. "
+                 "الإجمالي من السجل المتاح حتى إعداد التقرير وضمن النطاق المصرح؛ المراجعات من إحالة مؤرخة أو قرار بشري موثق. "
+                 "نتائج التفاصيل تعكس أحدث سجل؛ المحتوى السليم مستبعد من أعداد المخالفات.")
+        label(page,(28,574,567,664),lines,12,"465F72")
+    else:
+        cards=[("إجمالي المخالفات المرصودة",m["detected"],"light"),("أُحيلت بإشعار مؤكد",m["notified"],"light"),
            ("راجعها المشرفون",m["reviewed"],"light"),("رسائل حُذفت فعلاً",m["deleted"],"green"),
            ("إجمالي المخالفات المعالجة",m["paired"],"green"),("حسابات قُيّدت فعليًا",m["new_restrictions"],"green"),
            ("بانتظار المراجعة",m["pending"],"amber"),("إجراءات غير مكتملة",m["incomplete"],"red")]
-    page=new("ملخص الأداء الأمني")
-    for i,(name,n,kind) in enumerate(cards):
-        x=302 if i%2==0 else 28
-        y=155+(i//2)*79
-        bg,fg=palette[kind]
-        rect(page,(x,y,x+265,y+70),bg,"CEDFE8")
-        rect(page,(x+259,y,x+265,y+70),fg)
-        label(page,(x+9,y+5,x+250,y+37),str(n),24,fg,True)
-        label(page,(x+9,y+39,x+250,y+66),name,13,fg)
-    label(page,(28,480,567,530),f"المجموعات التي بها نشاط مسجل: {len(data['groups'])}  ·  الحالات التفصيلية: {data['detail_count']}",13,blue,True)
-    lines=("الفترة: "+data.get("period", "يوم كامل بتوقيت السعودية")+". الحذف والقيد من نتائج مؤكدة فقط؛ الحسابات المقيدة سابقاً لا تُحسب كقيود جديدة. "
+        page=new("ملخص الأداء الأمني")
+        for i,(name,n,kind) in enumerate(cards):
+            x=302 if i%2==0 else 28
+            y=155+(i//2)*79
+            bg,fg=palette[kind]
+            rect(page,(x,y,x+265,y+70),bg,"CEDFE8")
+            rect(page,(x+259,y,x+265,y+70),fg)
+            label(page,(x+9,y+5,x+250,y+37),str(n),24,fg,True)
+            label(page,(x+9,y+39,x+250,y+66),name,13,fg)
+        label(page,(28,480,567,530),f"المجموعات التي بها نشاط مسجل: {len(data['groups'])}  ·  الحالات التفصيلية: {data['detail_count']}",13,blue,True)
+        lines=("الفترة: "+data.get("period", "يوم كامل بتوقيت السعودية")+". الحذف والقيد من نتائج مؤكدة فقط؛ الحسابات المقيدة سابقاً لا تُحسب كقيود جديدة. "
            "الإحالة تعني قبول إرسال الإشعار من تيليجرام، لا قراءة المشرف له. الأرقام من السجل المتاح، ولا تشمل رسائل لم يستقبلها البوت. توقيت بعض الإشعارات القديمة تقديري من السجل.")
-    label(page,(28,534,567,654),lines,12,"465F72")
+        label(page,(28,534,567,654),lines,12,"465F72")
     rect(page,(28,675,567,755),"EAF4F9")
     label(page,(40,686,554,743),"للتعامل مع الحالات المعلقة، استخدم زر المراجعات أسفل ملف التقرير المرسل في تيليجرام.",13,blue,True)
     def table(title,headers,widths,body,per_page):
@@ -581,11 +813,22 @@ def daily_protection_pdf(data):
                     x=left
                 y+=height
     group_rows=[(name[:70],c["detected"],c["notified"],c["reviewed"],c["deleted"],c["new_restrictions"],c["pending"]) for cid,name,c in data["groups"]]
-    table("إحصائيات المجموعات",["المجموعة","رصد","إحالة","مراجعة","حذف","قيد جديد","معلق"],[173,61,61,61,61,61,61],group_rows,10)
+    if group_rows or not daily:
+        table("إحصائيات المجموعات",["المجموعة","رصد","إحالة","مراجعة","حذف","قيد جديد","معلق"],[173,61,61,61,61,61,61],group_rows,10)
     staff_rows=[(name[:70],group[:70],uid,count, f"حذف {deleted}\nقيد {restricted}\nتعثر {failed}") for group,uid,name,count,deleted,restricted,failed in data.get("staff_execution", [])]
-    table("أعمال المشرفين",["المشرف","المجموعة","الحساب","حالات راجعها","نتائج التنفيذ"],[124,160,90,75,90],staff_rows,10)
+    if staff_rows or not daily:
+        table("أعمال المشرفين",["المشرف","المجموعة","الحساب","حالات راجعها","نتائج التنفيذ"],[124,160,90,75,90],staff_rows,10)
+    if daily and data.get("data_notes"):
+        table("بيانات غير مكتملة — دون تقدير",["النقص في السجل"],[539],[(note,) for note in data["data_notes"]],10)
+    if daily and data.get("omitted_summary"):
+        body = [(group[:65] + "\n" + section, category, status, count) for section, group, category, status, count in data["omitted_summary"]]
+        table(f"تلخيص {data['omitted_count']} حالة إضافية — مشمولة في الإجماليات",
+              ["المجموعة والنطاق", "التصنيف", "النتيجة", "الحالات"],[210,120,145,64],body,10)
     detail_page, next_y = None, 155
-    for row in data["details"]:
+    section = None
+    for row in data["details"] + (data.get("processing_details", []) if daily else []):
+        if daily and row["section"] != section:
+            section, detail_page, next_y = row["section"], None, 155
         # Short cases share an A4 page. A long case gets one taller page;
         # content from an individual incident is never split across pages.
         block = max(285, 235+((len(row["text"])+54)//55)*18)
@@ -595,7 +838,7 @@ def daily_protection_pdf(data):
             detail_page=None
         else:
             if detail_page is None or next_y+block>790:
-                detail_page=new("تفاصيل المخالفات")
+                detail_page=new(section if daily else "تفاصيل المخالفات")
                 next_y=155
             page, y = detail_page, next_y
             next_y += block+16
@@ -607,7 +850,8 @@ def daily_protection_pdf(data):
             rect(page,(28,y,567,y+block),"FFFFFF","CEDFE8")
             rect(page,(28,y,567,y+35),bg)
             label(page,(36,y+6,559,y+32),f"{status} · {stamp} · {row['group'][:65]}",12,fg,True)
-            label(page,(36,y+42,559,y+120),f"المرسل: {row['sender'][:70]} · الحساب: {row['user_id']} · الرسالة: {row['message_id']}\nالمنفذ: {row['actor'][:70]} · الإشعار: {row['notice']}\nالتصنيف: {row['category']}\nوقت الإجراء: {row.get('action_time', 'غير متاح')}",11)
+            classification = row['category'] + (" · القرار: " + row['decision'] if daily else "")
+            label(page,(36,y+42,559,y+120),f"المرسل: {row['sender'][:70]} · الحساب: {row['user_id']} · الرسالة: {row['message_id']}\nالمنفذ: {row['actor'][:70]} · الإشعار: {row['notice']}\nالتصنيف: {classification}\nوقت الإجراء: {row.get('action_time', 'غير متاح')}",11)
             label(page,(36,y+126,559,y+159),row.get("execution", "نتيجة التنفيذ غير متاحة"),11,blue,True)
             label(page,(36,y+170,559,y+block-15),"السبب: "+row.get("reason", "قرار المشرف")+"\n\nنص الرسالة:\n"+row["text"],12)
     doc.set_metadata({"title":f"OK - التقرير الأمني الإحصائي {date}","author":"OK"})
@@ -664,7 +908,8 @@ class DailyProtectionReports:
         day = now.astimezone(RIYADH).date() - timedelta(days=1)
         cfg = self.settings()
         cfg.setdefault("first_day", day.isoformat())
-        day = datetime.fromisoformat(cfg.setdefault("next_day", cfg["first_day"])).date()
+        # The existing catch-up worker may retry yesterday, never replay an
+        # obsolete cursor's month of reports under a daily delivery label.
         date = day.isoformat()
         if day >= now.astimezone(RIYADH).date():
             return

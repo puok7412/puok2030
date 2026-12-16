@@ -114,7 +114,7 @@ def should_analyze(text: str, sample: dict, baseline_reason: str, repeated: bool
     return bool(
         signals & selected
         or repeated
-        or sample.get("media_analysis_status") == "analyzed"
+        or sample.get("media_analysis_status") in ("analyzed", "partial")
         or non_latin
     )
 
