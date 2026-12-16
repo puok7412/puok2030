@@ -6190,7 +6190,13 @@ class GroupProtection:
             rows.append(nav)
         rows.append([("رجوع إلى الحماية", "protect:home")])
         title = "مراجعة المحتوى" if bucket == "p" else "حالات تتطلب تدخل الإدارة" if bucket == "r" else "سجل المعالجات"
-        await self.h["_panel_replace"](query, f"{title}: {len(records)}\nالصفحة {page+1}\n{notice}", reply_markup=self.markup(rows))
+        heading = "🔎" if bucket == "p" else "⚠️" if bucket == "r" else "📚"
+        summary = (f"{heading} {title}\n━━━━━━━━━━━━\n"
+                   f"📊 الحالات: {len(records)}   📄 الصفحة: {page+1} من {max(1, (len(records)+7)//8)}\n"
+                   "👇 اختر الحالة من الأزرار لعرض الأدلة واتخاذ القرار.")
+        if notice:
+            summary += f"\nℹ️ {notice}"
+        await self.h["_panel_replace"](query, summary, reply_markup=self.markup(rows))
 
     async def case_page(self, query, bot, uid, iid, bucket, page, scope=0):
         item = await self.records.incident(bot, iid)
@@ -6452,10 +6458,14 @@ class GroupProtection:
         if action == "central":
             modes = [self.mode(int(cid)) for cid, chat in self.h["known_chats"].items()
                      if chat.get("type") in ("group", "supergroup")]
-            title = (f"إعدادات جميع المجموعات\nعدد المجموعات: {len(groups)}\n"
-                     f"حماية تلقائية: {modes.count('ENFORCE')} | مراقبة فقط: {modes.count('MONITOR')} | متوقفة: {modes.count('OFF')}\n"
-                     f"ذكاء النصوص: {self.free_ai.status_label()}\n"
-                     f"ذكاء الصور: {self.free_ai.image_status_label()}")
+            title = ("⚙️ إعدادات الحماية المركزية\n"
+                     f"👥 المجموعات: {len(groups)}\n"
+                     f"🟢 حماية فعلية: {modes.count('ENFORCE')}   👁️ مراقبة: {modes.count('MONITOR')}\n"
+                     f"🔴 متوقفة: {modes.count('OFF')}\n"
+                     f"🧠 ذكاء النصوص: {self.free_ai.status_label()}\n"
+                     f"🖼️ ذكاء الصور: {self.free_ai.image_status_label()}\n"
+                     "━━━━━━━━━━━━\n"
+                     "اختر الإجراء من الأزرار أدناه.")
             await self.h["_panel_replace"](query, title, reply_markup=self.central_keyboard())
             return
         report = await self.central_group_capabilities(bot)
@@ -6465,9 +6475,16 @@ class GroupProtection:
         eligible = sum(1 for item in report if not item["excluded"] and item["enforce"])
         excluded = sum(1 for item in report if item["excluded"])
         unavailable = sum(1 for item in report if not item["present"])
+        total = len(report)
         lines = [
-            "\U0001f4cb \u062d\u0627\u0644\u0629 \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0648\u0627\u0644\u0635\u0644\u0627\u062d\u064a\u0627\u062a",
-            f"\u0645\u0624\u0647\u0644\u0629 \u0644\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0641\u0639\u0644\u064a\u0629: {eligible} | \u0645\u0633\u062a\u062b\u0646\u0627\u0629: {excluded} | \u063a\u064a\u0631 \u0645\u062a\u0627\u062d\u0629: {unavailable}",
+            "📋 حالة المجموعات والصلاحيات",
+            "━━━━━━━━━━━━",
+            f"👥 إجمالي المجموعات: {total}",
+            f"🟢 مؤهلة للحماية: {eligible}   ⚪ مستثناة: {excluded}",
+            f"🔴 غير متاحة: {unavailable}",
+            f"📄 الصفحة {page + 1} من {max(1, (total + 9) // 10)}",
+            "━━━━━━━━━━━━",
+            "👇 اختر المجموعة لعرض حالتها وصلاحياتها أو تغيير الاستثناء.",
         ]
         rows = []
         for item in selected:
@@ -6478,9 +6495,8 @@ class GroupProtection:
                 result = "\u0645\u0624\u0647\u0644\u0629"
             else:
                 result = item["reason"]
-            lines.append(f"{label}: {self.mode_label(item['cid'])} \u2014 {result}")
             rows.append(
-                [(f"{label} \u00b7 {result[:18]}", f"protect:group:{item['cid']}")]
+                [(f"{'⚪' if item['excluded'] else '🟢' if item['enforce'] else '🔴'} {label} · {result[:18]}", f"protect:group:{item['cid']}")]
             )
             rows.append(
                 [
@@ -6526,9 +6542,10 @@ class GroupProtection:
         if (page+1)*8 < len(candidates): nav.append(("التالي ▶️",f"protect:daily_pending:{page+1}"))
         if nav: rows.append(nav)
         rows.append([("↩️ التقرير اليومي", "protect:daily_settings")])
-        return (f"المراجعات المعلقة والإجراءات غير المكتملة: {len(candidates)}\n"
-                f"الصفحة {page+1} من {max(1,(len(candidates)+7)//8)}\n"
-                "اختر الحالة. لا تُنفذ عقوبة على رسالة قديمة دون التحقق من أصلها وصلاحيات المجموعة.",
+        return (f"📋 مراجعات الحماية المعلقة\n━━━━━━━━━━━━\n"
+                f"🟠 تحتاج قراراً أو إجراءً: {len(candidates)}\n"
+                f"📄 الصفحة {page+1} من {max(1,(len(candidates)+7)//8)}\n"
+                "👇 اختر الحالة للاطلاع على تفاصيلها. التنفيذ يتطلب مصدراً موثقاً وصلاحيات سارية.",
                 self.markup(rows))
 
     def daily_settings_page(self, uid):
@@ -6542,8 +6559,11 @@ class GroupProtection:
                      [("تقارير المساعدين: " + ("مفعلة" if cfg["assistants_enabled"] else "متوقفة"), "protect:daily_toggle:assistants")]]
         rows.append([("تشغيل تقاريري" if muted else "إيقاف تقاريري", "protect:daily_toggle:personal")])
         rows.append([("↩️ مجموعات الحماية", "protect:home:0")])
-        return ("التقرير اليومي للحماية\nكل يوم 00:00 بتوقيت السعودية، عن اليوم السابق.\n"
-                "إذا كانت الخدمة متوقفة وقت الإرسال، يحاول البوت بعد عودتها. التقارير خاصة بالإدارة المخولة.",
+        return ("📊 التقرير اليومي للحماية\n━━━━━━━━━━━━\n"
+                "🕛 موعد التقرير: 00:00 بتوقيت السعودية\n"
+                "📆 الفترة: اليوم السابق\n"
+                "🔐 المستلمون: الإدارة المخولة\n"
+                "ℹ️ عند توقف الخدمة يتأخر الإرسال حتى عودتها.",
                 self.markup(rows))
 
     async def daily_toggle(self, bot, uid, option):

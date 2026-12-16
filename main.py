@@ -6602,8 +6602,13 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
             pass
         return False
 
-    if not text.startswith(OK_IDENTITY):
-        text = OK_IDENTITY + "\n\n" + text
+    # Consistent text-only brand header. The actual OK artwork remains in the
+    # Telegram bot avatar/security image; never send an extra image per menu.
+    plain_brand = "🛡️ OK | مركز إدارة النشر وحماية المحتوى"
+    if text.startswith(OK_IDENTITY):
+        text = plain_brand + text[len(OK_IDENTITY):]
+    elif not text.startswith(plain_brand):
+        text = plain_brand + "\n━━━━━━━━━━━━\n" + text
     reply_markup = _admin_navigation_markup(getattr(query, "data", ""), reply_markup, uid)
     try:
         sent = await query.message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
