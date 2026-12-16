@@ -116,6 +116,9 @@ HUMAN_LABELS = {
 }
 
 
+OK_IDENTITY = "OK | مركز إدارة النشر وحماية المحتوى"
+
+
 def human(value):
     return HUMAN_LABELS.get(value, "تحتاج مراجعة السجل الإداري")
 
@@ -558,6 +561,12 @@ def incident_pending(item):
 
 
 def decision_explanation(reason):
+    if reason == "member_status_unavailable":
+        return "تعذر التحقق من حالة المرسل وعضويته؛ لم تُنفّذ عقوبة آلية."
+    if reason == "fragmented_context_needs_independent_evidence":
+        return "السياق المجمع يحتاج قرينة مستقلة إضافية قبل تنفيذ عقوبة آلية."
+    if reason in ("archived pattern requires verified recall", "archived correction requires review"):
+        return "دليل المعرفة المؤرشفة غير متاح للتحقق؛ تحتاج الحالة مراجعة."
     if reason == "media_ocr_unavailable":
         return "تعذّرت قراءة نص الوسائط بالكامل؛ يلزم مراجعتها دون عقوبة آلية"
     if reason == "group policy job offer with personal contact":
@@ -3398,8 +3407,8 @@ class GroupProtection:
                 return self.outcome(parent, fresh=False) + "\nعولجت هذه الرسالة ضمن الإعلان المجمع الموثّق."
         complete = self.review_complete(incident)
         saved = incident.get("decision") and incident.get("decision_saved") is not False
-        title = ("قرار سابق" if not fresh and saved else "اكتمال المعالجة" if complete
-                 else "استكمال ناقص" if saved else "بانتظار القرار")
+        title = ("تمت المعالجة مسبقاً" if not fresh and saved and complete else "تمت المعالجة" if complete
+                 else "تحتاج تدخلاً إدارياً" if saved else "مراجعة المحتوى")
         if incident.get("uncertain_operations"):
             title = "تعذّر التحقق"
         results = incident.get("results", {})
@@ -3417,7 +3426,7 @@ class GroupProtection:
             if results.get("restrict") is not True:
                 account_state = "لم يُطلب تقييد بموجب هذا القرار"
         label = "اعتماد محتوى سليم" if decision == "safe" else "اعتماد مخالفة" if saved else "لم يُحفظ قرار"
-        lines = [f"🛡️ OK | {title}", "إدارة النشر وحماية المحتوى", "━━━━━━━━━━━━━━",
+        lines = [OK_IDENTITY, "🛡️ " + title, "━━━━━━━━━━━━━━",
                  label, "المجموعة: " + self.group_title(incident.get("chat_id")),
                  "السبب: " + decision_explanation(incident.get("review_reason") or incident.get("category")),
                  "🛡️ المحتوى: " + content_state, "🔒 الحساب: " + account_state]
@@ -3473,16 +3482,16 @@ class GroupProtection:
                 return self.moderator_outcome(parent, fresh=False)
         saved = bool(incident.get("decision") and incident.get("decision_saved") is not False)
         complete = self.review_complete(incident)
-        title = ("قرار محفوظ" if saved and not fresh else "اكتمال المعالجة" if complete else
+        title = ("تمت المعالجة مسبقاً" if saved and not fresh and complete else "تمت المعالجة" if complete else
                  "جاري تنفيذ القرار" if saved and incident.get("status") == "processing" else
-                 "تحتاج تدخلاً إدارياً" if saved else "بانتظار قرار المشرف")
+                 "تحتاج تدخلاً إدارياً" if saved else "مراجعة المحتوى")
         results = incident.get("results", {})
         decision = incident.get("corrected_decision") or incident.get("decision")
-        lines = ["🛡️ OK | " + title, "إدارة النشر وحماية المحتوى", "━━━━━━━━━━━━━━"]
+        lines = [OK_IDENTITY, "🛡️ " + title, "━━━━━━━━━━━━━━"]
         if saved:
-            lines.append("اعتمد محتوى سليم." if decision == "safe" else "اعتمدت المخالفة.")
+            lines.append("محتوى سليم." if decision == "safe" else "محتوى مخالف.")
         else:
-            lines.append("اختر اعتماد المخالفة أو سلامة المحتوى؛ لا إجراء قبل حفظ القرار.")
+            lines.append("اختر: محتوى مخالف أو محتوى سليم.")
         if decision == "safe":
             lines.append("لم يُطلب حذف أو تقييد بموجب هذا القرار.")
         else:
@@ -3565,10 +3574,8 @@ class GroupProtection:
         if self.review_result_ready(item):
             rows.append([Button("حسناً", callback_data=f"protect:ack:{iid}:{token}")])
         elif not item.get("decision") and not item.get("context_resolved_by"):
-            rows.append([Button("اعتماد المخالفة", callback_data=f"protect:decision:{iid}:violation:{token}"),
+            rows.append([Button("محتوى مخالف", callback_data=f"protect:decision:{iid}:violation:{token}"),
                          Button("محتوى سليم", callback_data=f"protect:decision:{iid}:safe:{token}")])
-        elif item.get("corrected_decision"):
-            rows.append([Button("مراجعة التصحيح والقيود", callback_data=f"protect:case:{iid}")])
         return self.h["InlineKeyboardMarkup"](rows)
 
     def review_message(self, ids):
@@ -4103,6 +4110,12 @@ class GroupProtection:
             self.h["save_state"](sync=True)
         return counts
 
+    @staticmethod
+    def critical_notice(status, reason):
+        if status == "review_only":
+            return reason in {"child_safety_local_review", "free_ai_minor_safety_review", "member_status_unavailable"}
+        return status in {"checkpoint_failed", "action_uncertain", "learning_checkpoint_failed_no_action", "decision_checkpoint_failed_no_action", "missing_bot_rights", "deleted_restriction_unavailable", "restricted_delete_unconfirmed"}
+
     def event(self, cid, uid, mid, verdict, status, *, notify=True, persist=True):
         state = self.state()
         if state is None:
@@ -4117,7 +4130,7 @@ class GroupProtection:
                 if reason is not None:
                     reason.reset(token)
 
-        if self.mode(cid) == "OFF":
+        if self.mode(cid) == "OFF" or not self.critical_notice(status, verdict.reason):
             notify = False
         self.trace("decision", cid, mid, level=verdict.level, status=status)
         base = self.incident_id(cid, mid)
@@ -4265,6 +4278,12 @@ class GroupProtection:
                 for event in state["events"]
                 if event["chat_id"] == cid and not event.get("notice_closed")
             ]
+            quiet = [event for event in pending if not self.critical_notice(event.get("status"), event.get("reason"))]
+            for event in quiet:
+                event["notice_closed"] = True
+            if quiet:
+                self.h["save_state"](sync=True)
+            pending = [event for event in pending if not event.get("notice_closed")]
             if not pending:
                 return
             permission_started = time.perf_counter()
@@ -5831,19 +5850,19 @@ class GroupProtection:
         )
         self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (uid, sent.message_id)
 
-    def root_keyboard(self, allowed, page=0, owner=False):
+    def root_keyboard(self, allowed, page=0, owner=False, settings_owner=True):
         rows = [
             [("إدارة حماية المجموعات", "protect:groups:0")],
-            [("المخالفات بانتظار القرار", "protect:cases:p:0:0")],
-            [("بانتظار استكمال التنفيذ", "protect:cases:r:0:0")],
+            [("مراجعة المحتوى", "protect:cases:p:0:0")],
             [("المخالفات المعالجة", "protect:cases:h:0:0")],
             [("الحسابات المقيدة ورفع القيود", "protect:restricted:0")],
-            [("التقارير والإحصائيات", "protect:reporthub")],
-            [("🛡️ التحكم الجماعي بالحماية", "protect:central:0")],
+            [("تقارير الحماية", "protect:reporthub")],
             [("إعدادات الحماية المركزية", "protect:settingshub")],
         ]
         if not owner:
-            rows = [rows[index] for index in (0, 3, 4, 5)]
+            rows = [rows[index] for index in (0, 2, 3, 4)]
+        elif not settings_owner:
+            rows = [row for row in rows if row[0][1] != "protect:settingshub"]
         return self.markup(rows)
 
     async def scoped_groups(self, bot, uid):
@@ -5860,21 +5879,22 @@ class GroupProtection:
 
     async def navigation(self, bot, uid):
         if await self.central(bot, uid):
-            return self.root_keyboard(await self.scoped_groups(bot, uid), owner=True)
+            return self.root_keyboard(await self.scoped_groups(bot, uid), owner=True,
+                                      settings_owner=self.h["_is_bot_owner"](uid) or
+                                      await self.console.central_scope(bot, uid) == self.console.groups())
         rows = []
         if await self.console.allowed(bot, uid, "execute"):
             rows += [[("إدارة حماية المجموعات", "protect:groups:0")], [("الحسابات المقيدة ورفع القيود", "protect:restricted:0")]]
-            rows.append([("بانتظار استكمال التنفيذ", "protect:cases:r:0:0")])
-        if await self.pending_scope(bot, uid, "decide"):
-            rows.append([("المخالفات بانتظار القرار", "protect:cases:p:0:0")])
+        if await self.pending_scope(bot, uid, "decide") or await self.pending_scope(bot, uid, "execute"):
+            rows.append([("مراجعة المحتوى", "protect:cases:p:0:0")])
         if await self.console.allowed(bot, uid, "details"):
-            rows += [[("المخالفات المعالجة", "protect:cases:h:0:0")], [("التقارير والإحصائيات", "protect:reporthub")]]
-        if await self.console.allowed(bot, uid, "live"):
-            rows.append([("لوحة الأداء الأمني الحية", "protect:live:open")])
+            rows += [[("المخالفات المعالجة", "protect:cases:h:0:0")], [("تقارير الحماية", "protect:reporthub")]]
         return self.markup(rows)
 
     async def cases_page(self, query, bot, uid, bucket, page, scope=0, notice=""):
-        allowed = await self.pending_scope(bot, uid, "execute" if bucket == "r" else "decide") if bucket in ("p", "r") else await self.console.allowed(bot, uid, "details")
+        decide_scope = await self.pending_scope(bot, uid, "decide") if bucket == "p" else set()
+        execute_scope = await self.pending_scope(bot, uid, "execute") if bucket in ("p", "r") else set()
+        allowed = decide_scope | execute_scope if bucket == "p" else execute_scope if bucket == "r" else await self.console.allowed(bot, uid, "details")
         if not allowed:
             await query.answer("لم تتأكد صلاحية الاعتماد أو التنفيذ المطلوبة لهذه الحالات", show_alert=True)
             return
@@ -5884,8 +5904,10 @@ class GroupProtection:
             filtered = []
             for row in summaries:
                 item = await self.records.incident(bot, row[0], activate=False)
-                if item and bool(item.get("decision") or item.get("corrected_decision")) == (bucket == "r"):
-                    filtered.append(row)
+                if item:
+                    saved = bool(item.get("decision") or item.get("corrected_decision"))
+                    if (saved and row[1] in execute_scope) or (not saved and bucket == "p" and row[1] in decide_scope):
+                        filtered.append(row)
             summaries = filtered
         records = summaries
         page = min(max(0, page), max(0, (len(records)-1)//8))
@@ -5894,7 +5916,7 @@ class GroupProtection:
             iid = row[0]
             item = await self.records.incident(bot, iid, activate=False)
             if not item: continue
-            label = "تنفيذ غير مكتمل" if item.get("decision") and incident_pending(item) else human(item.get("decision") or "pending")
+            label = "تحتاج تدخلاً إدارياً" if item.get("decision") and incident_pending(item) else "مراجعة المحتوى" if not item.get("decision") else human(item["decision"])
             if item.get("corrected_decision") == "safe":
                 label = "تحقق من رفع القيد" if incident_pending(item) else "صُححت إلى سليمة"
             rows.append([(f"{self.group_title(item['chat_id'])[:25]} · {label}", f"protect:case:{iid}:{bucket}:{page}:{scope}")])
@@ -5905,15 +5927,8 @@ class GroupProtection:
             nav.append(("التالي", f"protect:cases:{bucket}:{page+1}:{scope}"))
         if nav:
             rows.append(nav)
-        if await self.central(bot, uid):
-            operations = ("approve", "resume", "close") if bucket in ("p", "r") else ("close",)
-            for operation in operations:
-                from protection_console import BATCH_LABELS
-                rows.append([(BATCH_LABELS[operation], f"protect:batch:prompt:{operation}:{page}:{bucket}:{scope}")])
-            rows.append([("بانتظار القرار", f"protect:cases:p:0:{scope}"),
-                         ("استكمال التنفيذ", f"protect:cases:r:0:{scope}")])
         rows.append([("رجوع إلى الحماية", "protect:home")])
-        title = "المخالفات بانتظار القرار" if bucket == "p" else "بانتظار استكمال التنفيذ أو مراجعة رفع القيد" if bucket == "r" else "سجل المخالفات المعالجة"
+        title = "مراجعة المحتوى" if bucket == "p" else "حالات تتطلب تدخل الإدارة" if bucket == "r" else "سجل المعالجات"
         await self.h["_panel_replace"](query, f"{title}: {len(records)}\nالصفحة {page+1}\n{notice}", reply_markup=self.markup(rows))
 
     async def case_page(self, query, bot, uid, iid, bucket, page, scope=0):
@@ -5925,7 +5940,6 @@ class GroupProtection:
         token = item["proof"][:10]
         rows = []
         can_act = await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide")
-        can_execute = await self.authorized(bot, uid, item["chat_id"], capability="execute")
         # Context is carried by the card itself; button length stays below 64 bytes.
         self.pending[("case", uid, iid)] = {"bucket": bucket, "page": page, "scope": scope, "expires": time.monotonic()+1800}
         for key, record in list(self.pending.items()):
@@ -5933,23 +5947,9 @@ class GroupProtection:
                 self.pending.pop(key, None)
         if can_act and self.mode(item["chat_id"]) != "OFF":
             if not item.get("decision"):
-                rows.append([("اعتماد المخالفة", f"protect:ca:{iid}:v:{token}"), ("محتوى سليم", f"protect:ca:{iid}:s:{token}")])
-            elif item.get("decision") == "violation" and item.get("corrected_decision") != "safe":
-                rows.append([("تصحيح إلى سليمة ورفع أثر القرار", f"protect:ca:{iid}:s:{token}")])
-        record = (self.state() or {}).get("restrictions", {}).get(f"{item['chat_id']}:{item['user_id']}")
-        if can_execute and self.mode(item["chat_id"]) != "OFF" and record and record.get("status") != "restored":
-            rows.append([("رفع القيد", f"protect:ca:{iid}:u:{token}")])
+                rows.append([("محتوى مخالف", f"protect:ca:{iid}:v:{token}"), ("محتوى سليم", f"protect:ca:{iid}:s:{token}")])
         if incident_pending(item) and item.get("corrected_decision") == "safe":
             text += "\nالرسالة سليمة؛ تحقق من القيود المتبقية وقرارات المجموعة قبل رفعها."
-        elif incident_pending(item) and item.get("decision"):
-            text += "\nالتنفيذ غير مكتمل."
-            if can_execute and self.console.eligible_retry(item):
-                rows.append([("استكمال الإجراء", f"protect:ca:{iid}:r:{token}")])
-        if incident_pending(item):
-            operation = "resume" if item.get("decision") or item.get("corrected_decision") else "approve"
-            reasons = await self.console.case_exclusions(bot, uid, item, operation)
-            text += "\n\n" + ("أسباب الاستثناء من العملية الجماعية:\n" + "\n".join("• " + html.escape(reason) for reason in reasons)
-                                 if reasons else "مؤهلة مبدئياً للعملية الجماعية؛ يعاد التحقق عند التأكيد.")
         rows.append([("رجوع إلى نفس الصفحة", f"protect:cases:{bucket}:{page}:{scope}")])
         await self.h["_panel_replace"](query, text, reply_markup=self.markup(rows), parse_mode="HTML")
 
@@ -5975,16 +5975,12 @@ class GroupProtection:
                                       "تأكد رفع القيد." if ok else "لم يتأكد رفع القيد؛ راجع صلاحيات المجموعة.")
                 return
             if op == "r":
-                if self.console.eligible_retry(item):
-                    await self.decide(bot, item, "violation", uid, retry_partial=True)
                 await self.case_page(query, bot, uid, iid, origin["bucket"], origin["page"], origin["scope"])
                 return
             if op not in ("v", "s"):
                 return
             decision = "violation" if op == "v" else "safe"
-            if item.get("decision") and decision == "safe":
-                await self.correct(query, bot, uid, iid, decision)
-            elif not item.get("decision"):
+            if not item.get("decision") and not item.get("corrected_decision"):
                 await self.decide(bot, item, decision, uid)
             await self.case_page(query, bot, uid, iid, origin["bucket"], origin["page"], origin["scope"])
         else:
@@ -6004,16 +6000,14 @@ class GroupProtection:
                 text = "إدارة حماية المجموعات" if action == "groups" else "الحسابات المقيدة: اختر المجموعة"
             elif action == "reporthub":
                 rows = []
-                if await self.console.allowed(bot, uid, "live"):
-                    rows.append([("لوحة الأداء الأمني الحية", "protect:live:open")])
                 if await self.console.allowed(bot, uid, "details"):
-                    rows.append([("التقرير الأمني PDF", "protect:export")])
+                    rows.append([("تقرير الحماية لليوم السابق PDF", "protect:export")])
                 if await self.central(bot, uid):
                     rows.append([("تشغيل وإيقاف التقرير اليومي", "protect:daily_settings")])
-                text = "التقارير والإحصائيات"
+                text = "تقارير الحماية"
             elif action == "settingshub":
-                if await self.central(bot, uid):
-                    rows.append([("قواعد الرصد المشتركة والأرشيف", "protect:knowledge:0")])
+                if self.h["_is_bot_owner"](uid) or await self.console.central_scope(bot, uid) == self.console.groups():
+                    rows.append([("سجل المعرفة وتصحيحاتها", "protect:knowledge:0")])
                 if self.h["_is_bot_owner"](uid):
                     rows.extend([[ ("إعدادات جميع المجموعات", "protect:central:0") ],
                                  [("عرض الإنجازات للمشرفين وملاك المجموعات: "+("مفعّل" if self.console.managers_enabled() else "متوقف"), "protect:managers:toggle")],
@@ -6306,34 +6300,46 @@ class GroupProtection:
     async def callback(self, update, context):
         query = update.callback_query
         uid, data = query.from_user.id, query.data.split(":")
+        async def answer(*args, **kwargs):
+            try:
+                return await query.answer(*args, **kwargs)
+            except Exception as exc:
+                message = str(exc).lower()
+                if exc.__class__.__name__ == "BadRequest" and any(value in message for value in ("query is too old", "query id is invalid", "response timeout expired")):
+                    self.h["logger"].warning("protection_callback_ack result=expired action=%s", data[1])
+                    return None
+                raise
         if query.message.chat_id != uid or self.h["_release_locked"]():
-            await query.answer("غير متاح هنا", show_alert=True)
+            await answer("غير متاح هنا", show_alert=True)
             return
         panel = self.console.panels().get(str(uid), {})
         if data[1] == "live":
-            await query.answer()
+            await answer()
             if data[2] == "hide":
                 if not self.console.always_visible(uid):
                     await self.console.remove_panel(context.bot, uid)
             elif data[2] == "open":
-                await self.console.open(update, context)
+                if query.message.message_id == panel.get("message_id") or panel.get("send_uncertain"):
+                    await self.console.open(update, context)
+                else:
+                    await query.message.reply_text(OK_IDENTITY + "\nلاستدعاء لوحة الرصد والحماية أرسل OX في الخاص.")
             return
         if data[1] == "cases" and query.message.message_id == panel.get("message_id"):
             allowed = await self.pending_scope(context.bot, uid, "execute" if data[2] == "r" else "decide") if data[2] in ("p", "r") else await self.console.allowed(context.bot, uid, "details")
             if not allowed:
-                await query.answer("انتهت صلاحية الوصول", show_alert=True)
+                await answer("انتهت صلاحية الوصول", show_alert=True)
                 await self.console.remove_panel(context.bot, uid)
                 return
-            await query.answer()
+            await answer()
             workspace = await self.console.workspace(query, context.bot, uid)
             if workspace:
                 await self._callback(workspace, context, uid, data)
             return
         if data[1] in ("daily_open", "daily_mute"):
             if not await self.h["daily_reports"].eligible(context.bot, uid) or not await self.h["_can_use_admin_panel"](context.bot, uid, enter=True):
-                await query.answer("غير مصرح لك", show_alert=True)
+                await answer("غير مصرح لك", show_alert=True)
                 return
-            await query.answer()
+            await answer()
             if data[1] == "daily_mute":
                 ok = await self.daily_toggle(context.bot,uid,"personal_off")
                 await query.message.reply_text("تم إيقاف تقاريرك اليومية." if ok else "لم يتأكد حفظ الإيقاف.")
@@ -6349,19 +6355,20 @@ class GroupProtection:
             and not review_action
             and active != (query.message.chat_id, query.message.message_id)
         ):
-            await query.answer("هذه الواجهة قديمة؛ استخدم أحدث قائمة.", show_alert=True)
+            await answer("هذه الواجهة قديمة؛ استخدم أحدث قائمة.", show_alert=True)
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
             except Exception:
                 pass
             return
-        await query.answer()
+        await answer()
         try:
             await self._callback(query, context, uid, data)
-        except Exception:
-            await query.message.reply_text(
-                "تعذر إتمام العملية؛ لم يُعلن نجاحها. الحماية لا تنفذ عند الخطأ."
-            )
+        except Exception as exc:
+            self.h["logger"].warning("protection_ui action=%s type=%s", data[1], type(exc).__name__)
+            await query.message.reply_text(OK_IDENTITY + "\n" + (
+                "تعذر إعداد أو إرسال ملف PDF؛ لم يتأكد إرسال تقرير. سبب الفشل مسجل للإدارة."
+                if data[1] == "export" else "تعذر إتمام الطلب؛ لم يتأكد نجاحه. سبب الفشل مسجل للإدارة."))
 
     async def _callback(self, query, context, uid, data, *, notice=""):
         action = data[1]
@@ -6389,19 +6396,13 @@ class GroupProtection:
         if action == "export":
             await self.console.export(query, context.bot, uid)
             return
-        if action == "batch":
-            if data[2] == "prompt":
-                await self.console.batch_prompt(query, context.bot, uid, data[3], int(data[4]) if len(data)>4 else 0,
-                    data[5] if len(data)>5 and data[5] in ("p", "r", "h") else "p", int(data[6]) if len(data)>6 else 0)
-            elif data[2] == "excluded":
-                await self.console.batch_exclusions(query, context.bot, uid, data[3], int(data[4]))
-            elif data[2] == "apply":
-                self.h["_background_task"](self.console.batch_apply(query, context.bot, uid, data[3]), service=True)
-            return
-        if action in ("knowledge", "rules") and len(data)>2 and data[2] == "approve_all":
-            await self.console.batch_prompt(query, context.bot, uid, "examples" if action == "knowledge" else "rules", int(data[3]) if len(data)>3 else 0)
+        if action == "batch" or (action in ("knowledge", "rules") and len(data)>2 and data[2] == "approve_all"):
+            await self.h["_panel_replace"](query, "مراجعة المحتوى تتم لكل حالة مرة واحدة من قائمة المراجعات.",
+                                          reply_markup=await self.navigation(context.bot, uid))
             return
         if action in ("knowledge", "entry", "rules", "rule", "settingshub"):
+            if action in ("entry", "rule") and len(data) > 3 and data[3] == "approve":
+                data = [*data[:3], "view", *data[4:]]
             if await self.console.central_scope(context.bot, uid) != self.console.groups() and not self.h["_is_bot_owner"](uid):
                 return
         iid_position = {"ack": 2, "open": 2, "decision": 2, "resume": 2, "correct": 2, "ca": 2, "case": 2, "view": 3, "log_decide": 3, "ld": 2, "dv": 2, "dd": 2}
@@ -7125,9 +7126,9 @@ class GroupProtection:
                 )
                 rows.extend([(label, f"protect:mode:{cid}:{value}")] for value, label in options if value != mode)
             rows.extend([
-                [("بانتظار القرار", f"protect:cases:p:0:{cid}"), ("المعالجة", f"protect:cases:h:0:{cid}")],
+                [("مراجعة المحتوى", f"protect:cases:p:0:{cid}"), ("المعالجة", f"protect:cases:h:0:{cid}")],
                 [("🔓 المقيدون ورفع القيود", f"protect:accounts:{cid}")],
-                [("📊 تقارير المجموعة", f"report:admin:{cid}:0")],
+                [("📊 تقارير النشر للمجموعة", f"report:admin:{cid}:0")],
                 [("⚙️ إعدادات المجموعة", f"protect:settings:{cid}")],
                 [("↩️ رجوع إلى المجموعات", f"protect:groups:{self.ui_group_pages.get((uid, cid), 0)}")],
             ])
@@ -7195,8 +7196,6 @@ class GroupProtection:
                 text = model["text"].replace("http", "hxxp").replace("@", "＠")
                 page = min(page, max(0, (len(text) - 1) // 2500))
                 rows = []
-                if not (model.get("enabled") and model.get("scope") == "global" and model.get("status") == "approved"):
-                    rows.append([("رصد المخالفة في كل المجموعات", f"protect:rule:{key}:approve:{page}:{origin}")])
                 if model.get("enabled"):
                     rows.append([("إيقاف رصد المخالفة", f"protect:rule:{key}:disable:{page}:{origin}")])
                 if model.get("history"):
@@ -7287,8 +7286,6 @@ class GroupProtection:
         page = int(data[2]) if data[1] == "rules" and len(data) > 2 else 0
         page = max(0, min(page, max(0, (len(models) - 1) // 10)))
         rows, lines = [], []
-        if self.h["_is_bot_owner"](uid):
-            rows.append([(f"✅ اعتماد المخالفات المؤكدة للجميع ({len(candidates)})", f"protect:rules:approve_all:{page}")])
         for key, model in models[page * 10 : page * 10 + 10]:
             status = model.get("status", "legacy_review_required")
             lines.append(
@@ -7498,10 +7495,7 @@ class GroupProtection:
             )
             if action != "view":
                 text += "\n\n✅ حُفظ القرار." if saved else "\n\n⚠️ لم يتأكد الحفظ؛ القاعدة متوقفة احتياطيًا."
-            approve_label = "اعتماد المخالفة للرصد" if entry["polarity"] == "violation" else "اعتماد الرسالة سليمة"
             rows = []
-            if not automatic and (entry["level"] != "reference" or not entry["enabled"]):
-                rows.append([(approve_label, f"protect:entry:{key}:approve:{page}")])
             if entry["enabled"]:
                 rows.append([("إيقاف رصد هذا المثال", f"protect:entry:{key}:disable:{page}")])
             if entry.get("history") and "before" in entry["history"][-1] and not (automatic and entry.get("corrected_safe")):
@@ -7545,8 +7539,6 @@ class GroupProtection:
             ],
         )
         eligible = sum(1 for _ in self.bulk_review_candidates(store))
-        if self.h["_is_bot_owner"](uid):
-            rows.append([(f"✅ اعتماد المخالفات المؤكدة للرصد ({eligible})", f"protect:knowledge:approve_all:{page}")])
         used = len(store["entries"])
         model_used = len((self.state() or {}).get("models", {}))
         archived = sum(page["count"] for page in store.get("auto_archive_pages", ()))

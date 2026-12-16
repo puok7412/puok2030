@@ -220,6 +220,8 @@ _BACKUP_LOCK = asyncio.Lock()
 _STATE_META = {}
 _HAS_TRUSTED_STATE = False
 _LAST_BACKUP_RESULT = {}
+_LAST_RELEASE_RESULT = {}
+OK_IDENTITY = "OK | مركز إدارة النشر وحماية المحتوى"
 _LAST_RESTORE_RESULT = {}
 _TRANSFER_PREPARING = False
 _BACKUP_CHECK_JOB = None
@@ -1670,8 +1672,6 @@ def _publishing_keyboard(markup, uid):
                 button = InlineKeyboardButton("🔒 " + button.text.lstrip("🔒 "), callback_data=button.callback_data)
             buttons.append(button)
         if buttons: rows.append(buttons)
-    if not any(button.callback_data == "protect:live:open" for row in rows for button in row):
-        rows.append([InlineKeyboardButton("🛡️ لوحة الرصد والحماية", callback_data="protect:live:open")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -2935,35 +2935,36 @@ async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE, *, 
     welcome = (
         "✨ <b>أهلاً وسهلاً في مركز OK</b>\n"
         f"<i>👤 {name}</i>\n\n"
-        "📢 <b>خيارات النشر المتاحة لحسابك</b>\n"
-        "أرسل محتوى المنشور أو تابع من الأزرار أدناه. "
-        "المسودة الحالية وإعداداتها محفوظة.\n\n"
+        "📢 <b>منظومة النشر الذكي</b>\n"
+        "إدارة منشورات المجموعات والقنوات من مكان واحد.\n\n"
+        "✦ <b>خدمات النشر</b>\n"
+        "📝 إعداد النصوص والمرفقات والألبومات\n"
+        "🗂️ اختيار وجهات النشر المصرح بها\n"
+        "🗳️ استطلاعات وتفاعلات للأعضاء\n"
+        "⏱️ جدولة النشر وإعادة النشر\n"
+        "📊 متابعة نتائج النشر والتقارير\n\n"
+        "━━━━━━━━━━━━\n"
+        "🚀 <b>جلسة النشر جاهزة</b>\n"
+        "أرسل النص أو الصورة أو الفيديو أو الملف، ثم اضغط «✅ تم» "
+        "لإظهار خيارات المنشور.\n\n"
         "<i>✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦</i>"
     )
-    if from_start:
-        welcome = welcome.removesuffix(
-            "<i>✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦</i>"
-        )
-        if _user_has_active_grant(user_id):
-            welcome += "⚠️ تصريح النشر الممنوح لك صالح للاستخدام مرة واحدة فقط."
+    welcome = welcome.removesuffix(
+        "<i>✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦</i>"
+    )
+    if _user_has_active_grant(user_id):
+        welcome += "⚠️ تصريح النشر الممنوح لك صالح للاستخدام مرة واحدة فقط."
     if sess.stage == "publishing" or user_id in _PUBLISHING_USERS:
-        welcome += "\n⏳ توجد عملية نشر قيد المعالجة؛ انتظر نتيجتها."
-        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
-            "🛡️ لوحة الرصد والحماية", callback_data="protect:live:open")]])
+        keyboard = InlineKeyboardMarkup([])
     elif sess.poll_ui:
         keyboard = _poll_ui_markup(sess, user_id)
     else:
-        keyboard = (
-            keyboard_collecting(user_id)
-            if sess.stage == "collecting" or (
-                sess.stage == "waiting_first_input" and not sess.entry_idle)
-            else keyboard_ready_options(sess, s, user_id)
-        )
+        keyboard = keyboard_ready_options(sess, s, user_id)
     # Entry presentation uses the existing policy; centrally disabled services
     # must not be advertised by the welcome menu.
     rows = []
     for row in keyboard.inline_keyboard:
-        buttons = [button for button in row if not (
+        buttons = [button for button in row if button.callback_data not in ("done", "cancel") and not (
             (feature := _publishing_button_feature(button.callback_data or ""))
             and not global_settings.get(feature, True)
         )]
@@ -3152,6 +3153,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 authorized = await _is_current_group_admin(context.bot, user.id)
         if authorized:
             await start_publishing_session(user, context, from_start=True)
+            await protection.console.public_message(update, context)
             return
 
         name = html.escape(user.full_name or "مرحباً بك")
@@ -3170,6 +3172,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "<i>✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦</i>"
         )
         await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        await protection.console.public_message(update, context)
         return
 
     token = args[0]
@@ -3195,6 +3198,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     start_tokens.pop(token, None)
     save_state()
+    await protection.console.public_message(update, context)
 
 
 # =============================
@@ -6423,66 +6427,24 @@ def _admin_schedule_keyboard():
 
 
 def panel_main_keyboard(user_id=None) -> InlineKeyboardMarkup:
-    gs = global_settings
-    rows = [
-        [InlineKeyboardButton("📢 إدارة النشر", callback_data="panel:publishing")],
-        [InlineKeyboardButton("🛡️ حماية المجموعات", callback_data="protect:home")],
-        [InlineKeyboardButton("📊 التقارير والإحصائيات", callback_data="report:home")],
-        [InlineKeyboardButton("🗂️ مجموعات وقنوات النشر", callback_data="panel:destinations")],
-        [
-            InlineKeyboardButton("💾 نسخ احتياطي الآن", callback_data="panel:backup")
-        ],  # ← كان panel:backup_now
-        [
-            InlineKeyboardButton(
-                f"⏱️ إعادة النشر المجدول: {'مفعّلة' if gs.get('scheduling_enabled', True) else 'معطّلة'}",
-                callback_data="panel:schedule",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                f"👍 أزرار التصويت والتفاعلات: {'مفعّلة' if gs.get('reactions_feature_enabled', True) else 'معطّلة'}",
-                callback_data="panel:reactions",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                f"📌 تثبيت المنشورات: {'مفعّل' if gs.get('pin_feature_enabled', True) else 'معطّل'}",
-                callback_data="panel:pin",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🛡️ صلاحيات المشرفين", callback_data="panel:permissions"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                f"🛠️ وضع الصيانة: {'مفعل' if gs.get('maintenance_mode', False) else 'معطل'}",
-                callback_data="panel:maintenance",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🔐 قفل وحفظ قبل تحديث النظام", callback_data="panel:release_prepare"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "▶️ استئناف التشغيل بعد التحديث", callback_data="panel:release_resume"
-            )
-        ],
-        [InlineKeyboardButton("🚪 خروج", callback_data="panel:exit")],
-    ]
-    if user_id is not None and _is_bot_owner(user_id):
-        rows.insert(
-            0,
-            [
-                InlineKeyboardButton(
-                    "إدارة صلاحيات الدخول", callback_data="panel:access"
-                )
-            ],
-        )
-    return InlineKeyboardMarkup(rows)
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=route)] for label, route in (
+        ("📣 النشر", "panel:publishing"),
+        ("🛡️ الحماية والمراقبة", "protect:home"),
+        ("🧩 الإدارة", "panel:administration"),
+        ("🧰 الصيانة", "panel:service"),
+        ("🚪 خروج", "panel:exit"),
+    )])
+
+
+def _service_keyboard():
+    rows = [("💾 نسخ احتياطي الآن", "panel:backup")]
+    if not _TRANSFER_PREPARING:
+        rows.append(("▶️ استئناف التشغيل" if _release_locked() else "🔒 القفل قبل التحديث",
+                     "panel:release_resume_confirm" if _release_locked() else "panel:release_prepare_confirm"))
+    if not _release_locked():
+        rows.append(("⚙️ وضع الصيانة", "panel:maintenance"))
+    rows.append(("🏠 الرئيسية", "panel:back"))
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=route)] for label, route in rows])
 
 
 async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6511,7 +6473,7 @@ async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         old = _ACTIVE_ADMIN_UI.get(update.effective_user.id)
         sent = await context.bot.send_message(
             chat_id=chat.id,
-            text="🛠️ لوحة التحكّم الرئيسية",
+            text=OK_IDENTITY + "\n" + "🛠️ لوحة التحكّم الرئيسية",
             reply_markup=panel_main_keyboard(update.effective_user.id),
         )
         _ACTIVE_ADMIN_UI[update.effective_user.id] = (chat.id, sent.message_id)
@@ -6536,8 +6498,14 @@ def _admin_navigation_parent(route):
         return None
     family, action = parts[:2]
     if family == "panel":
+        if action in ("backup", "maintenance", "maint_toggle", "release_prepare", "release_resume", "release_prepare_confirm", "release_resume_confirm"):
+            return "panel:service"
+        if action in ("permissions", "access", "stats") and len(parts) == 2:
+            return "panel:administration"
         if action == "publishing":
             return "panel:back"
+        if action in ("destinations", "schedule", "reactions", "pin"):
+            return "panel:publishing"
         if action == "pub":
             return "panel:publishing" if len(parts) < 3 or parts[2] == "home" else "panel:pub:home"
         if action in ("back", "exit"):
@@ -6591,11 +6559,26 @@ def _admin_navigation_markup(route, markup, uid):
     route = str(route or "")
     if not route.startswith(("panel:", "protect:", "report:", "perm:")) or route in ("panel:back", "panel:exit"):
         return markup
-    rows = [list(row) for row in markup.inline_keyboard]
+    parent = _admin_navigation_parent(route)
+    rows, seen_navigation = [], set()
+    for row in markup.inline_keyboard:
+        buttons = []
+        for button in row:
+            if (route.split(":")[1] in ("destinations", "schedule", "reactions", "pin")
+                    and button.callback_data == "panel:back"
+                    and any(word in button.text for word in ("رجوع", "عودة"))):
+                button = InlineKeyboardButton(button.text, callback_data=parent)
+            navigation = any(word in button.text for word in ("رجوع", "عودة", "الرئيسية"))
+            if navigation and button.callback_data in seen_navigation:
+                continue
+            if navigation:
+                seen_navigation.add(button.callback_data)
+            buttons.append(button)
+        if buttons:
+            rows.append(buttons)
     destinations = {button.callback_data for row in rows for button in row if button.callback_data}
     has_back = any("رجوع" in button.text or "عودة" in button.text for row in rows for button in row)
     has_home = any("الرئيسية" in button.text for row in rows for button in row)
-    parent = _admin_navigation_parent(route)
     if parent == "panel:back" and uid is not None and not (_is_bot_owner(uid) or uid in _ADMIN_PANEL_SESSIONS):
         parent = None
     if parent and not has_back and parent != route and parent not in destinations:
@@ -6619,6 +6602,8 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
             pass
         return False
 
+    if not text.startswith(OK_IDENTITY):
+        text = OK_IDENTITY + "\n\n" + text
     reply_markup = _admin_navigation_markup(getattr(query, "data", ""), reply_markup, uid)
     try:
         await query.edit_message_text(
@@ -6661,6 +6646,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         await query.answer(_ADMIN_DENIED, show_alert=True)
         return
     if _release_locked() and data not in (
+        "panel:service",
+        "panel:release_resume_confirm",
         "panel:backup",
         "panel:release_prepare",
         "panel:release_resume",
@@ -6693,12 +6680,40 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
     if not await _can_use_admin_panel(context.bot, user_id):
         return
 
+    if data == "panel:service":
+        status = "مقفل للتحويل" if _release_locked() else "التشغيل متاح"
+        await _panel_replace(query, "🧰 الصيانة\nالحالة: " + status, reply_markup=_service_keyboard())
+        return
+    if data in ("panel:release_prepare_confirm", "panel:release_resume_confirm"):
+        resume = data == "panel:release_resume_confirm"
+        if _TRANSFER_PREPARING or resume != _release_locked():
+            await _panel_replace(query, "تغيرت حالة النظام.", reply_markup=_service_keyboard())
+            return
+        await _panel_replace(query, "تأكيد استئناف التشغيل؟" if resume else "تأكيد القفل وحفظ نسخة التحويل؟", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("تأكيد", callback_data="panel:release_resume" if resume else "panel:release_prepare")],
+            [InlineKeyboardButton("رجوع", callback_data="panel:service")]]))
+        return
+    if data == "panel:administration":
+        rows = [[InlineKeyboardButton("📊 الإحصائيات العامة", callback_data="panel:stats")],
+                [InlineKeyboardButton("👤 صلاحيات الأعضاء والمشرفين", callback_data="panel:permissions")],
+                [InlineKeyboardButton("⚙️ صلاحيات ومميزات النشر", callback_data="panel:pub:home")]]
+        if _is_bot_owner(user_id):
+            rows.insert(0, [InlineKeyboardButton("🛂 صلاحيات الدخول", callback_data="panel:access")])
+        await _panel_replace(query, "🧩 الإدارة", reply_markup=InlineKeyboardMarkup(rows))
+        return
+    if data == "panel:compose":
+        await start_publishing_session(query.from_user, context)
+        return
     if data == "panel:publishing":
-        await _panel_replace(query, "إدارة النشر", reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("صلاحيات ومميزات النشر", callback_data="panel:pub:home")],
-            [InlineKeyboardButton("مجموعات وقنوات النشر", callback_data="panel:destinations")],
-            [InlineKeyboardButton("◀️ رجوع", callback_data="panel:back"), InlineKeyboardButton("🏠 الرئيسية", callback_data="panel:back")],
-        ]))
+        rows = [
+            [InlineKeyboardButton("✍️ تجهيز منشور", callback_data="panel:compose")],
+            [InlineKeyboardButton("🗂️ جهات النشر", callback_data="panel:destinations")],
+            [InlineKeyboardButton("⏰ الجدولة وإعادة النشر", callback_data="panel:schedule")],
+            [InlineKeyboardButton("👍 التصويت والتفاعلات", callback_data="panel:reactions")],
+            [InlineKeyboardButton("📌 تثبيت المنشورات", callback_data="panel:pin")],
+            [InlineKeyboardButton("📊 نتائج النشر", callback_data="report:home")],
+        ]
+        await _panel_replace(query, "📣 النشر\nلتجهيز منشور أرسل OK في الخاص.", reply_markup=InlineKeyboardMarkup(rows))
         return
     if data.startswith("panel:pub:"):
         if data.split(":")[2] != "find":
@@ -6804,7 +6819,9 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         await query.message.reply_text(
             "🔐 تم حفظ نسخة التحويل في مجموعة النسخ. تظل الحالة مقفلة حتى الاستئناف."
             if ready
-            else "⚠️ تظل الحالة مقفلة. لم تكتمل نسخة التحويل؛ تحقق من المهام والمراجع ثم أعد المحاولة."
+            else (("⚠️ بقي القفل فعالاً؛ استخدم الاستئناف بعد التحقق.\n" if _release_locked()
+                   else "↩️ لم يُعتمد قفل جديد؛ عادت حالة التشغيل السابقة.\n")
+                  + _LAST_RELEASE_RESULT.get("message", "تعذر تحديد نتيجة التحضير؛ راجع سجل release_prepare."))
         )
         return
     if data == "panel:release_resume":
@@ -8152,21 +8169,35 @@ def _backup_description(description, file_id, meta, message_id):
     return result if len(result) <= 255 else None
 
 
+def _release_snapshot_issues():
+    issues = []
+    if not _release_locked():
+        issues.append("قفل التحويل غير فعال")
+    if _PUBLISHING_USERS:
+        issues.append(f"عمليات نشر جارية: {len(_PUBLISHING_USERS)}")
+    if _RUNNING_REBROADCASTS:
+        issues.append(f"عمليات إعادة نشر جارية: {len(_RUNNING_REBROADCASTS)}")
+    publishing = sum(sess.stage == "publishing" for sess in sessions.values())
+    if publishing:
+        issues.append(f"جلسات نشر غير محسومة: {publishing}")
+    missing = sorted(_RELEASE_REQUIRED_BUCKETS.intersection(_STATE_META.get("legacy_missing_buckets", [])))
+    if missing:
+        issues.append("أقسام مفقودة من الحالة القديمة: " + ", ".join(missing))
+    for name, rec in active_rebroadcasts.items():
+        problems = []
+        if "next_run_at" not in rec:
+            problems.append("موعد التشغيل التالي غير محفوظ")
+        if rec.get("in_flight"):
+            problems.append("إرسال غير محسوم")
+        if rec.get("recovery_issue"):
+            problems.append("مشكلة استعادة: " + str(rec["recovery_issue"]))
+        if problems:
+            issues.append(str(name) + ": " + "، ".join(problems))
+    return issues
+
+
 def _release_snapshot_ready():
-    critical = _RELEASE_REQUIRED_BUCKETS
-    return (
-        _release_locked()
-        and not _PUBLISHING_USERS
-        and not _RUNNING_REBROADCASTS
-        and all(sess.stage != "publishing" for sess in sessions.values())
-        and not critical.intersection(_STATE_META.get("legacy_missing_buckets", []))
-        and all(
-            "next_run_at" in rec
-            and not rec.get("in_flight")
-            and not rec.get("recovery_issue")
-            for rec in active_rebroadcasts.values()
-        )
-    )
+    return not _release_snapshot_issues()
 
 
 def _next_riyadh_backup_check(now=None):
@@ -8361,32 +8392,85 @@ def _schedule_backup_failure(app_or_ctx):
 
 
 async def _prepare_release_backup(bot):
-    global _TRANSFER_PREPARING
+    global _TRANSFER_PREPARING, _LAST_RELEASE_RESULT
+    if _TRANSFER_PREPARING:
+        _LAST_RELEASE_RESULT = {"message": "يوجد تحضير تحويل جارٍ؛ لم تبدأ محاولة ثانية."}
+        return False
+    previous_present = "release_lock" in global_settings
+    previous = global_settings.get("release_lock", False)
+    committed = waited = False
+    _LAST_RELEASE_RESULT = {}
+    def fail(message):
+        _LAST_RELEASE_RESULT["message"] = message
+        logger.warning("release_prepare failed=%s committed=%s previous_lock=%s", message, committed, bool(previous))
+        return False
     _TRANSFER_PREPARING = True
     try:
         _capture_live_schedule_deadlines()
-        global_settings["release_lock"] = True
-        if not save_state(sync=True):
-            return False
-        for name in list(active_rebroadcasts):
-            for job in application.job_queue.get_jobs_by_name(name):
-                job.schedule_removal()
-        _REBROADCAST_JOBS.clear()
         # Already authorized sends finish before the frozen snapshot. Never
         # cancel them or mark a partially delivered campaign as completed.
         limit = time.monotonic() + 30
         while _PUBLISHING_USERS or _RUNNING_REBROADCASTS:
+            waited = True
             if time.monotonic() >= limit:
-                return False
+                return fail("انتهت مهلة انتظار العمليات: " + "؛ ".join(_release_snapshot_issues()))
             await asyncio.sleep(0.05)
-        if not _release_snapshot_ready():
-            logger.error(
-                "Release checkpoint held: legacy/incomplete schedule state requires review"
-            )
-            return False
-        return await backup_to_tg(bot, reason="release")
+        issues = _release_snapshot_issues()
+        if issues:
+            return fail("؛ ".join(issues))
+        global_settings["release_lock"] = True
+        try:
+            saved = save_state(sync=True)
+        except Exception:
+            saved = False
+        if not saved:
+            if previous_present:
+                global_settings["release_lock"] = previous
+            else:
+                global_settings.pop("release_lock", None)
+            try:
+                rolled_back = save_state(sync=True)
+            except Exception:
+                rolled_back = False
+            if not rolled_back:
+                global_settings["release_lock"] = True
+                try:
+                    save_state(sync=True)
+                except Exception:
+                    logger.error("release_prepare rollback and lock persistence unconfirmed")
+                return fail("فشل حفظ القفل، ولم يتأكد حفظ التراجع؛ لا يمكن فك القفل بأمان.")
+            return fail("فشل الحفظ المحلي لقفل التحويل؛ حُفظت حالة القفل السابقة ولم يبدأ رفع التحويل.")
+        committed = True
+        for name in list(active_rebroadcasts):
+            for job in application.job_queue.get_jobs_by_name(name):
+                job.schedule_removal()
+        _REBROADCAST_JOBS.clear()
+        if await backup_to_tg(bot, reason="release"):
+            return True
+        result = _LAST_BACKUP_RESULT
+        reasons = {"backup_group_unset": "مجموعة النسخ غير مهيأة",
+                   "upload_outcome_uncertain": "نتيجة رفع سابق غير مؤكدة؛ يلزم التحقق من مرجعه",
+                   "reference_publication_failed": "رُفع الملف لكن تعذر نشر مرجعه بالتثبيت أو الوصف",
+                   "final_commit_failed": "تأكد المرجع لكن فشل حفظ تأكيد النسخة محلياً"}
+        reason = reasons.get(result.get("reason"), "تعذر إكمال النسخة")
+        stages = {"local_commit": "حفظ الحالة محلياً", "get_backup_chat": "قراءة مجموعة النسخ",
+                  "prepare_document": "إعداد ملف النسخة", "persist_upload_intent": "حفظ نية الرفع",
+                  "upload_document": "رفع الملف", "persist_uploaded_reference": "حفظ معرّف الملف المرفوع",
+                  "publish_reference": "تثبيت النسخة أو تحديث وصف المجموعة", "persist_confirmation": "حفظ تأكيد النسخة"}
+        if result.get("description_fits") is False:
+            reason += "؛ وصف المجموعة مع المرجع يتجاوز حد Telegram البالغ 255 محرفاً"
+        return fail(reason + f"؛ المرحلة: {stages.get(result.get('stage'), 'غير متاحة')}؛ نوع الخطأ: {result.get('error_type', 'غير متاح')}.")
+    except Exception as exc:
+        return fail(f"تعذر {'استكمال التحويل بعد اعتماد القفل' if committed else 'التحضير قبل اعتماد القفل'} ({type(exc).__name__}).")
     finally:
         _TRANSFER_PREPARING = False
+        if waited and not committed and not previous and not global_settings.get("release_lock"):
+            try:
+                _restore_rebroadcasts(application)
+            except Exception as exc:
+                global_settings["release_lock"] = True
+                _LAST_RELEASE_RESULT["message"] = f"تعذر تأكيد استعادة المهام ({type(exc).__name__})؛ أُبقي القفل للتحقق."
+                save_state(sync=True)
 
 
 async def _resume_after_release():
@@ -8514,6 +8598,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
         return False
     async with _BACKUP_LOCK:
         _LAST_BACKUP_RESULT = {"ok": False}
+        stage = "local_commit"
         try:
             _capture_live_schedule_deadlines()
             if not save_state(sync=True):
@@ -8537,6 +8622,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             if not automatic:
                 # Every explicit request captures a fresh checkpoint, even without votes.
                 meta["captured_at"] = datetime.now(timezone.utc).isoformat()
+            stage = "get_backup_chat"
             chat = await bot.get_chat(TG_BACKUP_CHAT_ID)
             pending = copy.deepcopy(tracker.get("pending_upload", {}))
             intents = [tracker.get("upload_intent", {})] + tracker.get(
@@ -8559,8 +8645,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 {},
             )
             if (
-                automatic
-                and intent
+                intent
                 and (
                     intent.get("sha256") == meta["sha256"]
                     or (
@@ -8583,8 +8668,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 _backup_tracking()["pending_upload"] = copy.deepcopy(resolved)
                 _finish_upload_intent(_backup_tracking(), resolved["sha256"])
             if (
-                automatic
-                and (
+                (
                     pending.get("sha256") == meta["sha256"]
                     or (
                         automatic
@@ -8594,9 +8678,11 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 )
                 and pending.get("lineage") == meta["lineage"]
                 and (not tracker.get("full_due") or pending.get("full_checkpoint"))
+                and (reason != "release" or pending.get("full_checkpoint"))
             ):
                 sent = pending
             else:
+                stage = "prepare_document"
                 me = await bot.get_me()
                 snap["_state_meta"]["bot_id"] = me.id
                 payload, domain_heads, full_checkpoint = await _checkpoint_payload(
@@ -8615,9 +8701,11 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 }
                 _finish_upload_intent(_backup_tracking(), intent["sha256"])
                 _backup_tracking()["upload_intent"] = intent
+                stage = "persist_upload_intent"
                 if not save_state(sync=True):
                     raise RuntimeError("Upload intent could not be persisted")
                 try:
+                    stage = "upload_document"
                     msg = await _send_checkpoint_document(
                         bot, payload, BACKUP_FILENAME, caption
                     )
@@ -8645,8 +8733,10 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 # of uploading identical bytes again after a pin/description failure.
                 _backup_tracking()["pending_upload"] = copy.deepcopy(sent)
                 _backup_tracking().pop("upload_intent", None)
+                stage = "persist_uploaded_reference"
                 if not save_state(sync=True):
                     raise RuntimeError("Uploaded document reference was not persisted")
+            stage = "publish_reference"
             pinned = described = False
             try:
                 pinned = bool(
@@ -8685,6 +8775,8 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 "release_ready": _release_snapshot_ready(),
             }
             if not ok:
+                _LAST_BACKUP_RESULT.update(reason="reference_publication_failed", stage=stage,
+                                           description_fits=description is not None)
                 logger.error(
                     "Backup reference did not advance; dirty state and pending upload retained"
                 )
@@ -8719,6 +8811,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 tracker.clear()
                 tracker.update(previous)
                 _LAST_BACKUP_RESULT["ok"] = False
+                _LAST_BACKUP_RESULT.update(reason="final_commit_failed", stage="persist_confirmation")
                 if reason != "automatic" and _STARTED:
                     _schedule_backup_failure(application)
                 return False
@@ -8748,6 +8841,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 (time.perf_counter() - backup_started) * 1000,
             )
             _LAST_BACKUP_RESULT["ok"] = False
+            _LAST_BACKUP_RESULT.update(reason="backup_exception", stage=stage, error_type=type(exc).__name__)
             if reason != "automatic" and _STARTED:
                 try:
                     _schedule_backup_failure(application)
@@ -8841,8 +8935,51 @@ async def _download_file_bytes(bot, file_id: str) -> bytes:
             os.unlink(path)
 
 
+def _protection_history_preserved(candidate, current):
+    """Reject a replacement that drops protection memory or its cold references."""
+    old = current.get("global_settings", {}).get("group_protection") or {}
+    if not old:
+        return True
+    new = candidate.get("global_settings", {}).get("group_protection")
+    if not isinstance(new, dict):
+        return False
+    old_knowledge, new_knowledge = old.get("knowledge") or {}, new.get("knowledge") or {}
+    records = new.get("record_archives", [])
+    automatic = new_knowledge.get("auto_archive_pages", [])
+    for previous, following in ((old.get("record_archives", []), records),
+                                (old_knowledge.get("auto_archive_pages", []), automatic)):
+        refs = {(ref.get("sha256"), ref.get("file_id")): ref for ref in following}
+        for ref in previous:
+            other = refs.get((ref.get("sha256"), ref.get("file_id")))
+            if other is None or any(other.get(key) != value for key, value in ref.items()):
+                return False
+    def covered(key, hot, index):
+        return key in hot or any(f"|{key}|" in ref.get(index, "") for ref in records)
+    for kind, index in (("incidents", "ids"), ("models", "model_ids")):
+        hot = new.get(kind, {})
+        for key, value in old.get(kind, {}).items():
+            if not covered(key, hot, index):
+                return False
+            if kind == "incidents" and key in hot and value.get("decision") and value.get("decision_saved") is not False:
+                if hot[key].get("decision") != value["decision"]:
+                    return False
+    if any(not covered(key, new_knowledge.get("entries", {}), "entry_ids") for key in old_knowledge.get("entries", {})):
+        return False
+    for key in old_knowledge.get("auto_entries", {}):
+        if key not in new_knowledge.get("auto_entries", {}) and not any(f"|{key[:24]}|" in ref.get("keys", "") for ref in automatic):
+            return False
+    # Archive exceptions and corrections are part of the retained evidence.
+    for previous, following in ((old.get("record_overrides", {}), new.get("record_overrides", {})),
+                                (old_knowledge.get("auto_archive_overrides", {}), new_knowledge.get("auto_archive_overrides", {}))):
+        if any(key not in following for key in previous):
+            return False
+    return True
+
+
 def _history_preserved(candidate, current):
     """Preserve identities and unexplained legacy totals through proven changes."""
+    if not _protection_history_preserved(candidate, current):
+        return False
     for bucket in ("campaign_counters", "reactions_counters"):
         for key, record in current.get(bucket, {}).items():
             other = candidate.get(bucket, {}).get(key)
@@ -9127,10 +9264,6 @@ def register_handlers():
     application.add_handler(CommandHandler("mychats", cmd_mychats))
     application.add_handler(CommandHandler("ping", cmd_ping))
     application.add_handler(CommandHandler("protection", protection.menu))
-    application.add_handler(CommandHandler("security", protection.console.open))
-    application.add_handler(MessageHandler(
-        filters.ChatType.PRIVATE & filters.Regex(r"^/start(?:@\w+)?(?:\s|$)"),
-        protection.console.public_message, block=True), group=-6)
     application.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"(?i)^\s*ox\s*$"),
         protection.console.ox, block=True), group=-3)
@@ -9422,6 +9555,12 @@ async def _startup():
         globals().pop("_NEED_TG_RESTORE", None)
         try:
             knowledge_migrated = protection.prepare_permanent_knowledge()
+            for ref in protection.records.metadata():
+                if await asyncio.wait_for(protection.records.load(application.bot, ref), timeout=20) is None:
+                    raise ValueError("Security record archive unavailable")
+            for ref in protection.knowledge().get("auto_archive_pages", []):
+                if await protection.load_auto_archive_page(application.bot, ref) is None:
+                    raise ValueError("Knowledge archive unavailable")
         except Exception:
             await _notify_persistent_state_gate(application.bot, "knowledge_invalid")
             raise RuntimeError(

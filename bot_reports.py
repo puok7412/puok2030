@@ -8,6 +8,21 @@ import time
 
 import poll_options
 
+OK_IDENTITY = "OK | مركز إدارة النشر وحماية المحتوى"
+
+
+def checked_pdf(raw):
+    """Open the exact outgoing bytes and parse every page before transmission."""
+    import pymupdf
+    if not isinstance(raw, bytes) or not raw.startswith(b"%PDF-"):
+        raise ValueError("PDF output is not a PDF document")
+    with pymupdf.open(stream=raw, filetype="pdf") as document:
+        if not document.page_count or document.needs_pass or document.is_repaired:
+            raise ValueError("PDF is empty, encrypted or requires repair")
+        for page in document:
+            page.get_displaylist()
+    return raw
+
 
 def pdf_bytes(lines):
     """Local shaping with bundled MuPDF fonts, no external resources or OCR."""
@@ -21,6 +36,7 @@ def pdf_bytes(lines):
         body = "".join(
             f"<p>{html.escape(str(line))}</p>" for line in lines[start : start + 12]
         )
+        body = "<p><b>" + html.escape(OK_IDENTITY) + "</b></p>" + body
         spare, scale = page.insert_htmlbox(
             pymupdf.Rect(22, 25, 338, 615),
             '<div dir="rtl">' + body + "</div>",
@@ -32,11 +48,11 @@ def pdf_bytes(lines):
             document.close()
             raise ValueError("Report exceeds readable mobile page layout")
     document.set_metadata(
-        {"title": "تقرير النشر والاستطلاعات", "author": "BOT_CAMPAIGN"}
+        {"title": OK_IDENTITY + " | تقرير النشر والاستطلاعات", "author": "OK"}
     )
     raw = document.tobytes(garbage=4, deflate=True)
     document.close()
-    return raw
+    return checked_pdf(raw)
 
 
 class BotReports:
@@ -297,7 +313,8 @@ class BotReports:
             file = io.BytesIO(raw)
             file.name = "poll-report.pdf"
             await bot.send_document(
-                chat_id=uid, document=file, caption="معاينة تقرير النشر والاستطلاعات"
+                chat_id=uid, document=file, filename=file.name,
+                caption=OK_IDENTITY + "\nمعاينة تقرير النشر والاستطلاعات"
             )
         elif action in ("targets", "select"):
             page = max(0, int(parts[-1]))
@@ -361,7 +378,7 @@ class BotReports:
                         else:
                             file = io.BytesIO(raw)
                             file.name = "poll-report.pdf"
-                            await bot.send_document(chat_id=cid, document=file)
+                            await bot.send_document(chat_id=cid, document=file, filename=file.name, caption=OK_IDENTITY)
                         succeeded += 1
                     except self.h["RetryAfter"] as exc:
                         failed += 1
@@ -706,6 +723,11 @@ def daily_protection_pdf(data):
     doc = pymupdf.open()
     logo = Path(__file__).with_name("nook.jpg")
     date = data["date"]
+    import hashlib
+    import json
+    archive_ref = "OK-SEC-" + date.replace("-", "") + "-" + hashlib.sha256(
+        json.dumps(data, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:12].upper()
     esc = lambda value: html.escape(str(value if value is not None else "غير متاح"))
     def rgb(val):
         return tuple(int(val[i:i+2],16)/255 for i in (0,2,4))
@@ -733,11 +755,11 @@ def daily_protection_pdf(data):
                 pix=pymupdf.Pixmap(str(logo))
                 while pix.width>260 or pix.height>260: pix.shrink(1)
                 logo_xref=page.insert_image(pymupdf.Rect(27,16,91,80),pixmap=pix)
-        label(page,(104,19,567,51),"مركز إدارة النشر وحماية المحتوى" if data.get("report_scope") == "day" else "مركز النشر وإدارة المحتوى",20,"FFFFFF",True)
+        label(page,(104,19,567,51),OK_IDENTITY,20,"FFFFFF",True)
         label(page,(104,53,567,83),f"التقرير الأمني الإحصائي  ·  {date}  ·  توقيت السعودية",12,"C9E5F4")
         label(page,(28,112,567,144),title,18,blue,True)
         page.draw_line(pymupdf.Point(28,height-36),pymupdf.Point(567,height-36),color=rgb("C2D5E1"))
-        label(page,(28,height-31,567,height-7),f"خاص وسري · الإدارة المخولة فقط · صفحة {len(doc)}",10,"597488")
+        label(page,(28,height-31,567,height-7),f"أرشيف رسمي · {archive_ref} · سري · صفحة {len(doc)}",10,"597488")
         return page
     m=data["totals"]
     daily = data.get("report_scope") == "day"
@@ -804,7 +826,7 @@ def daily_protection_pdf(data):
                 continue
             y=155
             for rownum,row in enumerate([headers]+body[offset:offset+per_page]):
-                height=42 if rownum==0 else 54
+                height=36 if rownum==0 else (42 if daily else 54)
                 x=567
                 for j,(val,width) in enumerate(zip(row,widths)):
                     left=x-width
@@ -814,19 +836,42 @@ def daily_protection_pdf(data):
                 y+=height
     group_rows=[(name[:70],c["detected"],c["notified"],c["reviewed"],c["deleted"],c["new_restrictions"],c["pending"]) for cid,name,c in data["groups"]]
     if group_rows or not daily:
-        table("إحصائيات المجموعات",["المجموعة","رصد","إحالة","مراجعة","حذف","قيد جديد","معلق"],[173,61,61,61,61,61,61],group_rows,10)
+        table("إحصائيات المجموعات",["المجموعة","رصد","إحالة","مراجعة","حذف","قيد جديد","معلق"],[173,61,61,61,61,61,61],group_rows,14 if daily else 10)
     staff_rows=[(name[:70],group[:70],uid,count, f"حذف {deleted}\nقيد {restricted}\nتعثر {failed}") for group,uid,name,count,deleted,restricted,failed in data.get("staff_execution", [])]
     if staff_rows or not daily:
-        table("أعمال المشرفين",["المشرف","المجموعة","الحساب","حالات راجعها","نتائج التنفيذ"],[124,160,90,75,90],staff_rows,10)
+        table("أعمال المشرفين",["المشرف","المجموعة","الحساب","حالات راجعها","نتائج التنفيذ"],[124,160,90,75,90],staff_rows,14 if daily else 10)
     if daily and data.get("data_notes"):
         table("بيانات غير مكتملة — دون تقدير",["النقص في السجل"],[539],[(note,) for note in data["data_notes"]],10)
     if daily and data.get("omitted_summary"):
         body = [(group[:65] + "\n" + section, category, status, count) for section, group, category, status, count in data["omitted_summary"]]
         table(f"تلخيص {data['omitted_count']} حالة إضافية — مشمولة في الإجماليات",
-              ["المجموعة والنطاق", "التصنيف", "النتيجة", "الحالات"],[210,120,145,64],body,10)
+              ["المجموعة والنطاق", "التصنيف", "النتيجة", "الحالات"],[210,120,145,64],body,14 if daily else 10)
+    if daily:
+        # Keep the original reporting window and include older incidents only
+        # when their confirmed completion belongs to that window.
+        compact = []
+        for row in data["details"] + data.get("processing_details", []):
+            stamp = row.get("at") if row["section"] == "تفاصيل حالات يوم التقرير" else row.get("completed_at")
+            if not isinstance(stamp, (int, float)) or not data["start"] <= stamp < data["end"]:
+                continue
+            detected = datetime.fromtimestamp(row["at"], RIYADH).strftime("%d-%m %H:%M") if row.get("at") else "غير متاح"
+            compact.append((row, detected))
+        for offset in range(0, len(compact), 4):
+            page = new("تفاصيل أحداث يوم التقرير")
+            for index, (row, detected) in enumerate(compact[offset:offset+4]):
+                y = 155 + index * 158
+                status = row["status"]
+                kind = "red" if "غير مكتمل" in status else "green" if "مؤكدان" in status else "amber"
+                bg, fg = palette[kind]
+                rect(page, (28,y,567,y+150), "FFFFFF", "CEDFE8")
+                rect(page, (28,y,567,y+27), bg)
+                label(page,(34,y+2,561,y+25),f"{status} · {row['group'][:65]} · الرصد: {detected}",11,fg,True)
+                label(page,(34,y+29,561,y+65),f"{row['section']} · {row['category']} · {row['decision']}\nالمرسل: {row['sender'][:55]} · الحساب: {row['user_id']} · الرسالة: {row['message_id']}",10)
+                label(page,(34,y+65,561,y+102),f"{row['execution']} · المنفذ: {row['actor'][:55]}\nوقت الإجراء: {row['action_time']}",10,blue)
+                label(page,(34,y+103,561,y+148),f"السبب: {row['reason']}\nالنص: {row['text']}",10)
     detail_page, next_y = None, 155
     section = None
-    for row in data["details"] + (data.get("processing_details", []) if daily else []):
+    for row in ([] if daily else data["details"]):
         if daily and row["section"] != section:
             section, detail_page, next_y = row["section"], None, 155
         # Short cases share an A4 page. A long case gets one taller page;
@@ -854,10 +899,10 @@ def daily_protection_pdf(data):
             label(page,(36,y+42,559,y+120),f"المرسل: {row['sender'][:70]} · الحساب: {row['user_id']} · الرسالة: {row['message_id']}\nالمنفذ: {row['actor'][:70]} · الإشعار: {row['notice']}\nالتصنيف: {classification}\nوقت الإجراء: {row.get('action_time', 'غير متاح')}",11)
             label(page,(36,y+126,559,y+159),row.get("execution", "نتيجة التنفيذ غير متاحة"),11,blue,True)
             label(page,(36,y+170,559,y+block-15),"السبب: "+row.get("reason", "قرار المشرف")+"\n\nنص الرسالة:\n"+row["text"],12)
-    doc.set_metadata({"title":f"OK - التقرير الأمني الإحصائي {date}","author":"OK"})
+    doc.set_metadata({"title":OK_IDENTITY + f" | التقرير الأمني الإحصائي {date}","author":"OK", "subject": "Official archive | " + archive_ref, "keywords": archive_ref})
     raw=doc.tobytes(garbage=4,deflate=True)
     doc.close()
-    return raw
+    return checked_pdf(raw)
 
 
 class DailyProtectionReports:
@@ -955,7 +1000,7 @@ class DailyProtectionReports:
                   [("🔕 إيقاف تقاريري اليومية","protect:daily_mute")]]
             try:
                 sent=await bot.send_document(chat_id=uid,document=stream,filename=stream.name,
-                  caption=f"OK | تقرير الحماية ليوم {date}\nبتوقيت السعودية | خاص بالإدارة",
+                   caption=OK_IDENTITY + f"\nتقرير الحماية ليوم {date}\nبتوقيت السعودية | خاص بالإدارة",
                   reply_markup=self.protection.markup(rows))
                 delivery[str(uid)]={"state":"sent","at":time.time(),"message_id":sent.message_id}
             except Exception as exc:
