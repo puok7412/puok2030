@@ -1090,6 +1090,7 @@ class GroupProtection:
         self.behavior_action_claims = OrderedDict()
         self.safe_diagnostics = {}
         self.pending = {}  # Per-admin short-lived confirmations; never persisted.
+        self.casebatch_jobs = {}  # Prevent overlapping approval runs; process-local only.
         self.ui_group_pages = OrderedDict()
         self.lock = asyncio.Lock()
         self.next_api_at = 0.0
@@ -5911,6 +5912,92 @@ class GroupProtection:
                 candidates.append((item["id"], item["proof"], saved))
         return candidates
 
+    async def run_casebatch(self, bot, uid, job_key, snapshot, chat_id, scope):
+        """Execute verified cases off-webhook; explicitly report each unconfirmed action.
+
+        One worker keeps Telegram restrictions ordered and avoids remote-state races.
+        A processing indicator is sent as a fresh message, never an old pinned card.
+        """
+        total = len(snapshot)
+        completed = skipped = failed = 0
+        last_report = time.monotonic()
+        progress = None
+        try:
+            try:
+                progress = await bot.send_message(chat_id, f"⏳ اعتماد المخالفات: 0/{total}\nجارٍ التحقق والتنفيذ؛ لم يتم اعتماد أي حالة بعد.")
+                # The result card is now the only live navigation surface.
+                self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (chat_id, progress.message_id)
+            except Exception as exc:
+                self.h["logger"].warning("security_casebatch_progress_send_failed type=%s", type(exc).__name__)
+            for index, (iid, proof, saved) in enumerate(snapshot, 1):
+                reason = "not_attempted"
+                try:
+                    if self.h["_release_locked"]():
+                        skipped += total - index + 1
+                        reason = "release_locked"
+                        self.h["logger"].warning("security_casebatch_paused reason=%s remaining=%s", reason, total-index+1)
+                        break
+                    item = await self.records.incident(bot, iid)
+                    if not item or item.get("proof") != proof or not incident_pending(item) or item.get("corrected_decision"):
+                        skipped += 1
+                        reason = "changed_or_already_closed"
+                    elif self.mode(item["chat_id"]) == "OFF" or not self.incident_sample(item):
+                        skipped += 1
+                        reason = "source_or_mode_unavailable"
+                    elif not await self.authorized(bot, uid, item["chat_id"], group_only=True,
+                                                   capability="execute" if saved else "decide"):
+                        skipped += 1
+                        reason = "permission_not_confirmed"
+                    else:
+                        await self.decide(bot, item, "violation", uid, retry_partial=saved)
+                        # Read the current record; a returned coroutine does not prove
+                        # that Telegram deletion/restriction actually succeeded.
+                        fresh = (self.state() or {}).get("incidents", {}).get(iid)
+                        if fresh and fresh.get("proof") == proof and not incident_pending(fresh) and (
+                            fresh.get("results", {}).get("delete") is True and
+                            fresh.get("results", {}).get("restrict") is True
+                        ):
+                            completed += 1
+                            reason = "telegram_actions_verified"
+                        else:
+                            failed += 1
+                            reason = (fresh or item).get("status", "unconfirmed")
+                        if fresh:
+                            self.queue_review_refresh(bot, fresh)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    failed += 1
+                    reason = type(exc).__name__
+                self.h["logger"].info("security_casebatch_item index=%s total=%s result=%s", index, total, reason)
+                if progress and (index == total or index % 3 == 0 or time.monotonic()-last_report >= 12):
+                    try:
+                        await bot.edit_message_text(
+                            chat_id=chat_id, message_id=progress.message_id,
+                            text=f"⏳ اعتماد المخالفات: {index}/{total}\n✅ مؤكدة التنفيذ: {completed} | ⚠️ غير مكتملة: {failed} | ⏭️ متجاوزة: {skipped}",
+                        )
+                    except Exception:
+                        pass
+                    last_report = time.monotonic()
+            final = (f"📋 نتيجة اعتماد المخالفات ({total})\n"
+                     f"✅ نُفذت وتأكدت: {completed}\n"
+                     f"⚠️ لم يكتمل تنفيذها: {failed}\n"
+                     f"⏭️ تغيرت/لم تتأكد صلاحيتها: {skipped}\n"
+                     "الحالات غير المكتملة بقيت في المراجعة؛ لم تُعتبر معالجة.")
+            keyboard = self.markup([[ ("فتح المراجعة المتبقية", f"protect:cases:p:0:{scope}") ], [("لوحة الحماية", "protect:home")]])
+            try:
+                if progress:
+                    await bot.edit_message_text(chat_id=chat_id, message_id=progress.message_id,
+                                                text=final, reply_markup=keyboard)
+                else:
+                    final_message = await bot.send_message(chat_id, final, reply_markup=keyboard)
+                    self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (chat_id, final_message.message_id)
+            except Exception as exc:
+                self.h["logger"].warning("security_casebatch_result_delivery_failed type=%s", type(exc).__name__)
+            self.h["logger"].info("security_casebatch_finish total=%s completed=%s unconfirmed=%s skipped=%s", total, completed, failed, skipped)
+        finally:
+            self.casebatch_jobs.pop(job_key, None)
+
     async def cases_page(self, query, bot, uid, bucket, page, scope=0, notice=""):
         decide_scope = await self.pending_scope(bot, uid, "decide") if bucket == "p" else set()
         execute_scope = await self.pending_scope(bot, uid, "execute") if bucket in ("p", "r") else set()
@@ -6440,27 +6527,34 @@ class GroupProtection:
                 return
             key = ("casebatch", uid, bucket, scope)
             if action == "casebatch":
+                if any(not job.done() for job in self.casebatch_jobs.values()):
+                    return await self.h["_panel_replace"](query, "هناك دفعة قيد التنفيذ، راجع رسالة تقدم المعالجة قبل بدء دفعة أخرى.", reply_markup=self.markup([[ ("رجوع للمراجعة", f"protect:cases:{bucket}:0:{scope}") ]]))
                 candidates = await self.executable_review_cases(context.bot, uid, scope)
                 if not candidates:
-                    return await self.cases_page(query, context.bot, uid, bucket, 0, scope)
+                    return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "لا توجد حالات مؤكدة قابلة للتنفيذ حالياً.")
                 self.pending[key] = {"items": candidates, "expires": time.monotonic()+300}
-                return await self.h["_panel_replace"](query, f"تأكيد اعتماد واستكمال {len(candidates)} حالة مؤكدة فقط؟", reply_markup=self.markup([[ ("تأكيد التنفيذ", f"protect:casebatch_apply:{bucket}:{scope}") ], [("رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
-            snapshot = self.pending.pop(key, {})
-            if snapshot.get("expires", 0) < time.monotonic():
-                return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "انتهت مهلة التأكيد.")
-            current = set(await self.executable_review_cases(context.bot, uid, scope))
-            completed = 0
-            for iid, proof, saved in snapshot["items"]:
-                if (iid, proof, saved) not in current or self.h["_release_locked"]():
-                    continue
-                item = await self.records.incident(context.bot, iid)
-                if not item or item.get("proof") != proof or not incident_pending(item) or item.get("corrected_decision"):
-                    continue
-                self.remember_actor(query.from_user, item["chat_id"])
-                await self.decide(context.bot, item, "violation", uid, retry_partial=saved)
-                self.queue_review_refresh(context.bot, item)
-                completed += int(not incident_pending(item))
-            return await self.cases_page(query, context.bot, uid, bucket, 0, scope, f"اكتملت معالجة {completed} من {len(snapshot['items'])} حالة. الباقي لم يتأكد تنفيذه.")
+                return await self.h["_panel_replace"](query, f"تأكيد اعتماد واستكمال {len(candidates)} حالة مؤكدة فقط؟\nسيظهر تقدم كل دفعة، وأي حالة غير مكتملة ستبقى للمراجعة دون ادعاء نجاحها.", reply_markup=self.markup([[ ("تأكيد التنفيذ", f"protect:casebatch_apply:{bucket}:{scope}") ], [("رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
+            snapshot = self.pending.pop(key, None)
+            if not snapshot or snapshot.get("expires", 0) < time.monotonic():
+                return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "انتهت مهلة التأكيد، افتح اعتماد الدفعة مجدداً.")
+            if any(not job.done() for job in self.casebatch_jobs.values()):
+                return await self.h["_panel_replace"](query, "لا يمكن تنفيذ دفعتين متداخلتين. تابع نتيجة الدفعة الحالية.", reply_markup=self.markup([[ ("رجوع للمراجعة", f"protect:cases:{bucket}:0:{scope}") ]]))
+            # Acknowledge the Telegram callback *before* any destructive work.
+            # Never run 35 network/checkpoint operations in the webhook handler.
+            accepted = await self.h["_panel_replace"](
+                query, f"بدأ فحص الدفعة ({len(snapshot['items'])} حالة).\nسأعرض تقدم التنفيذ والنتيجة المؤكدة هنا.",
+                reply_markup=None,
+            )
+            if not accepted:
+                self.pending[key] = snapshot
+                return
+            task = self.h["_background_task"](
+                self.run_casebatch(context.bot, uid, key, snapshot["items"],
+                                   query.message.chat_id, scope), service=True
+            )
+            self.casebatch_jobs[key] = task
+            self.h["logger"].info("security_casebatch_start total=%s", len(snapshot["items"]))
+            return
         if action == "batch" or (action in ("knowledge", "rules") and len(data)>2 and data[2] == "approve_all"):
             await self.h["_panel_replace"](query, "مراجعة المحتوى تتم لكل حالة مرة واحدة من قائمة المراجعات.",
                                           reply_markup=await self.navigation(context.bot, uid))

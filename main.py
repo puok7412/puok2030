@@ -2200,16 +2200,11 @@ def keyboard_ready_options(
             ]
         )
 
-    # 🔙 رجوع / 🧽 مسح / ❌ إنهاء / 👁️ معاينة
+    # 🔙 العودة إلى تحرير المحتوى دون مسحه / إنهاء الجلسة / معاينة
     btns.append(
-        [InlineKeyboardButton("⬅️ الرجوع للتعديل", callback_data="back_to_collect")]
+        [InlineKeyboardButton("⬅️ رجوع لتحرير المحتوى", callback_data="back_to_collect")]
     )
-    btns.append(
-        [
-            InlineKeyboardButton("🧽 مسح", callback_data="clear"),
-            InlineKeyboardButton("❌ إنهاء", callback_data="cancel"),
-        ]
-    )
+    btns.append([InlineKeyboardButton("❌ إنهاء جلسة النشر", callback_data="cancel")])
     if (str(sess.text or "").strip() or sess.media_list or sess.single_attachment) and sess.chosen_chats:
         btns.append([InlineKeyboardButton("👁️ معاينة", callback_data="preview")])
 
@@ -3574,7 +3569,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "back_to_collect":
         sess.poll_edit_pending = False
         sess.stage = "collecting"
-        await push_panel(context, user_id, sess, "✍️ عدّل المحتوى ثم اضغط تم")
+        await push_panel(context, user_id, sess, "✍️ عدّل النص أو الوسائط، ثم اضغط تم. جميع اختياراتك السابقة محفوظة.")
         save_state()
         return
 
@@ -3608,7 +3603,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pass
         sessions.pop(user_id, None)
         try:
-            await query.edit_message_text(text="\u062a\u0645 \u0625\u0646\u0647\u0627\u0621 \u062c\u0644\u0633\u0629 \u0627\u0644\u0646\u0634\u0631.", reply_markup=None)
+            await query.edit_message_text(text="✅ تم إنهاء جلسة النشر وإزالة المسودة من الجلسة.", reply_markup=None)
         except Exception:
             await query.message.reply_text("\u062a\u0645 \u0625\u0646\u0647\u0627\u0621 \u062c\u0644\u0633\u0629 \u0627\u0644\u0646\u0634\u0631.")
         save_state()
@@ -9648,6 +9643,11 @@ async def _startup():
         _install_backup_check(application)
         await application.start()
         if application.job_queue:
+            if not application.job_queue.get_jobs_by_name("ok_runtime_heartbeat"):
+                application.job_queue.run_repeating(
+                    _log_operational_heartbeat, interval=60, first=15,
+                    name="ok_runtime_heartbeat",
+                )
             if not application.job_queue.get_jobs_by_name("resource_usage_summary"):
                 application.job_queue.run_repeating(
                     _log_resource_usage, interval=300, first=60,
@@ -9672,6 +9672,14 @@ async def _startup():
             await application.stop()
         await application.shutdown()
         raise
+
+
+async def _log_operational_heartbeat(context=None):
+    """Lightweight periodic proof that the event loop and webhook service are alive."""
+    try:
+        logger.info("ok_runtime_heartbeat state=%s service=%s", "ready" if _STARTED else "starting", "webhook")
+    except Exception:
+        pass
 
 
 async def _log_resource_usage(context=None):
