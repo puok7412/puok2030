@@ -1054,6 +1054,8 @@ class GroupProtection:
         self.console = ProtectionConsole(self)
         self.armed = set()  # Re-armed only after persisted configuration and live permissions are verified.
         self.generation = 0
+        self.restore_cursor = 0
+        self.restore_lock = asyncio.Lock()
         self.queue = asyncio.Queue(maxsize=128)
         self.worker = None
         # Independent, bounded, event-triggered FREE moderation queue.
@@ -1324,25 +1326,107 @@ class GroupProtection:
         return mode
 
     async def restore_configured_protection(self, bot):
-        state = self.state()
-        if not state or not state.get("enabled") or state.get("emergency_stop") or self.h["_release_locked"]():
+        """Reconcile a bounded set of groups against live bot permissions.
+
+        Each group is independent: an unavailable group must not prevent other
+        configured groups being armed. The scheduled retry eventually revisits
+        every group, including failed checks, without changing saved settings.
+        """
+        if self.restore_lock.locked():
             return
-        generation = self.generation
-        desired = {int(cid) for cid, group in state["groups"].items()
-                   if group.get("mode") == "ENFORCE"}
-        if not desired:
-            return
-        try:
-            checks = await asyncio.wait_for(self.central_group_capabilities(bot, refresh=True), timeout=30)
-        except Exception as exc:
-            self.h["logger"].warning("protection_boot_permissions_failed type=%s", type(exc).__name__)
-            return
-        if generation != self.generation or self.state() is not state or state.get("emergency_stop") or self.h["_release_locked"]():
-            return
-        eligible = {item["cid"] for item in checks if item.get("enforce") and not item.get("excluded")}
-        self.armed.update(desired & eligible)
-        self.schedule_auto_archive(bot)
-        self.h["logger"].info("protection_restore configured=%s armed=%s monitor=%s", len(desired), len(desired & eligible), len(desired - eligible))
+        async with self.restore_lock:
+            state = self.state()
+            if (not state or not state.get("enabled")
+                    or state.get("emergency_stop") or self.h["_release_locked"]()):
+                self.armed.clear()
+                return
+            groups = state.get("groups", {})
+            excluded = set(map(str, state.get("central_excluded", ())))
+            excluded.update(map(str, state.get("cross_group_excluded", ())))
+            configured = sorted(
+                int(cid) for cid, group in groups.items()
+                if isinstance(group, dict) and group.get("mode") == "ENFORCE"
+                and str(cid) not in excluded
+            )
+            desired = set(configured)
+            self.armed.intersection_update(desired)
+            if not configured:
+                return
+
+            # Bounded Telegram API usage even when installed in 200+ groups.
+            # The cursor advances on each call so an offline group never starves
+            # the groups after it. Failures are retried on the next rotation.
+            batch_size = 25
+            start = self.restore_cursor % len(configured)
+            batch = [configured[(start + offset) % len(configured)]
+                     for offset in range(min(batch_size, len(configured)))]
+            self.restore_cursor = (start + len(batch)) % len(configured)
+            generation = self.generation
+            try:
+                bot_id = bot.id
+            except Exception:
+                try:
+                    bot_id = (await asyncio.wait_for(bot.get_me(), timeout=6)).id
+                except Exception as exc:
+                    self.h["logger"].warning(
+                        "protection_restore_identity_failed type=%s", type(exc).__name__
+                    )
+                    return
+
+            semaphore = asyncio.Semaphore(5)
+
+            async def inspect(cid):
+                async with semaphore:
+                    try:
+                        chat, member = await asyncio.wait_for(
+                            asyncio.gather(bot.get_chat(cid), bot.get_chat_member(cid, bot_id)),
+                            timeout=8,
+                        )
+                        eligible = (
+                            getattr(chat, "type", None) == "supergroup"
+                            and getattr(member, "status", None) in ("administrator", "creator")
+                            and getattr(member, "can_delete_messages", False) is True
+                            and getattr(member, "can_restrict_members", False) is True
+                        )
+                        return cid, eligible, "verified"
+                    except Exception as exc:
+                        return cid, False, type(exc).__name__
+
+            inspected = await asyncio.gather(*(inspect(cid) for cid in batch))
+            # A late API response cannot re-arm a group after stop, a lock,
+            # a settings change, or a new enforcement generation.
+            if (generation != self.generation or self.state() is not state
+                    or not state.get("enabled") or state.get("emergency_stop")
+                    or self.h["_release_locked"]()):
+                return
+            current_groups = state.get("groups", {})
+            current_excluded = set(map(str, state.get("central_excluded", ())))
+            current_excluded.update(map(str, state.get("cross_group_excluded", ())))
+            armed_now = 0
+            failed = 0
+            ineligible = 0
+            for cid, eligible, status in inspected:
+                permitted = (
+                    eligible and str(cid) not in current_excluded
+                    and current_groups.get(str(cid), {}).get("mode") == "ENFORCE"
+                )
+                if permitted:
+                    self.armed.add(cid)
+                    armed_now += 1
+                else:
+                    self.armed.discard(cid)
+                    if status != "verified":
+                        failed += 1
+                    else:
+                        ineligible += 1
+            self.central_status_cache = None
+            self.schedule_auto_archive(bot)
+            self.h["logger"].info(
+                "protection_restore checked=%s configured=%s armed_total=%s "
+                "armed_checked=%s inaccessible=%s insufficient_permissions=%s next_cursor=%s",
+                len(batch), len(configured), len(self.armed), armed_now,
+                failed, ineligible, self.restore_cursor,
+            )
 
     def mode_label(self, cid):
         return MODE_LABELS[self.mode(cid)]
@@ -4466,6 +4550,73 @@ class GroupProtection:
                 **counts,
             )
             await self.persist(context.bot, wait_remote=False)
+
+    async def diagnose_group(self, update, context):
+        """Read-only live check. Never changes group policy or moderates content."""
+        chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
+        if not chat or not msg or chat.type not in ("group", "supergroup") or not user:
+            return
+        try:
+            member = await context.bot.get_chat_member(chat.id, user.id)
+            permitted = self.h["_is_bot_owner"](user.id) or getattr(member, "status", None) in (
+                "administrator", "creator", "owner")
+        except Exception:
+            permitted = self.h["_is_bot_owner"](user.id)
+        if not permitted:
+            await msg.reply_text("🔒 فحص الحماية متاح لمالك البوت ومشرفي المجموعة فقط.")
+            return
+        state = self.state()
+        settings = (state or {}).get("groups", {}).get(str(chat.id), {})
+        configured = settings.get("mode", "OFF") if isinstance(settings, dict) else "OFF"
+        effective = self.mode(chat.id)
+        armed = chat.id in self.armed
+        locked = bool(self.h["_release_locked"]())
+        bot_member_status = "غير معروف"
+        delete = restrict = False
+        try:
+            me = await context.bot.get_me()
+            bot_member = await context.bot.get_chat_member(chat.id, me.id)
+            bot_member_status = str(getattr(bot_member, "status", "غير معروف"))
+            delete = bool(getattr(bot_member, "can_delete_messages", False))
+            restrict = bool(getattr(bot_member, "can_restrict_members", False))
+        except Exception as exc:
+            self.trace("diagnostic", chat.id, result="permissions_lookup_failed", error=type(exc).__name__)
+        labels = {"OFF": "🔴 متوقفة", "MONITOR": "🟡 مراقبة فقط", "ENFORCE": "🟢 حماية فعلية"}
+        blockers = []
+        if not state or not state.get("enabled"):
+            blockers.append("التفعيل العام متوقف")
+        if state and state.get("emergency_stop"):
+            blockers.append("إيقاف الطوارئ مفعل")
+        if locked:
+            blockers.append("قفل الإصدار يمنع الرصد")
+        if configured == "OFF":
+            blockers.append("المجموعة غير مفعلة")
+        if configured == "ENFORCE" and not armed:
+            blockers.append("وضع التنفيذ غير مسلح لهذه المجموعة")
+        if bot_member_status not in ("administrator", "creator", "owner"):
+            blockers.append("البوت ليس مشرفاً في المجموعة")
+        elif not delete or not restrict:
+            blockers.append("صلاحيات الحذف أو التقييد غير مكتملة")
+        blockers_text = "\n".join("• " + item for item in blockers) if blockers else "✅ لم يظهر مانع في الإعدادات والصلاحيات"
+        await msg.reply_text(
+            "🛡️ OK | فحص الحماية المباشر\n"
+            "━━━━━━━━━━━━\n"
+            f"📍 المجموعة: {chat.title or chat.id}\n"
+            f"⚙️ الإعداد المحفوظ: {labels.get(configured, configured)}\n"
+            f"🔎 الوضع الفعلي: {labels.get(effective, effective)}\n"
+            f"🔐 الاستعداد للتنفيذ: {'نعم' if armed else 'لا'}\n"
+            f"👮 حالة البوت: {bot_member_status}\n"
+            f"🗑️ حذف الرسائل: {'✅' if delete else '❌'}\n"
+            f"🚫 تقييد الأعضاء: {'✅' if restrict else '❌'}\n"
+            "━━━━━━━━━━━━\n"
+            f"📋 التشخيص:\n{blockers_text}\n\n"
+            "ℹ️ رسائل المالك والمشرفين مستثناة من الرصد تلقائياً. "
+            "اختبار الرصد الحقيقي يكون من حساب عضو عادي برسالة تجريبية آمنة، "
+            "ولا يثبت هذا الفحص وحده أن التصنيف أو الحذف يعملان."
+        )
+        self.trace("diagnostic", chat.id, result="read_only", configured=configured,
+                   effective=effective, armed=armed, delete=delete, restrict=restrict,
+                   blockers=len(blockers))
 
     async def intake(self, update, context):
         """Nonblocking handler in its own handler group; publishing never stops."""

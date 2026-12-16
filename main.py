@@ -9353,6 +9353,7 @@ def register_handlers():
     application.add_handler(CommandHandler("mychats", cmd_mychats))
     application.add_handler(CommandHandler("ping", cmd_ping))
     application.add_handler(CommandHandler("protection", protection.menu))
+    application.add_handler(CommandHandler("ck", protection.diagnose_group))
     application.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"(?i)^\s*ox\s*$"),
         protection.console.ox, block=True), group=-3)
@@ -9692,6 +9693,18 @@ async def _startup():
                     name="resource_usage_summary",
                 )
         protection.restore_pending_notices()
+        # Reconcile live permissions continuously; startup is not the only
+        # opportunity to recover an ENFORCE group after a Telegram timeout.
+        if application.job_queue and not application.job_queue.get_jobs_by_name("ok_protection_rearm"):
+            async def _protection_rearm_tick(context):
+                try:
+                    await protection.restore_configured_protection(context.bot)
+                except Exception as exc:
+                    logger.warning("protection_rearm_tick_failed type=%s", type(exc).__name__)
+            application.job_queue.run_repeating(
+                _protection_rearm_tick, interval=30, first=30,
+                name="ok_protection_rearm",
+            )
         _STARTED = True
         _background_task(protection.restore_configured_protection(application.bot), service=True)
         if application.job_queue:
