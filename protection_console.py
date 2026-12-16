@@ -715,48 +715,19 @@ class ProtectionConsole:
     async def workspace(self, query, bot, uid):
         """One reusable text workspace; photo/PDF messages cannot become text."""
         from types import SimpleNamespace
+        # Explicit user navigation is independent of background photo delivery.
         panel = self.panels().setdefault(str(uid), {"disabled": True})
-        if panel.get("delivery_blocked") or panel.get("retry_at", 0) > time.time():
-            return None
-        mid = panel.get("workspace_id")
-        async def create():
-            nonlocal mid
-            if panel.get("workspace_uncertain"):
-                return None
-            panel["workspace_uncertain"] = True
-            if not await self.p.persist(bot):
-                panel.pop("workspace_uncertain", None)
-                return None
-            sent = await self.panel_request(bot, uid, "workspace_send", bot.send_message,
-                chat_id=uid, text="مساحة إدارة الحماية", disable_notification=True)
-            mid = panel["workspace_id"] = sent.message_id
-            panel.pop("workspace_uncertain", None)
-            await self.p.persist(bot, wait_remote=False)
-            return mid
-        if not mid and not await create():
-            return None
-        async def edit(**kwargs):
-            try:
-                return await self.panel_request(bot, uid, "workspace_edit", bot.edit_message_text,
-                    chat_id=uid, message_id=mid, **kwargs)
-            except Exception as exc:
-                if not self.missing_message(exc):
-                    raise
-                panel.pop("workspace_id", None)
-                await self.p.persist(bot, wait_remote=False)
-                if not await create():
-                    raise
-                proxy.message.message_id = mid
-                self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (uid, mid)
-                return await self.panel_request(bot, uid, "workspace_edit", bot.edit_message_text,
-                    chat_id=uid, message_id=mid, **kwargs)
         async def reply(text, **kwargs):
             return await bot.send_message(chat_id=uid, text=text, **kwargs)
+        async def edit(**kwargs):
+            return await bot.send_message(chat_id=uid, **kwargs)
+        async def clear(**kwargs):
+            return None  # Never remove buttons from the pinned security photo.
+        mid = query.message.message_id
         self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (uid, mid)
-        proxy = SimpleNamespace(from_user=query.from_user, data=getattr(query, "data", ""),
+        return SimpleNamespace(from_user=query.from_user, data=getattr(query, "data", ""),
             message=SimpleNamespace(chat_id=uid, message_id=mid, reply_text=reply),
-            edit_message_text=edit, answer=query.answer)
-        return proxy
+            edit_message_text=edit, edit_message_reply_markup=clear, answer=query.answer)
 
     def install(self, app):
         if app.job_queue and not app.job_queue.get_jobs_by_name("ok_security_console"):

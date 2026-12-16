@@ -2210,8 +2210,8 @@ def keyboard_ready_options(
             InlineKeyboardButton("❌ إنهاء", callback_data="cancel"),
         ]
     )
-    btns.append([InlineKeyboardButton("👁️ معاينة", callback_data="preview")])
-    btns.append([InlineKeyboardButton("🚀 نشر الآن", callback_data="publish")])
+    if (str(sess.text or "").strip() or sess.media_list or sess.single_attachment) and sess.chosen_chats:
+        btns.append([InlineKeyboardButton("👁️ معاينة", callback_data="preview")])
 
     return _publishing_keyboard(InlineKeyboardMarkup(btns), user_id)
 
@@ -2340,13 +2340,7 @@ async def push_panel(
                 pass
         sess.preview_action_msg_id = None
 
-    if getattr(sess, "panel_msg_id", None):
-        try:
-            await context.bot.delete_message(
-                chat_id=chat_id, message_id=sess.panel_msg_id
-            )
-        except Exception:
-            pass
+    old_panel_id = getattr(sess, "panel_msg_id", None)
 
     # اختيار لوحة الأزرار حسب المرحلة
     kb = reply_markup or (
@@ -2362,6 +2356,11 @@ async def push_panel(
         chat_id=chat_id, text=text, parse_mode="Markdown", reply_markup=kb
     )
     sess.panel_msg_id = m.message_id
+    if old_panel_id and old_panel_id != m.message_id:
+        try:
+            await context.bot.edit_message_reply_markup(chat_id=chat_id, message_id=old_panel_id, reply_markup=None)
+        except Exception:
+            pass
 
 
 _POLL_UI_LOCKS = {}
@@ -3854,6 +3853,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ====== النشر ======
     # نشر (عدم الحجب) مع حفظ معرف الحملة وخيارات رد الفعل
     if data == "publish":
+        if query.message.message_id != getattr(sess, "preview_action_msg_id", None) or not sess.chosen_chats or not (str(sess.text or "").strip() or sess.media_list or sess.single_attachment):
+            await query.message.reply_text("اختر الوجهات وعاين المحتوى قبل النشر.")
+            return
         if sess.stage == "publishing":
             await query.message.reply_text(
                 "⚠️ توجد عملية نشر سابقة غير مكتملة. راجع المنشورات قبل بدء جلسة جديدة."
@@ -4529,6 +4531,9 @@ async def send_preview(
     query = update.callback_query
     user_id = query.from_user.id
     caption = sess.text
+    if not (str(caption or "").strip() or sess.media_list or sess.single_attachment):
+        await query.message.reply_text("لا يوجد محتوى للمعاينة.")
+        return
 
     action_kb = InlineKeyboardMarkup(
         [
@@ -6606,19 +6611,16 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
         text = OK_IDENTITY + "\n\n" + text
     reply_markup = _admin_navigation_markup(getattr(query, "data", ""), reply_markup, uid)
     try:
-        await query.edit_message_text(
-            text=text, reply_markup=reply_markup, parse_mode=parse_mode
-        )
-    except BadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            # Keep the last usable menu rather than deleting or reposting it.
-            logger.warning("admin_panel_edit_failed error=%s", type(exc).__name__)
-            return False
+        sent = await query.message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
     except Exception as exc:
-        logger.warning("admin_panel_edit_failed error=%s", type(exc).__name__)
+        logger.warning("admin_panel_send_failed error=%s", type(exc).__name__)
         return False
     if uid is not None:
-        _ACTIVE_ADMIN_UI[uid] = (query.message.chat_id, query.message.message_id)
+        _ACTIVE_ADMIN_UI[uid] = (sent.chat_id, sent.message_id)
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
     return True
 
 

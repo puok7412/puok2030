@@ -6357,15 +6357,21 @@ class GroupProtection:
                     await query.message.reply_text(OK_IDENTITY + "\nلاستدعاء لوحة الرصد والحماية أرسل OX في الخاص.")
             return
         if data[1] == "cases" and query.message.message_id == panel.get("message_id"):
-            allowed = await self.pending_scope(context.bot, uid, "execute" if data[2] == "r" else "decide") if data[2] in ("p", "r") else await self.console.allowed(context.bot, uid, "details")
+            allowed = (await self.pending_scope(context.bot, uid, "decide") | await self.pending_scope(context.bot, uid, "execute")) if data[2] == "p" else await self.pending_scope(context.bot, uid, "execute") if data[2] == "r" else await self.console.allowed(context.bot, uid, "details")
             if not allowed:
                 await answer("انتهت صلاحية الوصول", show_alert=True)
                 await self.console.remove_panel(context.bot, uid)
                 return
             await answer()
-            workspace = await self.console.workspace(query, context.bot, uid)
-            if workspace:
-                await self._callback(workspace, context, uid, data)
+            try:
+                workspace = await self.console.workspace(query, context.bot, uid)
+                if workspace:
+                    await self._callback(workspace, context, uid, data)
+                else:
+                    await query.message.reply_text("تعذر فتح القائمة الآن. حاول مجدداً.")
+            except Exception:
+                self.h["logger"].exception("security_panel_cases_failed")
+                await query.message.reply_text("تعذر فتح قائمة المخالفات. تم تسجيل الخطأ.")
             return
         if data[1] in ("daily_open", "daily_mute"):
             if not await self.h["daily_reports"].eligible(context.bot, uid) or not await self.h["_can_use_admin_panel"](context.bot, uid, enter=True):
