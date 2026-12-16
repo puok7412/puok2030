@@ -8166,9 +8166,9 @@ def _backup_description(description, file_id, meta, message_id):
     return result if len(result) <= 255 else None
 
 
-def _release_snapshot_issues():
+def _release_snapshot_issues(*, require_lock=True):
     issues = []
-    if not _release_locked():
+    if require_lock and not _release_locked():
         issues.append("قفل التحويل غير فعال")
     if _PUBLISHING_USERS:
         issues.append(f"عمليات نشر جارية: {len(_PUBLISHING_USERS)}")
@@ -8389,14 +8389,18 @@ def _schedule_backup_failure(app_or_ctx):
 
 
 async def _verify_legacy_release_buckets(bot):
-    """Clear historical missing markers only with independent, verified evidence.
+    """Attest the CURRENT complete state against a verified Telegram backup.
 
-    Never restore old grants/sessions or treat a generated empty bucket as proof.
-    A reference must belong to this bot and lineage, have no missing marker for
-    the bucket, and agree exactly with the current live serialized value.
+    A legacy missing-bucket marker records an old import deficiency; it does
+    not prove that the current bucket is absent.  Conversely, a generated
+    current bucket is not evidence of recovering lost historical contents.
+    Only a remote, integrity-checked, same-bot, same-lineage backup with byte-
+    equivalent bucket values can attest present-day continuity.  Preserve the
+    original legacy warning permanently for historical transparency.
     """
     missing = set(_STATE_META.get("legacy_missing_buckets", []))
-    if not missing.intersection(_RELEASE_REQUIRED_BUCKETS) or not TG_BACKUP_CHAT_ID:
+    required = missing.intersection(_RELEASE_REQUIRED_BUCKETS)
+    if not required or not TG_BACKUP_CHAT_ID:
         return
     chat = await bot.get_chat(TG_BACKUP_CHAT_ID)
     pinned = getattr(chat, "pinned_message", None)
@@ -8408,31 +8412,60 @@ async def _verify_legacy_release_buckets(bot):
     refs.discard(None)
     bot_id = (await bot.get_me()).id
     proven = set()
+    evidence = {}
     for fid in refs:
         try:
-            data = json.loads((await _download_file_bytes(bot, fid)).decode("utf-8"))
-            data = await state_files.hydrate(data, lambda f: _download_file_bytes(bot, f), _DOMAIN_CACHE)
+            raw = await _download_file_bytes(bot, fid)
+            data = json.loads(raw.decode("utf-8"))
+            data = await state_files.hydrate(
+                data, lambda f: _download_file_bytes(bot, f), _DOMAIN_CACHE
+            )
+            # Verify full backup digest and EVERY declared persisted bucket;
+            # do not accept an incomplete or self-generated empty placeholder.
             _, _, meta = _stage_persist_snapshot(data, verify_metadata=True)
             if (not meta or meta.get("bot_id") != bot_id
                     or meta.get("lineage") != _STATE_META.get("lineage")
                     or meta.get("revision", 0) > _STATE_META.get("revision", 0)):
                 continue
-            for bucket in missing - set(meta.get("legacy_missing_buckets", [])):
-                if bucket not in data or bucket not in _PERSIST_BUCKETS:
+            matched = set()
+            for bucket in required:
+                if bucket not in data:
                     continue
-                value = globals()[bucket]
+                current = globals()[bucket]
                 if bucket in _TUPLEKEY_BUCKETS:
-                    value = _pack_tuple_keys(value, name=bucket)
-                if _walk_to_jsonable(value) == data[bucket]:
-                    proven.add(bucket)
+                    current = _pack_tuple_keys(current, name=bucket)
+                if _walk_to_jsonable(current) == data[bucket]:
+                    matched.add(bucket)
+            proven.update(matched)
+            for bucket in matched:
+                evidence[bucket] = {
+                    "sha256": meta["sha256"],
+                    "revision": meta["revision"],
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "kind": "current_state_remote_attestation_not_legacy_recovery",
+                }
         except Exception:
-            logger.warning("Legacy release evidence could not be verified", exc_info=True)
+            logger.warning("Legacy release remote attestation failed", exc_info=True)
     if proven:
-        previous = copy.deepcopy(_STATE_META.get("legacy_missing_buckets", []))
+        previous_meta = copy.deepcopy(_STATE_META)
+        # Historical warning is retained even when the CURRENT state is
+        # remotely attested.  Never claim forgotten grants were recovered.
+        original = set(_STATE_META.get("legacy_missing_original", [])) | missing
+        _STATE_META["legacy_missing_original"] = sorted(original)
+        attested = copy.deepcopy(_STATE_META.get("legacy_current_attestation", {}))
+        attested.update(evidence)
+        _STATE_META["legacy_current_attestation"] = attested
         _STATE_META["legacy_missing_buckets"] = sorted(missing - proven)
         if not save_state(sync=True, remote=False):
-            _STATE_META["legacy_missing_buckets"] = previous
-            raise RuntimeError("Verified legacy recovery marker could not be saved")
+            _STATE_META.clear()
+            _STATE_META.update(previous_meta)
+            raise RuntimeError("Verified remote attestation could not be persisted")
+        logger.info(
+            "release_legacy_attested current=%s unresolved=%s; historical_missing_retained=True",
+            sorted(proven), sorted(missing - proven),
+        )
+    if required - proven:
+        logger.warning("release_legacy_unresolved buckets=%s", sorted(required - proven))
 
 
 async def _prepare_release_backup(bot):
@@ -8457,14 +8490,14 @@ async def _prepare_release_backup(bot):
         while _PUBLISHING_USERS or _RUNNING_REBROADCASTS:
             waited = True
             if time.monotonic() >= limit:
-                return fail("انتهت مهلة انتظار العمليات: " + "؛ ".join(_release_snapshot_issues()))
+                return fail("انتهت مهلة انتظار العمليات: " + "؛ ".join(_release_snapshot_issues(require_lock=False)))
             await asyncio.sleep(0.05)
         if _RELEASE_REQUIRED_BUCKETS.intersection(_STATE_META.get("legacy_missing_buckets", [])):
             try:
                 await _verify_legacy_release_buckets(bot)
             except Exception:
                 logger.warning("Legacy release verification failed", exc_info=True)
-        issues = _release_snapshot_issues()
+        issues = _release_snapshot_issues(require_lock=False)
         if issues:
             if _RELEASE_REQUIRED_BUCKETS.intersection(_STATE_META.get("legacy_missing_buckets", [])):
                 issues.append("يلزم توفير نسخة حالة موثوقة تحتوي الأقسام الناقصة؛ لم تُستبدل الصلاحيات أو المعرفة ولم يُتجاوز فحص السلامة")
