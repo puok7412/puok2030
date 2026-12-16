@@ -8391,6 +8391,53 @@ def _schedule_backup_failure(app_or_ctx):
         _install_backup_check(app_or_ctx, next_daily=True)
 
 
+async def _verify_legacy_release_buckets(bot):
+    """Clear historical missing markers only with independent, verified evidence.
+
+    Never restore old grants/sessions or treat a generated empty bucket as proof.
+    A reference must belong to this bot and lineage, have no missing marker for
+    the bucket, and agree exactly with the current live serialized value.
+    """
+    missing = set(_STATE_META.get("legacy_missing_buckets", []))
+    if not missing.intersection(_RELEASE_REQUIRED_BUCKETS) or not TG_BACKUP_CHAT_ID:
+        return
+    chat = await bot.get_chat(TG_BACKUP_CHAT_ID)
+    pinned = getattr(chat, "pinned_message", None)
+    doc = getattr(pinned, "document", None)
+    refs = {getattr(doc, "file_id", None)}
+    match = re.search(r"LAST_BACKUP_FILE_ID=([^\s]+)", getattr(chat, "description", "") or "")
+    if match:
+        refs.add(match[1])
+    refs.discard(None)
+    bot_id = (await bot.get_me()).id
+    proven = set()
+    for fid in refs:
+        try:
+            data = json.loads((await _download_file_bytes(bot, fid)).decode("utf-8"))
+            data = await state_files.hydrate(data, lambda f: _download_file_bytes(bot, f), _DOMAIN_CACHE)
+            _, _, meta = _stage_persist_snapshot(data, verify_metadata=True)
+            if (not meta or meta.get("bot_id") != bot_id
+                    or meta.get("lineage") != _STATE_META.get("lineage")
+                    or meta.get("revision", 0) > _STATE_META.get("revision", 0)):
+                continue
+            for bucket in missing - set(meta.get("legacy_missing_buckets", [])):
+                if bucket not in data or bucket not in _PERSIST_BUCKETS:
+                    continue
+                value = globals()[bucket]
+                if bucket in _TUPLEKEY_BUCKETS:
+                    value = _pack_tuple_keys(value, name=bucket)
+                if _walk_to_jsonable(value) == data[bucket]:
+                    proven.add(bucket)
+        except Exception:
+            logger.warning("Legacy release evidence could not be verified", exc_info=True)
+    if proven:
+        previous = copy.deepcopy(_STATE_META.get("legacy_missing_buckets", []))
+        _STATE_META["legacy_missing_buckets"] = sorted(missing - proven)
+        if not save_state(sync=True, remote=False):
+            _STATE_META["legacy_missing_buckets"] = previous
+            raise RuntimeError("Verified legacy recovery marker could not be saved")
+
+
 async def _prepare_release_backup(bot):
     global _TRANSFER_PREPARING, _LAST_RELEASE_RESULT
     if _TRANSFER_PREPARING:
@@ -8415,8 +8462,15 @@ async def _prepare_release_backup(bot):
             if time.monotonic() >= limit:
                 return fail("انتهت مهلة انتظار العمليات: " + "؛ ".join(_release_snapshot_issues()))
             await asyncio.sleep(0.05)
+        if _RELEASE_REQUIRED_BUCKETS.intersection(_STATE_META.get("legacy_missing_buckets", [])):
+            try:
+                await _verify_legacy_release_buckets(bot)
+            except Exception:
+                logger.warning("Legacy release verification failed", exc_info=True)
         issues = _release_snapshot_issues()
         if issues:
+            if _RELEASE_REQUIRED_BUCKETS.intersection(_STATE_META.get("legacy_missing_buckets", [])):
+                issues.append("يلزم توفير نسخة حالة موثوقة تحتوي الأقسام الناقصة؛ لم تُستبدل الصلاحيات أو المعرفة ولم يُتجاوز فحص السلامة")
             return fail("؛ ".join(issues))
         global_settings["release_lock"] = True
         try:
