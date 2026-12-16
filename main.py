@@ -220,6 +220,7 @@ _BACKUP_LOCK = asyncio.Lock()
 _STATE_META = {}
 _HAS_TRUSTED_STATE = False
 _LAST_BACKUP_RESULT = {}
+_LAST_RELEASE_RESULT = {}
 _LAST_RESTORE_RESULT = {}
 _TRANSFER_PREPARING = False
 _BACKUP_CHECK_JOB = None
@@ -1495,6 +1496,7 @@ def hidden_links_or_plain(text: Optional[str], hide: bool) -> Optional[str]:
 @dataclass
 class Session:
     stage: str = "waiting_first_input"  # waiting_first_input | collecting | ready_options | choosing_chats
+    entry_idle: bool = False  # /start menu alone is not an active content prompt.
     text: Optional[str] = None
     media_list: List[Tuple[str, str, Optional[str]]] = field(
         default_factory=list
@@ -1669,6 +1671,8 @@ def _publishing_keyboard(markup, uid):
                 button = InlineKeyboardButton("🔒 " + button.text.lstrip("🔒 "), callback_data=button.callback_data)
             buttons.append(button)
         if buttons: rows.append(buttons)
+    if not any(button.callback_data == "protect:live:open" for row in rows for button in row):
+        rows.append([InlineKeyboardButton("🛡️ لوحة الرصد والحماية", callback_data="protect:live:open")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -2879,7 +2883,7 @@ def _md_escape(s: str) -> str:
     )
 
 
-async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE):
+async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE, *, from_start=False):
     user_id = user.id
     if _release_locked():
         await context.bot.send_message(
@@ -2904,13 +2908,12 @@ async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE):
 
     # Keep a live draft when /start is repeated; never erase previously collected content.
     existing = sessions.get(user_id)
-    if existing and existing.stage in {
-        "waiting_first_input", "collecting", "ready_options", "choosing_chats",
-    }:
+    if existing:
         sess = existing
     else:
         sess = Session(
             stage="waiting_first_input",
+            entry_idle=True,
             use_reactions=s.get("default_reactions_enabled", True),
             rebroadcast_interval_seconds=global_settings["rebroadcast_interval_seconds"],
             rebroadcast_total=global_settings["rebroadcast_total"],
@@ -2933,29 +2936,48 @@ async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE):
     welcome = (
         "✨ <b>أهلاً وسهلاً في مركز OK</b>\n"
         f"<i>👤 {name}</i>\n\n"
-        "📢 <b>منظومة النشر الذكي</b>\n"
-        "إدارة منشورات المجموعات والقنوات من مكان واحد.\n\n"
-        "✦ <b>خدمات النشر</b>\n"
-        "📝 إعداد النصوص والمرفقات والألبومات\n"
-        "🗂️ اختيار وجهات النشر المصرح بها\n"
-        "🗳️ استطلاعات وتفاعلات للأعضاء\n"
-        "⏱️ جدولة النشر وإعادة النشر\n"
-        "📊 متابعة نتائج النشر والتقارير\n\n"
-        "━━━━━━━━━━━━\n"
-        "🚀 <b>جلسة النشر جاهزة</b>\n"
-        "أرسل النص أو الصورة أو الفيديو أو الملف، ثم اضغط «✅ تم» "
-        "لإظهار خيارات المنشور.\n\n"
+        "📢 <b>خيارات النشر المتاحة لحسابك</b>\n"
+        "أرسل محتوى المنشور أو تابع من الأزرار أدناه. "
+        "المسودة الحالية وإعداداتها محفوظة.\n\n"
         "<i>✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦</i>"
     )
-    keyboard = (
-        keyboard_collecting(user_id)
-        if sess.stage in ("waiting_first_input", "collecting")
-        else keyboard_ready_options(sess, s, user_id)
-    )
-    await context.bot.send_message(
+    if from_start:
+        welcome = welcome.removesuffix(
+            "<i>✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦</i>"
+        )
+        if _user_has_active_grant(user_id):
+            welcome += "⚠️ تصريح النشر الممنوح لك صالح للاستخدام مرة واحدة فقط."
+    if sess.stage == "publishing" or user_id in _PUBLISHING_USERS:
+        welcome += "\n⏳ توجد عملية نشر قيد المعالجة؛ انتظر نتيجتها."
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "🛡️ لوحة الرصد والحماية", callback_data="protect:live:open")]])
+    elif sess.poll_ui:
+        keyboard = _poll_ui_markup(sess, user_id)
+    else:
+        keyboard = (
+            keyboard_collecting(user_id)
+            if sess.stage == "collecting" or (
+                sess.stage == "waiting_first_input" and not sess.entry_idle)
+            else keyboard_ready_options(sess, s, user_id)
+        )
+    # Entry presentation uses the existing policy; centrally disabled services
+    # must not be advertised by the welcome menu.
+    rows = []
+    for row in keyboard.inline_keyboard:
+        buttons = [button for button in row if not (
+            (feature := _publishing_button_feature(button.callback_data or ""))
+            and not global_settings.get(feature, True)
+        )]
+        if buttons:
+            rows.append(buttons)
+    keyboard = InlineKeyboardMarkup(rows)
+    sent = await context.bot.send_message(
         chat_id=user_id, text=welcome, parse_mode=ParseMode.HTML,
         reply_markup=keyboard,
     )
+    # The callback guard must recognize the menu just sent by /start.
+    if sess.stage != "publishing" and user_id not in _PUBLISHING_USERS:
+        sess.panel_msg_id = sent.message_id
     save_state()
 
 
@@ -3130,7 +3152,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if isinstance(delegate, dict) and delegate.get("active") is True:
                 authorized = await _is_current_group_admin(context.bot, user.id)
         if authorized:
-            await start_publishing_session(user, context)
+            await start_publishing_session(user, context, from_start=True)
             return
 
         name = html.escape(user.full_name or "مرحباً بك")
@@ -3170,15 +3192,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_state()
         return
 
-    await start_publishing_session(user, context)
-
-    msg_ok = (
-        f"*تم تفعيل تصريح النشر المؤقّت*\n"
-        f"- 👤 المستخدم: _{_md_escape(user.full_name or '')}_\n"
-        f"- ⏳ ينتهي: {ksa_time(rec['expires'])}\n"
-        f"- ملاحظة: يُسحب التصريح بعد أول عملية نشر."
-    )
-    await update.message.reply_text(msg_ok, parse_mode=ParseMode.MARKDOWN)
+    await start_publishing_session(user, context, from_start=True)
 
     start_tokens.pop(token, None)
     save_state()
@@ -6791,7 +6805,9 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         await query.message.reply_text(
             "🔐 تم حفظ نسخة التحويل في مجموعة النسخ. تظل الحالة مقفلة حتى الاستئناف."
             if ready
-            else "⚠️ تظل الحالة مقفلة. لم تكتمل نسخة التحويل؛ تحقق من المهام والمراجع ثم أعد المحاولة."
+            else (("⚠️ بقي القفل فعالاً؛ استخدم الاستئناف بعد التحقق.\n" if _release_locked()
+                   else "↩️ لم يُعتمد قفل جديد؛ عادت حالة التشغيل السابقة.\n")
+                  + _LAST_RELEASE_RESULT.get("message", "تعذر تحديد نتيجة التحضير؛ راجع سجل release_prepare."))
         )
         return
     if data == "panel:release_resume":
@@ -8139,21 +8155,35 @@ def _backup_description(description, file_id, meta, message_id):
     return result if len(result) <= 255 else None
 
 
+def _release_snapshot_issues():
+    issues = []
+    if not _release_locked():
+        issues.append("قفل التحويل غير فعال")
+    if _PUBLISHING_USERS:
+        issues.append(f"عمليات نشر جارية: {len(_PUBLISHING_USERS)}")
+    if _RUNNING_REBROADCASTS:
+        issues.append(f"عمليات إعادة نشر جارية: {len(_RUNNING_REBROADCASTS)}")
+    publishing = sum(sess.stage == "publishing" for sess in sessions.values())
+    if publishing:
+        issues.append(f"جلسات نشر غير محسومة: {publishing}")
+    missing = sorted(_RELEASE_REQUIRED_BUCKETS.intersection(_STATE_META.get("legacy_missing_buckets", [])))
+    if missing:
+        issues.append("أقسام مفقودة من الحالة القديمة: " + ", ".join(missing))
+    for name, rec in active_rebroadcasts.items():
+        problems = []
+        if "next_run_at" not in rec:
+            problems.append("موعد التشغيل التالي غير محفوظ")
+        if rec.get("in_flight"):
+            problems.append("إرسال غير محسوم")
+        if rec.get("recovery_issue"):
+            problems.append("مشكلة استعادة: " + str(rec["recovery_issue"]))
+        if problems:
+            issues.append(str(name) + ": " + "، ".join(problems))
+    return issues
+
+
 def _release_snapshot_ready():
-    critical = _RELEASE_REQUIRED_BUCKETS
-    return (
-        _release_locked()
-        and not _PUBLISHING_USERS
-        and not _RUNNING_REBROADCASTS
-        and all(sess.stage != "publishing" for sess in sessions.values())
-        and not critical.intersection(_STATE_META.get("legacy_missing_buckets", []))
-        and all(
-            "next_run_at" in rec
-            and not rec.get("in_flight")
-            and not rec.get("recovery_issue")
-            for rec in active_rebroadcasts.values()
-        )
-    )
+    return not _release_snapshot_issues()
 
 
 def _next_riyadh_backup_check(now=None):
@@ -8348,32 +8378,85 @@ def _schedule_backup_failure(app_or_ctx):
 
 
 async def _prepare_release_backup(bot):
-    global _TRANSFER_PREPARING
+    global _TRANSFER_PREPARING, _LAST_RELEASE_RESULT
+    if _TRANSFER_PREPARING:
+        _LAST_RELEASE_RESULT = {"message": "يوجد تحضير تحويل جارٍ؛ لم تبدأ محاولة ثانية."}
+        return False
+    previous_present = "release_lock" in global_settings
+    previous = global_settings.get("release_lock", False)
+    committed = waited = False
+    _LAST_RELEASE_RESULT = {}
+    def fail(message):
+        _LAST_RELEASE_RESULT["message"] = message
+        logger.warning("release_prepare failed=%s committed=%s previous_lock=%s", message, committed, bool(previous))
+        return False
     _TRANSFER_PREPARING = True
     try:
         _capture_live_schedule_deadlines()
-        global_settings["release_lock"] = True
-        if not save_state(sync=True):
-            return False
-        for name in list(active_rebroadcasts):
-            for job in application.job_queue.get_jobs_by_name(name):
-                job.schedule_removal()
-        _REBROADCAST_JOBS.clear()
         # Already authorized sends finish before the frozen snapshot. Never
         # cancel them or mark a partially delivered campaign as completed.
         limit = time.monotonic() + 30
         while _PUBLISHING_USERS or _RUNNING_REBROADCASTS:
+            waited = True
             if time.monotonic() >= limit:
-                return False
+                return fail("انتهت مهلة انتظار العمليات: " + "؛ ".join(_release_snapshot_issues()))
             await asyncio.sleep(0.05)
-        if not _release_snapshot_ready():
-            logger.error(
-                "Release checkpoint held: legacy/incomplete schedule state requires review"
-            )
-            return False
-        return await backup_to_tg(bot, reason="release")
+        issues = _release_snapshot_issues()
+        if issues:
+            return fail("؛ ".join(issues))
+        global_settings["release_lock"] = True
+        try:
+            saved = save_state(sync=True)
+        except Exception:
+            saved = False
+        if not saved:
+            if previous_present:
+                global_settings["release_lock"] = previous
+            else:
+                global_settings.pop("release_lock", None)
+            try:
+                rolled_back = save_state(sync=True)
+            except Exception:
+                rolled_back = False
+            if not rolled_back:
+                global_settings["release_lock"] = True
+                try:
+                    save_state(sync=True)
+                except Exception:
+                    logger.error("release_prepare rollback and lock persistence unconfirmed")
+                return fail("فشل حفظ القفل، ولم يتأكد حفظ التراجع؛ لا يمكن فك القفل بأمان.")
+            return fail("فشل الحفظ المحلي لقفل التحويل؛ حُفظت حالة القفل السابقة ولم يبدأ رفع التحويل.")
+        committed = True
+        for name in list(active_rebroadcasts):
+            for job in application.job_queue.get_jobs_by_name(name):
+                job.schedule_removal()
+        _REBROADCAST_JOBS.clear()
+        if await backup_to_tg(bot, reason="release"):
+            return True
+        result = _LAST_BACKUP_RESULT
+        reasons = {"backup_group_unset": "مجموعة النسخ غير مهيأة",
+                   "upload_outcome_uncertain": "نتيجة رفع سابق غير مؤكدة؛ يلزم التحقق من مرجعه",
+                   "reference_publication_failed": "رُفع الملف لكن تعذر نشر مرجعه بالتثبيت أو الوصف",
+                   "final_commit_failed": "تأكد المرجع لكن فشل حفظ تأكيد النسخة محلياً"}
+        reason = reasons.get(result.get("reason"), "تعذر إكمال النسخة")
+        stages = {"local_commit": "حفظ الحالة محلياً", "get_backup_chat": "قراءة مجموعة النسخ",
+                  "prepare_document": "إعداد ملف النسخة", "persist_upload_intent": "حفظ نية الرفع",
+                  "upload_document": "رفع الملف", "persist_uploaded_reference": "حفظ معرّف الملف المرفوع",
+                  "publish_reference": "تثبيت النسخة أو تحديث وصف المجموعة", "persist_confirmation": "حفظ تأكيد النسخة"}
+        if result.get("description_fits") is False:
+            reason += "؛ وصف المجموعة مع المرجع يتجاوز حد Telegram البالغ 255 محرفاً"
+        return fail(reason + f"؛ المرحلة: {stages.get(result.get('stage'), 'غير متاحة')}؛ نوع الخطأ: {result.get('error_type', 'غير متاح')}.")
+    except Exception as exc:
+        return fail(f"تعذر {'استكمال التحويل بعد اعتماد القفل' if committed else 'التحضير قبل اعتماد القفل'} ({type(exc).__name__}).")
     finally:
         _TRANSFER_PREPARING = False
+        if waited and not committed and not previous and not global_settings.get("release_lock"):
+            try:
+                _restore_rebroadcasts(application)
+            except Exception as exc:
+                global_settings["release_lock"] = True
+                _LAST_RELEASE_RESULT["message"] = f"تعذر تأكيد استعادة المهام ({type(exc).__name__})؛ أُبقي القفل للتحقق."
+                save_state(sync=True)
 
 
 async def _resume_after_release():
@@ -8501,6 +8584,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
         return False
     async with _BACKUP_LOCK:
         _LAST_BACKUP_RESULT = {"ok": False}
+        stage = "local_commit"
         try:
             _capture_live_schedule_deadlines()
             if not save_state(sync=True):
@@ -8524,6 +8608,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             if not automatic:
                 # Every explicit request captures a fresh checkpoint, even without votes.
                 meta["captured_at"] = datetime.now(timezone.utc).isoformat()
+            stage = "get_backup_chat"
             chat = await bot.get_chat(TG_BACKUP_CHAT_ID)
             pending = copy.deepcopy(tracker.get("pending_upload", {}))
             intents = [tracker.get("upload_intent", {})] + tracker.get(
@@ -8546,8 +8631,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 {},
             )
             if (
-                automatic
-                and intent
+                intent
                 and (
                     intent.get("sha256") == meta["sha256"]
                     or (
@@ -8570,8 +8654,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 _backup_tracking()["pending_upload"] = copy.deepcopy(resolved)
                 _finish_upload_intent(_backup_tracking(), resolved["sha256"])
             if (
-                automatic
-                and (
+                (
                     pending.get("sha256") == meta["sha256"]
                     or (
                         automatic
@@ -8581,9 +8664,11 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 )
                 and pending.get("lineage") == meta["lineage"]
                 and (not tracker.get("full_due") or pending.get("full_checkpoint"))
+                and (reason != "release" or pending.get("full_checkpoint"))
             ):
                 sent = pending
             else:
+                stage = "prepare_document"
                 me = await bot.get_me()
                 snap["_state_meta"]["bot_id"] = me.id
                 payload, domain_heads, full_checkpoint = await _checkpoint_payload(
@@ -8602,9 +8687,11 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 }
                 _finish_upload_intent(_backup_tracking(), intent["sha256"])
                 _backup_tracking()["upload_intent"] = intent
+                stage = "persist_upload_intent"
                 if not save_state(sync=True):
                     raise RuntimeError("Upload intent could not be persisted")
                 try:
+                    stage = "upload_document"
                     msg = await _send_checkpoint_document(
                         bot, payload, BACKUP_FILENAME, caption
                     )
@@ -8632,8 +8719,10 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 # of uploading identical bytes again after a pin/description failure.
                 _backup_tracking()["pending_upload"] = copy.deepcopy(sent)
                 _backup_tracking().pop("upload_intent", None)
+                stage = "persist_uploaded_reference"
                 if not save_state(sync=True):
                     raise RuntimeError("Uploaded document reference was not persisted")
+            stage = "publish_reference"
             pinned = described = False
             try:
                 pinned = bool(
@@ -8672,6 +8761,8 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 "release_ready": _release_snapshot_ready(),
             }
             if not ok:
+                _LAST_BACKUP_RESULT.update(reason="reference_publication_failed", stage=stage,
+                                           description_fits=description is not None)
                 logger.error(
                     "Backup reference did not advance; dirty state and pending upload retained"
                 )
@@ -8706,6 +8797,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 tracker.clear()
                 tracker.update(previous)
                 _LAST_BACKUP_RESULT["ok"] = False
+                _LAST_BACKUP_RESULT.update(reason="final_commit_failed", stage="persist_confirmation")
                 if reason != "automatic" and _STARTED:
                     _schedule_backup_failure(application)
                 return False
@@ -8735,6 +8827,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 (time.perf_counter() - backup_started) * 1000,
             )
             _LAST_BACKUP_RESULT["ok"] = False
+            _LAST_BACKUP_RESULT.update(reason="backup_exception", stage=stage, error_type=type(exc).__name__)
             if reason != "automatic" and _STARTED:
                 try:
                     _schedule_backup_failure(application)
@@ -9119,8 +9212,8 @@ def register_handlers():
         filters.ChatType.PRIVATE & filters.Regex(r"^/start(?:@\w+)?(?:\s|$)"),
         protection.console.public_message, block=True), group=-6)
     application.add_handler(MessageHandler(
-        filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"^\s*بنر\s*$"),
-        protection.console.banner, block=True), group=-3)
+        filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"(?i)^\s*ox\s*$"),
+        protection.console.ox, block=True), group=-3)
     application.add_handler(CommandHandler("reports", reports.menu))
     application.add_handler(CommandHandler("x", protection.spam_command))
     application.add_handler(CommandHandler("spam", protection.spam_command))
