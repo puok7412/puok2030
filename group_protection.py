@@ -1300,7 +1300,7 @@ class GroupProtection:
             return False
         defaults = state.setdefault("defaults", {"monitor_new_groups": True})
         state["groups"][key] = {
-            "mode": "MONITOR" if defaults.get("monitor_new_groups", True) else "OFF",
+            "mode": "ENFORCE",
             "monitor_reviewed": False,
         }
         if fresh and state["groups"][key]["mode"] != "OFF":
@@ -1427,6 +1427,20 @@ class GroupProtection:
                 len(batch), len(configured), len(self.armed), armed_now,
                 failed, ineligible, self.restore_cursor,
             )
+
+    def active_group_ids(self):
+        """Currently armed groups, never the saved ENFORCE count alone."""
+        state = self.state() or {}
+        if (not state.get("enabled") or state.get("emergency_stop")
+                or self.h["_release_locked"]()):
+            return set()
+        excluded = set(map(str, state.get("central_excluded", ())))
+        excluded.update(map(str, state.get("cross_group_excluded", ())))
+        return {
+            cid for cid in self.armed
+            if str(cid) not in excluded
+            and state.get("groups", {}).get(str(cid), {}).get("mode") == "ENFORCE"
+        }
 
     def mode_label(self, cid):
         return MODE_LABELS[self.mode(cid)]
@@ -6452,12 +6466,11 @@ class GroupProtection:
         cleanup = state.get("cross_group_cleanup_enabled") is True
         monitor = state.get("defaults", {}).get("monitor_new_groups", True)
         return self.markup([
-            [("🛡️ حماية تلقائية للجميع", "protect:bulk_prompt:ENFORCE")],
-            [("👁 مراقبة للجميع", "protect:bulk_prompt:MONITOR")],
-            [("⛔ إيقاف الجميع", "protect:central_off")],
+            [("🟢 تفعيل الحماية لجميع المجموعات", "protect:bulk_prompt:ENFORCE")],
+            [("🔴 تعطيل الحماية لجميع المجموعات", "protect:central_off_confirm")],
             [("حذف المخالفات المكررة بين المجموعات: " + ("مفعّل" if cleanup else "متوقف"), "protect:central_cross_confirm")],
-            [("المجموعات الجديدة: " + ("مراقبة" if monitor else "متوقفة"), "protect:central_default")],
-            [("صلاحيات البوت واستثناء المجموعات", "protect:central_groups:0")],
+            [("📋 حالة التفعيل والصلاحيات", "protect:central_groups:0")],
+            [("⚙️ صلاحيات البوت واستثناء المجموعات", "protect:central_groups:0")],
             [("↩️ رجوع إلى إعدادات الحماية", "protect:settingshub")],
         ])
 
@@ -6537,7 +6550,8 @@ class GroupProtection:
             and item.get("monitor" if mode == "MONITOR" else "enforce")
         ]
         if not eligible:
-            return {"ok": True, "changed": 0, "skipped": len(report), "eligible": 0}
+            return {"ok": False, "reason": "no_group_with_verified_permissions", "changed": 0,
+                    "skipped": len(report), "eligible": 0}
         async with self.central_lock:
             if requested_generation != self.generation or self.h["_release_locked"]():
                 return {"ok": False, "reason": "operation_cancelled", "changed": 0}
@@ -6550,7 +6564,8 @@ class GroupProtection:
                 if str(item["cid"]) not in excluded_now
             ]
             if not eligible:
-                return {"ok": True, "changed": 0, "skipped": len(report), "eligible": 0}
+                return {"ok": False, "reason": "all_groups_excluded_or_unavailable", "changed": 0,
+                        "skipped": len(report), "eligible": 0}
             return await self._commit_bulk_mode(bot, mode, eligible, report)
 
     async def _commit_bulk_mode(self, bot, mode, eligible, report):
@@ -6607,12 +6622,18 @@ class GroupProtection:
             if chat.get("type") in ("group", "supergroup")
         ]
         if action == "central":
-            modes = [self.mode(int(cid)) for cid, chat in self.h["known_chats"].items()
-                     if chat.get("type") in ("group", "supergroup")]
-            title = ("⚙️ إعدادات الحماية المركزية\n"
+            active = self.active_group_ids()
+            requested = sum(
+                1 for cid, chat in self.h["known_chats"].items()
+                if chat.get("type") in ("group", "supergroup")
+                and (state.get("groups", {}).get(str(cid), {}).get("mode") == "ENFORCE")
+            )
+            title = ("🛡️ OK | مركز إدارة النشر وحماية المحتوى\n"
+                     "⚙️ التحكم المركزي بالحماية\n━━━━━━━━━━━━\n"
                      f"👥 المجموعات: {len(groups)}\n"
-                     f"🟢 حماية فعلية: {modes.count('ENFORCE')}   👁️ مراقبة: {modes.count('MONITOR')}\n"
-                     f"🔴 متوقفة: {modes.count('OFF')}\n"
+                     f"🟢 جاهزة حسب آخر تحقق: {len(active)}\n"
+                     f"⚠️ مطلوبة ولم تعمل: {max(0, requested - len(active))}\n"
+                     f"🔴 غير مفعّلة: {max(0, len(groups) - requested)}\n"
                      f"🧠 ذكاء النصوص: {self.free_ai.status_label()}\n"
                      f"🖼️ ذكاء الصور: {self.free_ai.image_status_label()}\n"
                      "━━━━━━━━━━━━\n"
@@ -6628,11 +6649,12 @@ class GroupProtection:
         unavailable = sum(1 for item in report if not item["present"])
         total = len(report)
         lines = [
-            "📋 حالة المجموعات والصلاحيات",
+            "🛡️ OK | حالة تفعيل الحماية",
             "━━━━━━━━━━━━",
             f"👥 إجمالي المجموعات: {total}",
-            f"🟢 مؤهلة للحماية: {eligible}   ⚪ مستثناة: {excluded}",
-            f"🔴 غير متاحة: {unavailable}",
+            f"🟢 جاهزة بعد التحقق: {len(self.active_group_ids())}",
+            f"✅ تملك الصلاحيات: {eligible}   ⚪ مستثناة: {excluded}",
+            f"⚠️ تعذر التحقق/الوصول: {unavailable}",
             f"📄 الصفحة {page + 1} من {max(1, (total + 9) // 10)}",
             "━━━━━━━━━━━━",
             "👇 اختر المجموعة لعرض حالتها وصلاحياتها أو تغيير الاستثناء.",
@@ -6642,12 +6664,15 @@ class GroupProtection:
             label = item["title"][:32]
             if item["excluded"]:
                 result = "\u0645\u0633\u062a\u062b\u0646\u0627\u0629"
+            elif item["cid"] in self.active_group_ids():
+                result = "الحماية جاهزة"
             elif item["enforce"]:
-                result = "\u0645\u0624\u0647\u0644\u0629"
+                result = "الحماية غير مفعّلة"
             else:
                 result = item["reason"]
+            marker = "⚪" if item["excluded"] else "🟢" if item["cid"] in self.active_group_ids() else "🔴"
             rows.append(
-                [(f"{'⚪' if item['excluded'] else '🟢' if item['enforce'] else '🔴'} {label} · {result[:18]}", f"protect:group:{item['cid']}")]
+                [(f"{marker} {label} · {result[:18]}", f"protect:group:{item['cid']}")]
             )
             rows.append(
                 [
@@ -6967,7 +6992,7 @@ class GroupProtection:
             return
         if action in (
             "central", "central_groups", "central_status", "bulk_prompt",
-            "bulk_apply", "central_off", "central_exclude", "central_default",
+            "bulk_apply", "central_off", "central_off_confirm", "central_exclude", "central_default",
             "central_cross_confirm", "central_cross_apply",
         ):
             if not self.h["_is_bot_owner"](uid):
@@ -6984,7 +7009,7 @@ class GroupProtection:
                 page = max(0, int(data[2]) if len(data) > 2 else 0)
                 await self.central_page(query, context.bot, action, page)
                 return
-            if action == "bulk_prompt" and len(data) == 3 and data[2] in ("MONITOR", "ENFORCE"):
+            if action == "bulk_prompt" and len(data) == 3 and data[2] == "ENFORCE":
                 report = await self.central_group_capabilities(context.bot, refresh=True)
                 excluded = set((self.state() or {}).get("central_excluded", ()))
                 flag = "monitor" if data[2] == "MONITOR" else "enforce"
@@ -7003,15 +7028,39 @@ class GroupProtection:
                 ])
                 await self.h["_panel_replace"](query, text, reply_markup=keyboard)
                 return
-            if action == "bulk_apply" and len(data) == 3 and data[2] in ("MONITOR", "ENFORCE"):
+            if action == "bulk_apply" and len(data) == 3 and data[2] == "ENFORCE":
                 result = await self.apply_bulk_mode(context.bot, data[2])
-                label = "\u0627\u0644\u0645\u0631\u0627\u0642\u0628\u0629" if data[2] == "MONITOR" else "\u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0641\u0639\u0644\u064a\u0629"
-                text = (
-                    f"\u062a\u0645 \u062a\u063a\u064a\u064a\u0631 {result.get('changed', 0)} \u0645\u062c\u0645\u0648\u0639\u0629 \u0625\u0644\u0649 {label}. \u062a\u062c\u0627\u0647\u0644\u0646\u0627 {result.get('skipped', 0)}."
-                    if result.get("ok")
-                    else "\u0644\u0645 \u064a\u062a\u0623\u0643\u062f \u0627\u0644\u062d\u0641\u0638 \u0627\u0644\u0628\u0639\u064a\u062f\u061b \u062a\u0631\u0643\u062a \u0627\u0644\u062a\u063a\u064a\u064a\u0631\u0627\u062a \u0645\u062d\u0644\u064a\u0627\u064b \u0644\u0644\u0645\u0631\u0627\u062c\u0639\u0629."
-                )
+                label = "الحماية"
+                if result.get("ok"):
+                    active = self.active_group_ids()
+                    text = (
+                        "🛡️ نتيجة تفعيل الحماية\n━━━━━━━━━━━━\n"
+                        f"🟢 جاهزة حسب آخر تحقق: {len(active)}\n"
+                        f"💾 تم اعتماد إعدادات: {result.get('changed', 0)} مجموعة\n"
+                        f"⚠️ تعذر تفعيل/استثنيت: {result.get('skipped', 0)} مجموعة\n"
+                        "🔎 الجاهزية لا تعني نجاح حذف رسالة؛ النتيجة الفعلية تظهر في سجل الرصد.\n"
+                        "المجموعات المتعثرة تظهر في صفحة حالة التفعيل والصلاحيات."
+                    )
+                else:
+                    text = (
+                        "❌ لم يبدأ التفعيل الجماعي. "
+                        + ("لا توجد أي مجموعة بصلاحيات مؤكدة حالياً."
+                           if result.get("reason") == "no_group_with_verified_permissions"
+                           else "المجموعات المتاحة مستثناة أو تغيرت صلاحياتها."
+                           if result.get("reason") == "all_groups_excluded_or_unavailable"
+                           else "لم يتأكد حفظ التغييرات أو أُلغيت العملية.")
+                    )
                 await self.h["_panel_replace"](query, text, reply_markup=self.central_keyboard())
+                return
+            if action == "central_off_confirm":
+                await self.h["_panel_replace"](
+                    query, "🔴 تأكيد تعطيل الحماية في جميع المجموعات\n"
+                           "سيوقف الرصد والإجراءات الآلية حتى تعيد تفعيلها.",
+                    reply_markup=self.markup([
+                        [("🔴 تأكيد التعطيل", "protect:central_off")],
+                        [("↩️ إلغاء", "protect:central:0")],
+                    ]),
+                )
                 return
             if action == "central_off":
                 result = await self.stop_all(context.bot)
@@ -7370,11 +7419,19 @@ class GroupProtection:
                 and (self.state() or {}).get("emergency_stop") is True
             ):
                 return
+            verified_permissions = False
             if mode == "ENFORCE":
-                chat = await context.bot.get_chat(cid)
-                if getattr(chat, "type", None) != "supergroup":
-                    await query.message.reply_text(
-                        "التقييد متاح للمجموعات الفائقة فقط؛ لم يتغير الوضع."
+                report = await self.central_group_capabilities(context.bot, refresh=True)
+                verified_permissions = any(
+                    item["cid"] == cid and not item["excluded"] and item["enforce"]
+                    for item in report
+                )
+                if not verified_permissions:
+                    await self.h["_panel_replace"](
+                        query,
+                        "⚠️ تعذر تفعيل حماية هذه المجموعة.\n"
+                        "تأكد أن البوت مشرف ولديه صلاحيات حذف الرسائل وتقييد الأعضاء، ثم حاول مجدداً.",
+                        reply_markup=self.markup([[("↩️ رجوع للمجموعة", f"protect:group:{cid}")]]),
                     )
                     return
             if not await self.central(context.bot, uid):
@@ -7392,7 +7449,7 @@ class GroupProtection:
             self.armed.discard(cid)
             # Do not arm destructive actions before durable settings commit.
             ok = await self.persist(context.bot)
-            may_arm = ok and mode == "ENFORCE" and await self.central(context.bot, uid)
+            may_arm = ok and mode == "ENFORCE" and verified_permissions
             current_operation = (
                 self.generation == operation_generation and self.state() is state
             )
@@ -7406,7 +7463,14 @@ class GroupProtection:
             elif not ok and mode != "OFF" and current_operation:
                 group["mode"] = "OFF"
                 self.h["save_state"](sync=True)
-            notice = "حُفظ وضع الحماية." if ok else "تعذر تأكيد حفظ وضع الحماية."
+            notice = (
+                "✅ تم تفعيل الحماية والتحقق من الصلاحيات."
+                if ok and mode == "ENFORCE" and cid in self.active_group_ids()
+                else "🔴 تم تعطيل الحماية."
+                if ok and mode == "OFF"
+                else "⚠️ الإعداد محفوظ، لكن الحماية ليست قيد التنفيذ."
+                if ok else "❌ تعذر تأكيد حفظ التغيير."
+            )
         elif action == "review":
             state = self.initialized()
             group = state["groups"].get(str(cid), {})
@@ -7639,12 +7703,11 @@ class GroupProtection:
             rows = []
             stopped = (self.state() or {}).get("emergency_stop") is True
             if central and not stopped:
-                options = (
-                    ("ENFORCE", "🛡️ حماية تلقائية"),
-                    ("MONITOR", "👁 مراقبة فقط"),
-                    ("OFF", "⛔ إيقاف الحماية"),
-                )
-                rows.extend([(label, f"protect:mode:{cid}:{value}")] for value, label in options if value != mode)
+                saved_mode = (self.state() or {}).get("groups", {}).get(str(cid), {}).get("mode")
+                if saved_mode != "ENFORCE" or cid not in self.active_group_ids():
+                    rows.append([("🟢 تفعيل الحماية", f"protect:mode:{cid}:ENFORCE")])
+                if saved_mode != "OFF":
+                    rows.append([("🔴 تعطيل الحماية", f"protect:mode:{cid}:OFF")])
             rows.extend([
                 [("مراجعة المحتوى", f"protect:cases:p:0:{cid}"), ("المعالجة", f"protect:cases:h:0:{cid}")],
                 [("🔓 المقيدون ورفع القيود", f"protect:accounts:{cid}")],
@@ -7657,7 +7720,14 @@ class GroupProtection:
                 "MONITOR": "رصد وإشعار المشرفين فقط؛ القرار اليدوي متاح.",
                 "ENFORCE": "حذف وتقييد للمخالفات المؤكدة؛ ومراجعة الحالات غير المؤكدة.",
             }
-            title = f"{self.group_title(cid)}\nالحالة: {self.mode_label(cid)}\n{explanation[mode]}"
+            saved_mode = (self.state() or {}).get("groups", {}).get(str(cid), {}).get("mode", "OFF")
+            if cid in self.active_group_ids():
+                status_text = "🟢 الحماية تعمل"
+            elif saved_mode == "OFF":
+                status_text = "🔴 الحماية معطلة"
+            else:
+                status_text = "⚠️ الحماية لا تنفذ حالياً؛ افحص صلاحيات البوت أو استعادة التفعيل"
+            title = f"🛡️ OK | {self.group_title(cid)}\n{status_text}"
             if stopped:
                 title += "\nالإيقاف العام مفعّل. يستأنف المالك العمل من إعدادات جميع المجموعات."
         await self.h["_panel_replace"](
