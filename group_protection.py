@@ -5891,6 +5891,26 @@ class GroupProtection:
             rows += [[("المخالفات المعالجة", "protect:cases:h:0:0")], [("تقارير الحماية", "protect:reporthub")]]
         return self.markup(rows)
 
+    async def executable_review_cases(self, bot, uid, scope=0):
+        candidates = []
+        for row in self.records.summaries():
+            if not row[6] or (scope and row[1] != scope):
+                continue
+            item = await self.records.incident(bot, row[0], activate=False)
+            if not item or not incident_pending(item) or item.get("corrected_decision") or item.get("context_resolved_by"):
+                continue
+            cid = item["chat_id"]
+            if self.mode(cid) == "OFF" or not self.incident_sample(item):
+                continue
+            saved = item.get("decision") == "violation"
+            if not saved and (item.get("decision") or item.get("review_level") != "confirmed"):
+                continue
+            if item.get("status") in ("protected_account_no_action", "safe_no_action"):
+                continue
+            if await self.authorized(bot, uid, cid, group_only=True, capability="execute" if saved else "decide"):
+                candidates.append((item["id"], item["proof"], saved))
+        return candidates
+
     async def cases_page(self, query, bot, uid, bucket, page, scope=0, notice=""):
         decide_scope = await self.pending_scope(bot, uid, "decide") if bucket == "p" else set()
         execute_scope = await self.pending_scope(bot, uid, "execute") if bucket in ("p", "r") else set()
@@ -5920,6 +5940,10 @@ class GroupProtection:
             if item.get("corrected_decision") == "safe":
                 label = "تحقق من رفع القيد" if incident_pending(item) else "صُححت إلى سليمة"
             rows.append([(f"{self.group_title(item['chat_id'])[:25]} · {label}", f"protect:case:{iid}:{bucket}:{page}:{scope}")])
+        if bucket in ("p", "r"):
+            eligible = await self.executable_review_cases(bot, uid, scope)
+            if eligible:
+                rows.insert(0, [(f"اعتماد واستكمال المؤكدة ({len(eligible)})", f"protect:casebatch:{bucket}:{scope}")])
         nav = []
         if page:
             nav.append(("السابق", f"protect:cases:{bucket}:{page-1}:{scope}"))
@@ -5948,6 +5972,11 @@ class GroupProtection:
         if can_act and self.mode(item["chat_id"]) != "OFF":
             if not item.get("decision"):
                 rows.append([("محتوى مخالف", f"protect:ca:{iid}:v:{token}"), ("محتوى سليم", f"protect:ca:{iid}:s:{token}")])
+        if incident_pending(item) and self.mode(item["chat_id"]) != "OFF" and await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
+            if item.get("corrected_decision") == "safe":
+                rows.append([("رفع القيد", f"protect:ca:{iid}:u:{token}")])
+            elif item.get("decision") == "violation":
+                rows.append([("استكمال المعالجة", f"protect:ca:{iid}:r:{token}")])
         if incident_pending(item) and item.get("corrected_decision") == "safe":
             text += "\nالرسالة سليمة؛ تحقق من القيود المتبقية وقرارات المجموعة قبل رفعها."
         rows.append([("رجوع إلى نفس الصفحة", f"protect:cases:{bucket}:{page}:{scope}")])
@@ -5975,6 +6004,9 @@ class GroupProtection:
                                       "تأكد رفع القيد." if ok else "لم يتأكد رفع القيد؛ راجع صلاحيات المجموعة.")
                 return
             if op == "r":
+                if item.get("decision") == "violation" and incident_pending(item) and not item.get("corrected_decision"):
+                    await self.decide(bot, item, "violation", uid, retry_partial=True)
+                    self.queue_review_refresh(bot, item)
                 await self.case_page(query, bot, uid, iid, origin["bucket"], origin["page"], origin["scope"])
                 return
             if op not in ("v", "s"):
@@ -6396,6 +6428,33 @@ class GroupProtection:
         if action == "export":
             await self.console.export(query, context.bot, uid)
             return
+        if action in ("casebatch", "casebatch_apply"):
+            bucket, scope = data[2], int(data[3])
+            if bucket not in ("p", "r"):
+                return
+            key = ("casebatch", uid, bucket, scope)
+            if action == "casebatch":
+                candidates = await self.executable_review_cases(context.bot, uid, scope)
+                if not candidates:
+                    return await self.cases_page(query, context.bot, uid, bucket, 0, scope)
+                self.pending[key] = {"items": candidates, "expires": time.monotonic()+300}
+                return await self.h["_panel_replace"](query, f"تأكيد اعتماد واستكمال {len(candidates)} حالة مؤكدة فقط؟", reply_markup=self.markup([[ ("تأكيد التنفيذ", f"protect:casebatch_apply:{bucket}:{scope}") ], [("رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
+            snapshot = self.pending.pop(key, {})
+            if snapshot.get("expires", 0) < time.monotonic():
+                return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "انتهت مهلة التأكيد.")
+            current = set(await self.executable_review_cases(context.bot, uid, scope))
+            completed = 0
+            for iid, proof, saved in snapshot["items"]:
+                if (iid, proof, saved) not in current or self.h["_release_locked"]():
+                    continue
+                item = await self.records.incident(context.bot, iid)
+                if not item or item.get("proof") != proof or not incident_pending(item) or item.get("corrected_decision"):
+                    continue
+                self.remember_actor(query.from_user, item["chat_id"])
+                await self.decide(context.bot, item, "violation", uid, retry_partial=saved)
+                self.queue_review_refresh(context.bot, item)
+                completed += int(not incident_pending(item))
+            return await self.cases_page(query, context.bot, uid, bucket, 0, scope, f"اكتملت معالجة {completed} من {len(snapshot['items'])} حالة. الباقي لم يتأكد تنفيذه.")
         if action == "batch" or (action in ("knowledge", "rules") and len(data)>2 and data[2] == "approve_all"):
             await self.h["_panel_replace"](query, "مراجعة المحتوى تتم لكل حالة مرة واحدة من قائمة المراجعات.",
                                           reply_markup=await self.navigation(context.bot, uid))

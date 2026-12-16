@@ -603,7 +603,7 @@ class ProtectionConsole:
         grant = self.h.get("_user_has_active_grant")
         return bool(grant and grant(uid)) or await self.is_group_manager(bot, uid)
 
-    async def open(self, update, context):
+    async def open(self, update, context, *, fresh=False):
         if (self.h["_release_locked"]() or not update.effective_user
                 or update.effective_chat.type != "private"):
             return
@@ -622,6 +622,18 @@ class ProtectionConsole:
                         candidate = message
                     if candidate is not None:
                         await self.recover_panel(context.bot, uid, candidate)
+                if fresh and record.get("retry_at", 0) <= time.time() and not record.get("delivery_blocked"):
+                    old_mid = record.get("message_id")
+                    if old_mid and await self.projection(context.bot, uid):
+                        try:
+                            await context.bot.delete_message(chat_id=uid, message_id=old_mid)
+                        except Exception as exc:
+                            if not self.missing_message(exc) and "message to delete not found" not in str(exc).lower():
+                                self.h["logger"].warning("security_panel_old_cleanup type=%s", type(exc).__name__)
+                        for key in ("message_id", "fingerprint", "pin_confirmed", "pin_attempted", "pin_retry_at", "send_uncertain"):
+                            record.pop(key, None)
+                        if not await self.save_panel(context.bot, uid):
+                            return False
                 return await self.update_panel(context.bot, uid, explicit=True)
             except Exception as exc:
                 self.h["logger"].warning("security_panel_open uid=%s type=%s", uid, type(exc).__name__)
@@ -655,15 +667,18 @@ class ProtectionConsole:
             or getattr(sess, "poll_edit_pending", False)))
         if content_input:
             return False
-        success = await self.open(update, context)
+        success = await self.open(update, context, fresh=True)
         record = self.panels().get(str(uid), {})
         if record.get("rate_limit_until", 0) > time.time():
             self.panel_status(uid, "access_notice_waits_for_telegram_rate_limit")
             from telegram.ext import ApplicationHandlerStop
             raise ApplicationHandlerStop
         if success and record.get("message_id"):
-            text = OK_IDENTITY + "\nتم تحديث لوحة الرصد والحماية. اضغط على الرسالة المقتبسة للوصول إليها."
-            kwargs = {"reply_to_message_id": record["message_id"]}
+            if record.get("pin_confirmed"):
+                from telegram.ext import ApplicationHandlerStop
+                raise ApplicationHandlerStop
+            text = OK_IDENTITY + "\nتم عرض اللوحة الجديدة، لكن لم يتأكد تثبيتها."
+            kwargs = {}
         else:
             kwargs = {}
             if record.get("send_uncertain") and not record.get("message_id"):
