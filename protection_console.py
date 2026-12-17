@@ -254,17 +254,11 @@ class ProtectionConsole:
         return data
 
     def caption(self, data):
-        value = f"🛡️ <b>لوحة الرصد والحماية | OK SECURITY CENTER</b>  🔵 رصد {data['detected']:,}  🟢 عولج {data['processed']:,}"
-        if data.get("public"):
-            value += f"  🛡️ مجموعات تحت الحماية {data['network_groups']:,}"
-        else:
-            value += f"  🌐 مجموعات النطاق {len(data.get('groups', [])):,}"
-        if "pending" in data:
-            value += f"  🟠 تدخل {data['pending']:,}" if data["pending"] else "  ✅ لا تدخل مطلوب"
+        value = "🛡️ <b>OK | لوحة الرصد والحماية</b>"
         if "recent24" in data:
-            value += f"\nآخر 24 ساعة (نشاط المخالفات): {data['recent24']:,}"
-        if data.get("delegate_name"):
-            value += "\n🟢 " + html.escape(data["delegate_name"]) + " | " + html.escape(data["delegate_role"]) + " — التفويض نشط"
+            value += f"\n📊 آخر 24 ساعة | {data['recent24']:,} حالة رصد"
+        if "pending" in data:
+            value += f"\n🟠 تتطلب تدخلاً: {data['pending']:,}" if data["pending"] else "\n✅ لا تدخل إداري مطلوب"
         return value
 
     async def buttons(self, bot, uid, data):
@@ -959,11 +953,40 @@ class ProtectionConsole:
                 await query.message.reply_text("OK | تعذر تأكيد الحفظ. بقيت اختياراتك جاهزة لإعادة الحفظ دون إعادة تحديدها.")
                 return
             drafts.pop(key, None)
-            if action == "save":
-                try:
-                    await bot.send_message(chat_id=target, text="🛡️ OK | مركز إدارة الصلاحيات\n" + ("تم سحب صلاحيات الحماية والدعم." if not grant.get("active") else "تم تحديث صلاحياتك الإدارية. أرسل Ox لفتح لوحة الحماية، أو /cc للدعم التقني."))
-                except Exception as exc:
-                    self.h["logger"].warning("delegate_notice_failed type=%s", type(exc).__name__)
+            name = self.p.actor_name(target)
+            try:
+                chat = await bot.get_chat(target)
+                name = getattr(chat, "full_name", None) or getattr(chat, "first_name", None) or name
+            except Exception:
+                pass
+            live_scope = await self.allowed(bot, target, "live")
+            support = self.h.get("_support_allowed", lambda _: False)(target)
+            lines = []
+            for cap, label in CAPABILITIES.items():
+                scope = await self.allowed(bot, target, cap)
+                if scope:
+                    lines.append(f"✓ {label} ({len(scope)} مجموعة)")
+            if support:
+                lines.append("✓ إدارة طلبات الدعم التقني والاعتراض")
+            enabled = bool(lines)
+            rows = []
+            if live_scope:
+                rows.append([("🛡️ فتح لوحة الرصد والحماية", "protect:live:invite")])
+            if support:
+                rows.append([("📨 مركز الدعم التقني", "oks:staff")])
+            title = "تم اعتماد صلاحياتك الإدارية" if enabled else "تم سحب صلاحياتك الإدارية"
+            body = (f"🛡️ OK | {title}\n━━━━━━━━━━━━\nأهلاً بك، {name} 🌷\n\n"
+                    + ("يسعدنا انضمامك إلى فريق الإدارة.\nالصلاحيات المعتمدة:\n" + "\n".join(lines) if enabled else "تم تحديث نطاق تفويضك ولم تعد لديك صلاحيات إدارية في هذا المركز.")
+                    + "\n\nإدارة النشر وحماية المحتوى | OK")
+            delivered = False
+            try:
+                await bot.send_message(chat_id=target, text=body, reply_markup=self.p.markup(rows) if rows else None)
+                delivered = True
+            except Exception as exc:
+                self.h["logger"].warning("delegate_notice_failed type=%s", type(exc).__name__)
+            await bot.send_message(chat_id=uid, text=("🛡️ OK | تأكيد التفويض الإداري\n━━━━━━━━━━━━\n"
+                + f"✅ {title.replace('صلاحياتك', 'الصلاحيات')}\nالمفوض: {name}\nالحفظ: مؤكد\n"
+                + ("إشعار المفوض: تم الإرسال" if delivered else "إشعار المفوض: تعذر الإرسال؛ اطلب منه فتح البوت.")))
             await self.remove_panel(bot, target, workspace=True)
             self.dirty = True
             if action != "revoke":

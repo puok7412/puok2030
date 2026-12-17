@@ -7124,6 +7124,11 @@ class GroupProtection:
                         await self.console.access_page(workspace, context.bot, uid)
                     else:
                         await answer("تعذر فتح مساحة الإدارة؛ حاول مجدداً.")
+            elif data[2] == "invite":
+                if not await self.console.allowed(context.bot, uid, "live"):
+                    await answer("لا تملك صلاحية عرض لوحة الحماية.")
+                    return
+                await self.console.open(update, context)
             elif data[2] == "open":
                 if query.message.message_id == panel.get("message_id") or panel.get("send_uncertain"):
                     await self.console.open(update, context)
