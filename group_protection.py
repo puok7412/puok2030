@@ -3699,6 +3699,8 @@ class GroupProtection:
         body = sample.get("analysis_text") or sample.get("text") or sample.get("ocr_text") or "وسائط؛ افتح الأصل لمراجعتها."
         body = re.sub(r"https?://[^\s<>]+", "[رابط في الأصل]", body).replace("@", "＠")
         lines = [html.escape(self.outcome(item, moderator_view=True))]
+        if not self.review_complete(item):
+            lines.insert(0, "<b>🚨 OK | مخالفات تتطلب تدخلك</b>")
         if not item.get("decision") and not item.get("context_resolved_by"):
             lines += ["<b>مقتطف للمراجعة</b>",
                       "<blockquote>" + html.escape(body[:350]) + ("…" if len(body) > 350 else "") + "</blockquote>"]
@@ -4225,8 +4227,8 @@ class GroupProtection:
     @staticmethod
     def critical_notice(status, reason):
         if status == "review_only":
-            return reason in {"child_safety_local_review", "free_ai_minor_safety_review", "member_status_unavailable"}
-        return status in {"checkpoint_failed", "action_uncertain", "learning_checkpoint_failed_no_action", "decision_checkpoint_failed_no_action", "missing_bot_rights", "deleted_restriction_unavailable", "restricted_delete_unconfirmed"}
+            return True  # Unresolved review cases must reach authorized reviewers.
+        return status in {"checkpoint_failed", "action_uncertain", "learning_checkpoint_failed_no_action", "decision_checkpoint_failed_no_action", "missing_bot_rights", "deleted_restriction_unavailable", "restricted_delete_unconfirmed", "action_incomplete"}
 
     def event(self, cid, uid, mid, verdict, status, *, notify=True, persist=True):
         state = self.state()
@@ -4423,7 +4425,7 @@ class GroupProtection:
                     "creator",
                     "administrator",
                 ):
-                    if cid in await self.console.central_scope(context.bot, user.id):
+                    if await self.authorized(context.bot, user.id, cid, group_only=True):
                         humans[user.id] = user
                     self.remember_actor(user, cid)
             for uid in {int(value) for value in self.h.get("BOT_OWNER_IDS", ())} | {int(value) for value, grant in self.h["_admin_delegates"]().items() if str(value).isdigit() and grant.get("active")}:
@@ -5891,7 +5893,6 @@ class GroupProtection:
                 cid, uid, mid, verdict, incident["status"],
                 notify=not incident.get("actor_id") and incident["status"] not in (
                     "restricted_deleted", "deleted_existing_restriction",
-                    "deleted_restriction_unavailable",
                 ),
             )
             await self.persist(bot, wait_remote=False)
