@@ -1326,7 +1326,6 @@ class GroupProtection:
         if fresh and state["groups"][key]["mode"] != "OFF":
             state["enabled"] = True
             self.knowledge(create=True)
-        checkpoint_started = time.perf_counter()
         if not self.h["save_state"](sync=True):
             state["groups"].pop(key, None)
             if fresh:
@@ -2204,6 +2203,7 @@ class GroupProtection:
             return False
 
     async def persist(self, bot, *, wait_remote=True):
+        checkpoint_started = time.perf_counter()
         self.console.dirty = True
         self.records.request(bot)
         if not self.h["save_state"](sync=True):
@@ -4886,6 +4886,7 @@ class GroupProtection:
                            status=result.get("status", "unknown"),
                            frames=result.get("frames", 0),
                            ocr=bool(ocr), ocr_status=result.get("ocr_status", "unknown"),
+                           ocr_errors=",".join(result.get("ocr_errors", ())),
                            visual_hashes=len(enriched["visual_hashes"]))
                 if result.get("status") in ("analyzed", "partial"):
                     # Text/caption may already have closed this exact incident

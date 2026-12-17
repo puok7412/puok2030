@@ -20,7 +20,7 @@ MAX_PIXELS = 12_000_000
 MAX_FRAMES = 3
 MAX_ANIMATION_FRAMES = 300
 MAX_VIDEO_SECONDS = 180
-OCR_TIMEOUT_SECONDS = 4
+OCR_TIMEOUT_SECONDS = 8
 MODERATION_IMAGE_MAX_SIDE = 768
 MODERATION_IMAGE_MAX_BYTES = 512 * 1024
 _DCT_COS = tuple(tuple(math.cos((2*x+1)*u*math.pi/64) for x in range(32)) for u in range(8))
@@ -145,9 +145,10 @@ def _ocr(image: Any, *, diagnostics=None) -> str:
         if diagnostics is not None:
             diagnostics["status"] = "text" if text.strip() else "no_text"
         return text
-    except Exception:
+    except Exception as exc:
         if diagnostics is not None:
-            diagnostics["status"] = "error"
+            diagnostics["status"] = "timeout" if "timeout" in str(exc).lower() else "error"
+            diagnostics["error_type"] = type(exc).__name__
         return ""
 
 
@@ -252,7 +253,7 @@ def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "", *, incl
         if not frames:
             result["status"] = "decoder_unavailable_or_invalid"
             return result
-        hashes, texts, visual_inputs, ocr_statuses = [], [], [], []
+        hashes, texts, visual_inputs, ocr_statuses, ocr_errors = [], [], [], [], []
         for frame in frames[:MAX_FRAMES]:
             try:
                 hashes.append(_dct_phash(frame))
@@ -261,6 +262,8 @@ def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "", *, incl
             diagnostic = {}
             text = _ocr(frame, diagnostics=diagnostic)
             ocr_statuses.append(diagnostic.get("status", "unknown"))
+            if diagnostic.get("error_type"):
+                ocr_errors.append(diagnostic["error_type"])
             if text.strip():
                 texts.append(text.strip())
             if include_visual:
@@ -275,7 +278,7 @@ def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "", *, incl
                     visual_inputs.append(encoded)
         ocr_complete = all(status in ("text", "no_text") for status in ocr_statuses)
         result.update(status="analyzed" if ocr_complete else "partial", ocr_text="\n".join(texts)[:8192],
-                      ocr_status=",".join(sorted(set(ocr_statuses))), ocr_complete=ocr_complete,
+                      ocr_status=",".join(sorted(set(ocr_statuses))), ocr_complete=ocr_complete, ocr_errors=sorted(set(ocr_errors)),
                       visual_hashes=hashes, frames=len(frames[:MAX_FRAMES]))
         if visual_inputs:
             result["moderation_images"] = visual_inputs
