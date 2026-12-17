@@ -477,6 +477,13 @@ def contextual_arabic_verdict(text, profile, enabled):
         offer = has("اللي يبغ", "الي يبغ", "من يبغ", "مين يبغ", "اللي يبي", "الي يبي", "متوفر")
         if medical and offer and has("تواصل معي", "تواصل معاي", "راسلني", "كلمني") and has("الخاص", "بالخاص"):
             return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
+        # A medical-document offer is a group-policy violation, not proof of
+        # forgery. Generic delivery/speed language is never sufficient.
+        document_offer = has("اصدار الاجازات المرضية", "اصدار اجازة مرضية", "خدمة اصدار", "طلب اجازة مرضية", "اطلب سكليف", "sick leave issuance", "issue sick leave")
+        medical = medical or has("sick leave", "medical leave certificate")
+        caution = bool(set(profile.get("signals", ())) & {"warning", "question"}) or bool(_REPORT_OR_EXPLANATION.search(cleaned))
+        if medical and document_offer and (phone or account or invite) and not caution:
+            return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
         if medical and service and (phone or account or invite):
             return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
         if medical and mixed_catalog and phone and invite:
@@ -6839,6 +6846,22 @@ class GroupProtection:
         return False
 
     async def callback(self, update, context):
+        query = update.callback_query
+        key = (query.from_user.id, query.message.chat_id, query.message.message_id, query.data)
+        inflight = self.__dict__.setdefault("_ui_inflight", set())
+        if key in inflight:
+            try:
+                await query.answer("OK | طلبك قيد التنفيذ")
+            except Exception:
+                pass
+            return
+        inflight.add(key)
+        try:
+            return await self._callback_once(update, context)
+        finally:
+            inflight.discard(key)
+
+    async def _callback_once(self, update, context):
         query = update.callback_query
         uid, data = query.from_user.id, query.data.split(":")
         async def answer(*args, **kwargs):

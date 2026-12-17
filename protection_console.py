@@ -560,6 +560,7 @@ class ProtectionConsole:
         if await self.projection(bot, uid, counts) != data:
             await self.remove_panel(bot, uid)
             return False
+        before = dict(record)
         if record.get("message_id"):
             await self.ensure_pin(bot, uid, record["message_id"])
         self.panel_checks[uid] = time.monotonic()
@@ -569,6 +570,8 @@ class ProtectionConsole:
         record.pop("delivery_failures", None)
         record.update(fingerprint=fingerprint, disabled=False,
                       audience="public" if data.get("public") else "central" if "pending" in data else "private")
+        if unchanged and record == before and not record.get("save_pending"):
+            return True
         return await self.save_panel(bot, uid)
 
     async def ensure_pin(self, bot, uid, mid):

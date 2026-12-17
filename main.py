@@ -233,7 +233,7 @@ _REMOTE_CHECKPOINT_REASON = contextvars.ContextVar(
     "remote_checkpoint_reason", default="automatic"
 )
 _BACKUP_RETRY_DELAYS = (300, 900, 2700)
-PROTECTION_CHECKPOINT_COALESCE_SECONDS = 60
+PROTECTION_CHECKPOINT_COALESCE_SECONDS = 180
 _KEYBOARD_EDIT_LOCK = asyncio.Lock()
 _KEYBOARD_RESYNC_LOCK = asyncio.Lock()
 _KEYBOARD_CONFIRMED = {}
@@ -8229,7 +8229,7 @@ def _request_remote_checkpoint():
         or int(tracker.get("attempts", 0)) > len(_BACKUP_RETRY_DELAYS)
     ):
         return
-    if _BACKUP_CHECK_JOB is not None and _BACKUP_CHECK_JOB.data.get("kind") == "change":
+    if _BACKUP_CHECK_JOB is not None and _BACKUP_CHECK_JOB.data.get("kind") in ("change", "protection"):
         return
     try:
         loop = asyncio.get_running_loop()
@@ -8321,7 +8321,7 @@ def _install_backup_check(app_or_ctx, *, next_daily=False):
         and tracker.get("retry_at") is None
         and int(tracker.get("attempts", 0)) <= len(_BACKUP_RETRY_DELAYS)
     ):
-        remote_at = tracker.setdefault("remote_at", now + 2)
+        remote_at = tracker.setdefault("remote_at", now + PROTECTION_CHECKPOINT_COALESCE_SECONDS)
         if remote_at < deadline:
             deadline, kind = remote_at, tracker.pop("remote_kind", "change")
     existing = list(jq.get_jobs_by_name("telegram_backup_check"))
@@ -8336,7 +8336,7 @@ def _install_backup_check(app_or_ctx, *, next_daily=False):
         job.schedule_removal()
     tracker["next_check_at"] = deadline
     tracker["next_check_kind"] = kind
-    if not save_state(sync=True):
+    if not save_state(sync=True, remote=False):
         raise RuntimeError("Backup check/retry deadline could not be persisted")
     _BACKUP_CHECK_JOB = jq.run_once(
         _backup_check_job,
