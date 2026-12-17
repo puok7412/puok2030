@@ -9479,7 +9479,7 @@ async def _support_screen(update, context, body, keyboard, *, photo=False):
             pass
     if photo:
         try:
-            with open('nook.jpg','rb') as f:
+            with open('ok_support.jpg','rb') as f:
                 await context.bot.send_photo(update.effective_chat.id, f, caption=text[:1000], reply_markup=keyboard)
             return
         except (OSError, TelegramError): pass
@@ -9522,7 +9522,12 @@ async def _support_callback(update, context):
     tr=lambda a,b:_support_tr(uid,a,b)
     action=q.data[4:]; parts=action.split(':'); op=parts[0]; key=parts[1] if len(parts)>1 else ''
     if op == 'close':
-        await q.edit_message_reply_markup(reply_markup=None)
+        context.user_data.pop('ok_support_draft', None)
+        context.user_data.pop('ok_support_candidates', None)
+        try:
+            await q.message.delete()
+        except TelegramError:
+            await q.edit_message_reply_markup(reply_markup=None)
         return
     context.user_data.pop('ok_support_draft',None)
     back=[(tr('↩ الرئيسية','↩ Home'),'home')]

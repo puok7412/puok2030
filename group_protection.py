@@ -1976,6 +1976,7 @@ class GroupProtection:
             generation == self.generation
             and not self.h["_release_locked"]()
             and not incident.get("cancelled")
+            and not self._r2_exempt(incident.get("user_id"))
             and self.mode(cid) != "OFF"
             and (self.mode(cid) == "ENFORCE" or incident.get("manual_authorized"))
             and self.context_sources_valid(cid, incident.get("user_id"), incident.get("context_evidence", ()), generation,
@@ -2606,13 +2607,16 @@ class GroupProtection:
             "cross_group": reason == "cross_group_multiactor_campaign_flood",
         }
 
+    def _r2_exempt(self, uid):
+        return self.h["_is_bot_owner"](uid) or self.h["_admin_delegates"]().get(str(uid), {}).get("active") is True
+
     async def _trusted_source_status(self, bot, cid, user, sender):
         """Return trusted / ordinary / unverifiable before content enters analysis."""
         if not user:
             # Anonymous-as-group messages can only be attributed to the group;
             # other sender chats do not provide a member identity to restrict.
             return True if sender and sender.id == cid else None
-        if self.h["_is_bot_owner"](user.id):
+        if self._r2_exempt(user.id):
             return True
         if getattr(user, "id", None) == getattr(bot, "id", None):
             return True
@@ -2625,7 +2629,7 @@ class GroupProtection:
         ):
             return True
         if getattr(member, "status", None) in ("creator", "administrator", "owner"):
-            return True
+            return False
         if getattr(member, "status", None) in ("member", "restricted"):
             return False
         return None
@@ -3298,7 +3302,7 @@ class GroupProtection:
             if decision == "violation" and not sample:
                 incident["status"] = "source_capture_required"
                 return False
-            if decision == "violation" and incident.get("user_id") and self.h["_is_bot_owner"](incident["user_id"]):
+            if decision == "violation" and incident.get("user_id") and self._r2_exempt(incident["user_id"]):
                 incident["status"] = "protected_account_no_action"
                 return False
             if decision == "violation" and incident.get("user_id") and actor:
@@ -3315,17 +3319,14 @@ class GroupProtection:
                         source="get_chat_member_target",
                         reason=incident["target_member_lookup_diagnostic"],
                     )
-                if self.h["_is_bot_owner"](incident["user_id"]) or (
-                    target
-                    and target.status in ("creator", "administrator", "owner")
-                ):
+                if self._r2_exempt(incident["user_id"]):
                     incident["status"] = "protected_account_no_action"
                     return False
                 if target and target.status not in (
                     "member",
                     "restricted",
                     "left",
-                    "kicked",
+                    "kicked", "creator", "administrator", "owner",
                 ):
                     incident["status"] = "protected_account_no_action"
                     return False
@@ -3847,6 +3848,8 @@ class GroupProtection:
                  "<b>السبب:</b> " + html.escape(decision_explanation(item.get("review_reason") or item.get("category"))),
                  "المحتوى: " + ("تمت إزالته" if results.get("delete") is True else "لم يتأكد الحذف"),
                  "الحساب: " + ("مقيّد" if results.get("restrict") is True else "لم يتأكد التقييد")]
+        if item.get("target_is_admin"):
+            lines.append("⚠️ المخالفة صادرة من حساب مشرف؛ إزالة الإشراف مسؤولية الإدارة.")
         if item.get("decision"):
             lines.append(html.escape(self.outcome(item, moderator_view=True)))
         if not self.review_complete(item):
@@ -5585,9 +5588,12 @@ class GroupProtection:
                         source="get_chat_member_target", reason=api_diagnostic(exc),
                         action="delete_allowed_restriction_skipped",
                     )
-            if member and member.status in ("creator", "administrator", "owner"):
+            if uid and self._r2_exempt(uid):
                 incident["status"] = "protected_account_no_action"
                 return
+            if member and member.status in ("creator", "administrator", "owner"):
+                incident["target_is_admin"] = True
+                restriction_reason = "telegram_admin_requires_manual_demotion"
 
             async def guard():
                 active = self.state()

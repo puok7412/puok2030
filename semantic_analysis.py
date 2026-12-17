@@ -391,6 +391,8 @@ def sexual_review_context(text, profile):
                          r"مقاطع\s+(?:اباحيه|جنسيه)|nudes?|nsfw|porn|erotic)(?!\w)", body)
     if explicit:
         return True
+    if re.search(r"(?:ممارسه|علاقه|لقاء)\s+(?:جنسيه|حميمه)|(?:جنس|سكسي|سكس)", body) and re.search(r"(?:راسلني|كلمني|خاص|للتواصل|تواصل|تلجرام|واتساب)", body):
+        return True
     person = re.search(r"(?<!\w)(?:بنت|بنات|حرمه|حريم|صبيه)(?!\w)", body)
     suggestive = re.search(r"(?<!\w)(?:دلع|جريئه|للكبار|سهره\s+خاصه|تعارف\s+خاص)(?!\w)", body)
     invitation = re.search(r"(?<!\w)(?:خاص|بالخاص|للخاص|راسلني|كلمني|للتواصل|dm me)(?!\w)", body)
@@ -454,8 +456,7 @@ def free_visual_overlay(flags, text, profile, reference_enabled):
             and not profile.get("protected")):
         # Treat the provider's own flagged classification as required evidence;
         # never turn a near-threshold numeric score into a punitive decision.
-        if flags["sexual"] >= .98:
-            return ("confirmed", "sexual", "free_ai_visual_explicit_high_confidence")
+        # Standalone visual scores are review evidence, not punishment.
         if flags["sexual"] >= .95:
             context = free_moderation_overlay(flags, text, profile, reference_enabled)
             if context and context[0] == "confirmed":

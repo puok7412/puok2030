@@ -21,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt
-COPY --chown=bot:bot main.py group_protection.py protection_console.py protection_records.py adaptive_protection.py media_analysis.py semantic_analysis.py poll_options.py telegram_state_files.py bot_reports.py nook.jpg ./
+COPY --chown=bot:bot main.py group_protection.py protection_console.py protection_records.py adaptive_protection.py media_analysis.py semantic_analysis.py poll_options.py telegram_state_files.py bot_reports.py nook.jpg ok_support.jpg ./
 RUN tesseract --list-langs | grep -qx ara \
     && tesseract --list-langs | grep -qx eng \
     && ffmpeg -version >/dev/null \
