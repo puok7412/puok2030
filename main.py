@@ -6609,7 +6609,7 @@ def _admin_navigation_markup(route, markup, uid):
 
 
 async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None):
-    """Edit the existing private admin panel rather than moving it in the chat."""
+    """Send navigation to the end of the private chat."""
     uid = getattr(getattr(query, "from_user", None), "id", None)
     current = (query.message.chat_id, query.message.message_id)
     active = _ACTIVE_ADMIN_UI.get(uid) if uid is not None else None
@@ -6629,15 +6629,6 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
         text = plain_brand + "\n━━━━━━━━━━━━\n" + text
     reply_markup = _admin_navigation_markup(getattr(query, "data", ""), reply_markup, uid)
     try:
-        if getattr(query, "data", "").startswith("protect:") and getattr(query, "edit_message_text", None):
-            try:
-                await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
-                if uid is not None:
-                    _ACTIVE_ADMIN_UI[uid] = current
-                return True
-            except Exception as exc:
-                if "message is not modified" in str(exc).lower():
-                    return True
         sent = await query.message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
     except Exception as exc:
         logger.warning("admin_panel_send_failed error=%s", type(exc).__name__)
@@ -9479,14 +9470,8 @@ async def _support_screen(update, context, body, keyboard, *, photo=False):
     q = update.callback_query
     if q:
         try:
-            if q.message.photo and len(text) > 1000:
-                await q.edit_message_reply_markup(reply_markup=None)
-                await context.bot.send_message(update.effective_chat.id, text[:3900], reply_markup=keyboard)
-                return
-            if q.message.photo: await q.edit_message_caption(caption=text, reply_markup=keyboard)
-            else: await q.edit_message_text(text[:3900], reply_markup=keyboard)
-            return
-        except BadRequest:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except TelegramError:
             pass
     if photo:
         try:

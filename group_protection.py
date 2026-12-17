@@ -6497,7 +6497,7 @@ class GroupProtection:
                                                    capability="execute" if saved else "decide"):
                         skipped += 1
                         reason = "permission_not_confirmed"
-                    elif item.get("context_resolved_by") or (not saved and item.get("review_level") not in ("confirmed", "suspect")) or item.get("decision") not in (None, "violation"):
+                    elif item.get("context_resolved_by") or (not saved and item.get("review_level") not in ("confirmed", "suspect") and not self.h["_is_bot_owner"](uid)) or item.get("decision") not in (None, "violation"):
                         skipped += 1
                         reason = "individual_review_required"
                     elif (item.get("source") or {}).get("generation") != self.generation or not self.sources.get(f"{item['chat_id']}:{item['message_id']}") or self.sources[f"{item['chat_id']}:{item['message_id']}"].get("proof") != proof:

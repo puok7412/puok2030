@@ -33,7 +33,7 @@ def fully_processed(item):
 def case_facts(item):
     from group_protection import incident_pending
     return (int(item.get("corrected_decision") != "safe" and item.get("decision") != "safe"),
-            int(fully_processed(item)), int(incident_pending(item)))
+            int(fully_processed(item) or ((item.get("administrative_closure") or {}).get("verdict") == "violation" and (item.get("administrative_closure") or {}).get("phase") == "committed" and (item.get("administrative_closure") or {}).get("remote_confirmed") is True)), int(incident_pending(item)))
 
 
 def case_stamp(item):
@@ -202,7 +202,7 @@ class ProtectionConsole:
         latest = {}
         for row in self.p.records.summaries():
             key = (row[1], row[3])
-            if key not in latest or row[2] > latest[key][2]:
+            if key not in latest or row[2] >= latest[key][2]:
                 latest[key] = row
         for row in latest.values():
             iid, cid, _, _, detected, processed, pending = row
@@ -701,7 +701,8 @@ class ProtectionConsole:
         panel = self.panels().setdefault(str(uid), {"disabled": True})
         if panel.get("delivery_blocked") or panel.get("retry_at", 0) > time.time():
             return None
-        mid = panel.get("workspace_id")
+        old_mid = panel.get("workspace_id")
+        mid = None
         async def create():
             nonlocal mid
             if panel.get("workspace_uncertain"):
@@ -718,6 +719,11 @@ class ProtectionConsole:
             return mid
         if not mid and not await create():
             return None
+        if old_mid and old_mid != mid:
+            try:
+                await bot.edit_message_reply_markup(chat_id=uid, message_id=old_mid, reply_markup=None)
+            except Exception:
+                pass
         async def edit(**kwargs):
             try:
                 return await self.panel_request(bot, uid, "workspace_edit", bot.edit_message_text,
@@ -738,6 +744,7 @@ class ProtectionConsole:
         self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (uid, mid)
         proxy = SimpleNamespace(from_user=query.from_user, data=getattr(query, "data", ""),
             message=SimpleNamespace(chat_id=uid, message_id=mid, reply_text=reply),
+            edit_message_reply_markup=lambda **kw: bot.edit_message_reply_markup(chat_id=uid, message_id=mid, **kw),
             edit_message_text=edit, answer=query.answer)
         return proxy
 
@@ -874,7 +881,7 @@ class ProtectionConsole:
             return
         if action == "input":
             self.inputs[uid] = (time.monotonic()+600, query)
-            await self.h["_panel_replace"](query, "أرسل الاسم أو @username أو رقم الحساب المعروف للبوت، أو إلغاء.",
+            await self.h["_panel_replace"](query, "أرسل الاسم أو @username أو رقم الحساب المعروف للبوت، أو حوّل رسالة من الحساب، أو إلغاء.",
                 reply_markup=self.p.markup([[("إلغاء", "protect:access:list:0")]]))
             return
         self.inputs.pop(uid, None)
@@ -934,9 +941,27 @@ class ProtectionConsole:
                 matches[int(key)] = name
         if value.isascii() and value.isdecimal() and 0 < int(value) < 2**63:
             matches.setdefault(int(value), "حساب بالرقم؛ تحقق من الهوية")
+        origin = getattr(update.effective_message, "forward_origin", None)
+        forwarded = getattr(origin, "sender_user", None) or getattr(update.effective_message, "forward_from", None)
+        if forwarded and not getattr(forwarded, "is_bot", False):
+            matches[forwarded.id] = forwarded.full_name
+        if value.startswith("@") and not matches:
+            # Telegram permits lookup by numeric ID, not arbitrary private usernames.
+            # Check the administrators of known groups, without enumerating members.
+            for cid in sorted(self.groups())[:32]:
+                try:
+                    admins = await asyncio.wait_for(context.bot.get_chat_administrators(cid), timeout=2)
+                except Exception:
+                    continue
+                for member in admins:
+                    user = member.user
+                    if (user.username or "").casefold() == term:
+                        matches[user.id] = user.full_name
+                if matches:
+                    break
         rows = [[(f"{name[:35]} — {target}", f"protect:access:user:{target}:0")] for target, name in sorted(matches.items())[:20]]
         rows.append([("بحث جديد", "protect:access:input"), ("رجوع إلى المفوضين", "protect:access:list:0")])
-        await self.h["_panel_replace"](query, "اختر الحساب لتأكيد هويته قبل منح الصلاحيات." if matches else "لم يُعثر على حساب معروف مطابق.", reply_markup=self.p.markup(rows))
+        await self.h["_panel_replace"](query, "اختر الحساب لتأكيد هويته قبل منح الصلاحيات." if matches else "لم يُعثر على حساب معروف مطابق. حوّل رسالة من العضو (إن كانت هويته متاحة) أو أرسل رقمه.", reply_markup=self.p.markup(rows))
         return True
 
     async def export(self, query, bot, uid, *, scope=None):
