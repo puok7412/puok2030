@@ -106,6 +106,7 @@ class ProtectionConsole:
         self.dirty = True
         self.lock = asyncio.Lock()
         self.inputs = {}
+        self.explicit_views = OrderedDict()
         self.confirmations = OrderedDict()
         self.image_cache = OrderedDict()
         self.batch_lock = asyncio.Lock()
@@ -654,15 +655,39 @@ class ProtectionConsole:
                 or (getattr(update.effective_message, "text", "") or "").strip().casefold() != "ox"):
             return False
         uid = update.effective_user.id
-        context.user_data.pop("ok_support_draft", None)
         self.h["logger"].info("security_shortcut_received uid=%s", uid)
         if self.h["_release_locked"]():
             await update.effective_message.reply_text("🛡️ OK | مركز الرصد والحماية\nالخدمة متوقفة مؤقتاً أثناء التحديث.")
             from telegram.ext import ApplicationHandlerStop
             raise ApplicationHandlerStop
-        result = await self.open(update, context)
-        if not result:
-            await update.effective_message.reply_text("🛡️ OK | تعذر فتح لوحة الحماية أو لا تملك صلاحية الدخول. حاول مجدداً.")
+        # Editing a pinned message cannot bring it to the bottom of the chat.
+        # Send an explicit, current view without changing the canonical pin.
+        try:
+            async with self.lock:
+                data = await self.projection(context.bot, uid)
+                if not data or uid == self.h.get("TG_BACKUP_CHAT_ID"):
+                    await update.effective_message.reply_text("🛡️ OK | لا تملك صلاحية عرض لوحة الحماية.")
+                else:
+                    _, raw = await self.image(data)
+                    if self.h["_release_locked"]() or await self.projection(context.bot, uid) != data:
+                        await update.effective_message.reply_text("🛡️ OK | تغيرت حالة اللوحة؛ أعد الطلب.")
+                    else:
+                        keyboard = await self.buttons(context.bot, uid, data)
+                        sent = await context.bot.send_photo(chat_id=uid, photo=io.BytesIO(raw),
+                            caption=self.caption(data), parse_mode="HTML", reply_markup=keyboard, disable_notification=True)
+                        previous = self.explicit_views.get(uid)
+                        self.explicit_views[uid] = sent.message_id
+                        self.explicit_views.move_to_end(uid)
+                        while len(self.explicit_views) > 512:
+                            self.explicit_views.popitem(last=False)
+                        if previous and previous != sent.message_id:
+                            try:
+                                await context.bot.delete_message(chat_id=uid, message_id=previous)
+                            except Exception:
+                                pass
+        except Exception as exc:
+            self.h["logger"].warning("security_shortcut_failed uid=%s type=%s", uid, type(exc).__name__)
+            await update.effective_message.reply_text("🛡️ OK | تعذر عرض اللوحة حالياً؛ أعد الطلب لاحقاً.")
         from telegram.ext import ApplicationHandlerStop
         raise ApplicationHandlerStop
 
@@ -714,7 +739,7 @@ class ProtectionConsole:
 
     def install(self, app):
         if app.job_queue and not app.job_queue.get_jobs_by_name("ok_security_console"):
-            app.job_queue.run_repeating(self.tick, interval=30, first=15, name="ok_security_console")
+            app.job_queue.run_repeating(self.tick, interval=30, first=15, name="ok_security_console", job_kwargs={"misfire_grace_time": 15, "coalesce": True})
 
     async def tick(self, context):
         if self.lock.locked() or self.h["_release_locked"]():

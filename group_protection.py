@@ -471,7 +471,7 @@ def contextual_arabic_verdict(text, profile, enabled):
             return Verdict("confirmed", "group policy job offer with personal contact",
                            adaptive.context_model_key("financial"))
     if enabled.get("medical", True):
-        medical = has("اجازة مرضية", "اجازات مرضية", "سكليف", "سكليفات", "عذر طبي", "اعذار طبية", "تقرير طبي", "تقارير طبية", "شهادة صحية", "شهادات صحية")
+        medical = has("اجازة مرضية", "اجازات مرضية", "الاجازات الطبية", "اجازات طبية", "اجازة طبية", "سكليف", "سكليفات", "عذر طبي", "اعذار طبية", "تقرير طبي", "تقارير طبية", "شهادة صحية", "شهادات صحية")
         service = has("للطلـب", "للطلب", "نوفر", "استخراج", "نطلع", "تجهيز", "نصدر", "للبيع", "مقابل", "بدون حضور", "بدون كشف")
         mixed_catalog = has("صحتي", "شهادات صحية", "تاهيل شامل", "اسقاط مخالفات", "فحص دوري")
         offer = has("اللي يبغ", "الي يبغ", "من يبغ", "مين يبغ", "اللي يبي", "الي يبي", "متوفر")
@@ -482,6 +482,11 @@ def contextual_arabic_verdict(text, profile, enabled):
         document_offer = has("اصدار الاجازات المرضية", "اصدار اجازة مرضية", "خدمة اصدار", "طلب اجازة مرضية", "اطلب سكليف", "sick leave issuance", "issue sick leave")
         medical = medical or has("sick leave", "medical leave certificate")
         caution = bool(set(profile.get("signals", ())) & {"warning", "question"}) or bool(_REPORT_OR_EXPLANATION.search(cleaned))
+        # A direct commercial offer needs independent document, service,
+        # pricing and contact cues; official app names alone are not violations.
+        commercial_offer = has("نضبطلك", "نضبط لك", "تضبطلك", "نضبطلكم", "نوفرلك", "نطلعلك", "اضبطلك") and has("اسعار", "سعر", "بمبلغ", "مقابل")
+        if medical and commercial_offer and phone and not caution:
+            return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
         if medical and document_offer and (phone or account or invite) and not caution:
             return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
         if medical and service and (phone or account or invite):
@@ -4054,10 +4059,13 @@ class GroupProtection:
             for key in ("delete", "restrict", "command", "knowledge")
         ):
             return  # Deliberately no group/private success message, button or timer.
-        await report_failure(
-            self.outcome(incident, fresh)
-            + "\nلا تكرر الأمر عند تعذر تأكيد نتيجة الاتصال؛ راجع الحالة أولاً."
-        )
+        # This is a partial outcome, not a reason string. Keep the actual
+        # operation status and diagnostic instead of nesting/truncating headers.
+        try:
+            await context.bot.send_message(chat_id=actor.id, text=self.moderator_outcome(incident, fresh=fresh)
+                + "\nلا تكرر إجراء مجهول النتيجة؛ راجع الحالة أولاً.")
+        except Exception as exc:
+            self.trace("x_private_result", chat.id, result="undelivered", reason=api_failure(exc))
 
     def appeal_authorized(self, actor, parent, ticket):
         return bool(ticket and ticket.get("status") == "processing"
@@ -8627,7 +8635,20 @@ class GroupProtection:
         # return one source-unverified status if admitted), not a group scan.
         if not owner:
             return self.queue_member_forward(update, context)
-        await message.reply_text("تعذر التحقق من أصل الرسالة؛ لم يتخذ إجراء أو تعلم. رد على الأصل بـ /x داخل المجموعة.")
+        # Read-only diagnostic: no incident, source inference, punishment or learning.
+        try:
+            knowledge = self.knowledge()
+            state = self.state() or {}
+            verdict = await asyncio.to_thread(classify, sample, state.get("models", {}), None, False, knowledge)
+            label = {"confirmed": "محتوى مخالف", "suspect": "محتوى مشتبه به", "safe": "لم تثبت مخالفة"}.get(verdict.level, "غير محسوم")
+            if sample.get("attachments"):
+                label += " — تحليل النص فقط؛ المرفقات لم تُفحص"
+            await message.reply_text("🛡️ OK | تحليل المحتوى المحول\nنتيجة التحليل: " + label
+                + "\nالتصنيف: " + decision_explanation(verdict.reason)
+                + "\nتعذر إثبات مصدر الرسالة؛ لم ينفذ حذف أو تقييد أو تعلم. لاعتماد الإجراء رد على الأصل بـ /x داخل المجموعة.")
+        except Exception as exc:
+            self.trace("forward_diagnostic", 0, result="failed", error=type(exc).__name__)
+            await message.reply_text("🛡️ OK | تعذر تحليل المحتوى المحول. لم ينفذ إجراء أو تعلم.")
         return True
 
     async def training_targets(self, message, bot, uid, pending, page=0):

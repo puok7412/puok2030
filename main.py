@@ -98,12 +98,12 @@ class _SafeOperationalLog(logging.Filter):
         if getattr(record, "_campaign_sanitized", False):
             return True
         text = record.getMessage()
-        if (
-            record.name == "uvicorn.access"
-            and re.search(r"(?:GET|HEAD) /(?:health)?(?:[ ?]|$)|POST /webhook/[^\s]+", text)
-            and re.search(r"\b200(?:\s|$)", text)
-        ):
-            return False
+        if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+            _, method, path, _, status = record.args
+            route = str(path).split("?", 1)[0]
+            if str(status) == "200" and ((method in ("GET", "HEAD") and route in ("/", "/health"))
+                    or (method == "POST" and route.startswith("/webhook/"))):
+                return False
         text = re.sub(r"/webhook/[^\s?\"']+", "/webhook/[REDACTED]", text)
         text = re.sub(
             r"([?&](?:key|token|secret|setup_key|webhook_secret)=)[^&\s\"']+",
@@ -121,7 +121,7 @@ class _SafeOperationalLog(logging.Filter):
         key = (record.name, record.levelno, re.sub(r"mid=-?\d+", "mid=*", text))
         now = time.monotonic()
         previous, count = self.repeats.get(key, (float("-inf"), 0))
-        if now - previous < 60:
+        if record.levelno < logging.WARNING and not any(marker in text for marker in ("حماية_action", "حماية_decision", "security_shortcut_failed")) and now - previous < 60:
             self.repeats[key] = (previous, count + 1)
             return False
         if len(self.repeats) >= 512:
@@ -10045,7 +10045,7 @@ async def _startup():
             if not application.job_queue.get_jobs_by_name("ok_runtime_heartbeat"):
                 application.job_queue.run_repeating(
                     _log_operational_heartbeat, interval=60, first=15,
-                    name="ok_runtime_heartbeat",
+                    name="ok_runtime_heartbeat", job_kwargs={"misfire_grace_time": 15, "coalesce": True},
                 )
             if not application.job_queue.get_jobs_by_name("resource_usage_summary"):
                 application.job_queue.run_repeating(
