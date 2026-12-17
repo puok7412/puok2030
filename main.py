@@ -21,7 +21,7 @@ import poll_options
 import media_analysis
 import telegram_state_files as state_files
 from bot_reports import BotReports, DailyProtectionReports
-from group_protection import GroupProtection, api_failure
+from group_protection import GroupProtection, api_failure, decision_explanation
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field
@@ -6431,7 +6431,7 @@ def panel_main_keyboard(user_id=None) -> InlineKeyboardMarkup:
         ("📣 النشر", "panel:publishing"),
         ("🛡️ الحماية والمراقبة", "protect:home"),
         ("🧩 الإدارة", "panel:administration"),
-        *(([("🎧 إدارة الدعم الفني", "oks:home")] if user_id is not None and _support_allowed(user_id) else [])),
+        *(([("📨 إدارة طلبات التواصل والاعتراض", "oks:home")] if user_id is not None and _support_allowed(user_id) else [])),
         ("🧰 الصيانة", "panel:service"),
         ("🚪 خروج", "panel:exit"),
     )])
@@ -9357,7 +9357,7 @@ async def support_command(update, context):
     msg = update.effective_message
     if update.effective_chat.type != ChatType.PRIVATE:
         me = await context.bot.get_me()
-        notice = await msg.reply_text("OK | مركز التواصل / Contact Center", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("التواصل والاعتراض / Contact", url=f"https://t.me/{me.username}?start=ok_support")]]))
+        notice = await msg.reply_text("📨 OK | مركز التواصل", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("التواصل والاعتراض", url=f"https://t.me/{me.username}?start=ok_support")]]))
         async def cleanup():
             await asyncio.sleep(90)
             for m in (msg, notice):
@@ -9366,7 +9366,7 @@ async def support_command(update, context):
         context.application.create_task(cleanup())
         return
     if _release_locked():
-        await msg.reply_text("OK | الخدمة متوقفة مؤقتاً / Temporarily unavailable")
+        await msg.reply_text("📨 OK | الخدمة متوقفة مؤقتاً")
         return
     await _support_open(update, context)
 
@@ -9376,19 +9376,47 @@ def _appeal_records(uid):
     return sorted((r for r in state.get('restrictions', {}).values() if r.get('user_id') == uid and r.get('incident_id')), key=lambda r:r.get('at',0), reverse=True)
 
 
-async def _appeal_details(bot,t):
-    state = protection.state() or {}
-    r = state.get('restrictions', {}).get(f"{t.get('chat_id')}:{t['uid']}", {})
-    i = await protection.records.incident(bot,t['incident_id'],activate=False) or {}
-    sample = protection.incident_sample(i) if i and i.get('proof') else None
-    sample = sample or {}
-    history = sorted((v for v in state.get('incidents',{}).values() if v.get('user_id')==t['uid']),key=lambda v:v.get('at',0),reverse=True)[:10]
-    history_text = '\n'.join(f"{protection.group_title(v['chat_id'])}: {v.get('decision')} / {v.get('status')}" for v in history)
-    return (f"Group: {protection.group_title(t.get('chat_id'))} | Member: {t['uid']}\nIncident: {t.get('incident_id')}\n"
-            f"Date: {protection.saudi_time(t.get('restriction_at',0))}\n"
-            f"Reason: {t.get('reason','Unavailable')}\nStatus: {r.get('status','Unavailable')}\n"
-            f"Evidence: {(sample.get('analysis_text') or sample.get('text') or 'Unavailable')[:1500]}\nRecent local history / السجل المحلي الأخير:\n{history_text}")
+def _ticket_number(t):
+    tickets=global_settings.get('ok_support_tickets',{})
+    if not t.get('number'):
+        ordered=sorted(tickets.values(),key=lambda v:v.get('time',0))
+        n=max([int(v.get('number',0)) for v in ordered]+[int(global_settings.get('ok_contact_sequence',0))])
+        for v in ordered:
+            if not v.get('number'):
+                n+=1; v['number']=n
+        global_settings['ok_contact_sequence']=n
+    return str(t.get('number',0)).zfill(4)
 
+async def _appeal_live(bot, r, uid):
+    try:
+        m=await asyncio.wait_for(bot.get_chat_member(r['chat_id'],uid),timeout=5)
+        if m.status=='restricted' and not getattr(m,'can_send_messages',False): return 'قيد نشط'
+        if m.status=='kicked': return 'محظور'
+        return 'لا يوجد قيد إرسال نشط'
+    except Exception: return 'تعذر التحقق'
+
+async def _appeal_details(bot,t):
+    state=protection.state() or {}
+    i=await protection.records.incident(bot,t['incident_id'],activate=False) or {}
+    sample=(protection.incident_sample(i) if i.get('proof') else None) or {}
+    live=await _appeal_live(bot,t,t['uid'])
+    name=i.get('sender_name') or t.get('member_name') or 'الاسم غير محفوظ'
+    actor=i.get('actor_name') or ('نظام الحماية الآلي' if i.get('actor_id')==0 else 'اسم المنفذ غير محفوظ')
+    account=t.get('member_username')
+    account_url='https://t.me/'+account if account else 'tg://user?id='+str(t['uid'])
+    evidence=(sample.get('text') or sample.get('analysis_text') or 'المحتوى غير متاح في السجل')[:1100]
+    evidence='\n'.join(x.strip() for x in evidence.splitlines() if x.strip())
+    history=[v for v in state.get('incidents',{}).values() if v.get('user_id')==t['uid']]
+    confirmed=sum(v.get('decision')=='violation' and v.get('corrected_decision')!='safe' for v in history)
+    pending=sum(v.get('status')=='pending_review' for v in history)
+    e=html.escape
+    return (f"👤 العضو: <a href=\"{e(account_url,quote=True)}\">{e(str(name))}</a>\n"
+            f"👥 المجموعة: {e(str(protection.group_title(t.get('chat_id'))))}\n"
+            f"📅 الإجراء: {e(protection.saudi_time(t.get('restriction_at',0)))}\n"
+            f"👮 المنفذ: {e(str(actor))}\n🚨 السبب: {e(decision_explanation(t.get('reason','')))}\n"
+            f"🔒 الحالة الحالية: {live}\n\n📎 المحتوى المحفوظ:\n<blockquote>{e(evidence)}</blockquote>\n"
+            f"📊 السجل المحلي: {confirmed} مخالفة مؤكدة، {pending} قيد المراجعة\n"
+            f"📝 سبب الاعتراض:\n<blockquote>{e(t['body'][:500])}</blockquote>")
 
 # Support UI: private chat only; every ticket action rechecks authorization.
 def _support_lang(uid):
@@ -9398,7 +9426,7 @@ def _support_tr(uid, ar, en):
     return en if _support_lang(uid) == 'en' else ar
 
 def _support_header():
-    return '🎧 OK | مركز التواصل\nOK CONTACT CENTER\n━━━━━━━━━━━━━━'
+    return '📨 OK | مركز التواصل'
 
 def _support_keyboard(rows):
     return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data='oks:'+action) for label, action in row] for row in rows])
@@ -9407,7 +9435,7 @@ def _support_home(uid):
     tr = lambda a,b: _support_tr(uid,a,b)
     rows = [[(tr('➕ طلب جديد','➕ New request'),'new')],[(tr('📂 طلباتي','📂 My requests'),'mine')], [('🌐 العربية / English','lang')]]
     if _support_allowed(uid): rows.insert(2,[(tr('📨 إدارة طلبات التواصل والاعتراض','Manage contact & appeals'),'staff')])
-    if _is_bot_owner(uid): rows.insert(-1,[(tr('🔐 صلاحيات الدعم','🔐 Support access'),'access')])
+    if _is_bot_owner(uid): rows.insert(-1,[(tr('🔐 صلاحيات التواصل والاعتراض','🔐 Support access'),'access')])
     return _support_keyboard(rows)
 
 async def _support_screen(update, context, body, keyboard, *, photo=False):
@@ -9436,7 +9464,7 @@ async def _support_open(update, context):
 async def _support_notify(context, recipients, key, actor):
     for recipient in set(map(int,recipients))-{actor}:
         try:
-            await context.bot.send_message(recipient,_support_header()+'\n'+_support_tr(recipient,'تحديث الطلب: ','Request update: ')+key,reply_markup=_support_keyboard([[(_support_tr(recipient,'عرض الطلب','View request'),'view:'+key)]]))
+            await context.bot.send_message(recipient,_support_header()+'\n'+_support_tr(recipient,'تحديث الطلب: ','Request update: ')+_ticket_number(global_settings['ok_support_tickets'][key]),reply_markup=_support_keyboard([[(_support_tr(recipient,'عرض الطلب','View request'),'view:'+key)]]))
         except TelegramError: logger.warning('support_delivery_failed')
 
 async def _support_callback(update, context):
@@ -9463,7 +9491,11 @@ async def _support_callback(update, context):
     if op=='new': return await screen(tr('اختر نوع الطلب','Choose request type'),[[(tr(*v),'category:'+k)] for k,v in cats.items()])
     if op=='category' and key=='appeal':
         records=_appeal_records(uid)
-        return await screen(tr('اختر الإجراء محل الاعتراض','Select restriction'), [[(protection.group_title(r['chat_id'])[:40]+' | '+str(r.get('status','')), 'appeal:'+r['incident_id'])] for r in records[:20]])
+        rows=[]
+        for r in records[:10]:
+            live=await _appeal_live(context.bot,r,uid)
+            rows.append([(protection.group_title(r['chat_id'])[:35]+' | '+live,'appeal:'+r['incident_id'])])
+        return await screen(tr('اختر الإجراء محل الاعتراض','Select restriction') if rows else tr('لا توجد إجراءات مسجلة قابلة للاعتراض','No recorded actions'),rows)
     if op=='appeal':
         r=next((r for r in _appeal_records(uid) if r['incident_id']==key),None)
         if not r: return await screen(tr('الإجراء غير متاح','Restriction unavailable'),[])
@@ -9477,7 +9509,7 @@ async def _support_callback(update, context):
         items=[(k,v) for k,v in tickets.items() if (op=='staff' or v['uid']==uid)]
         items.sort(key=lambda kv:(kv[1]['status']=='open',kv[1]['time']),reverse=True)
         page=int(key) if key.isdigit() else 0; page=min(page,max(0,(len(items)-1)//8))
-        rows=[[(('🟢 ' if v['status']=='open' else '⚪ ')+tr(v['category'],next((x[1] for x in cats.values() if x[0]==v['category']),v['category']))+' | '+k,'view:'+k)] for k,v in items[page*8:page*8+8]]
+        rows=[[(('🟢 ' if v['status']=='open' else '⚪ ')+tr(v['category'],next((x[1] for x in cats.values() if x[0]==v['category']),v['category']))+' | '+_ticket_number(v),'view:'+k)] for k,v in items[page*8:page*8+8]]
         nav=[]
         if page: nav.append(('◀',op+':'+str(page-1)))
         if (page+1)*8<len(items): nav.append(('▶',op+':'+str(page+1)))
@@ -9494,7 +9526,7 @@ async def _support_callback(update, context):
         if _support_allowed(uid) and t.get('incident_id'):
             details = await _appeal_details(context.bot,t)
             if not _support_allowed(uid): return
-            await context.bot.send_message(uid,details[:3900])
+            pass
         rows=[]
         if t['status']=='open':
             if t.get('incident_id') and await _support_can_decide(context.bot, uid, t, accept=True):
@@ -9504,11 +9536,15 @@ async def _support_callback(update, context):
         if _support_allowed(uid) and t.get('incident_id'):
             rows.append([(tr('القرائن والسجل','Evidence and history'),'evidence:'+key)])
         if t.get('photo'): rows.append([(tr('المرفقات','Attachments'),'photos:'+key)])
-        return await screen(key+' | '+t['status']+'\n'+t['body'][:500],rows)
+        title='📨 OK | طلب رقم '+_ticket_number(t)+'\n📅 '+protection.saudi_time(t['time'])+'\n'+({'open':'🟠 بانتظار القرار','closed':'⚪ مغلق','processing':'قيد التنفيذ','review_required':'يتطلب مراجعة'}.get(t['status'],'غير متاح'))
+        if _support_allowed(uid) and t.get('incident_id'):
+            await context.bot.send_message(uid,html.escape(title)+'\n\n'+details,parse_mode='HTML',reply_markup=_support_keyboard(rows+[back]))
+            return
+        return await screen(title+'\n'+t['body'][:500],rows)
     if op=='evidence' and _support_allowed(uid):
         details = await _appeal_details(context.bot,t)
         if not _support_allowed(uid): return
-        await context.bot.send_message(uid,details[:3900])
+        await context.bot.send_message(uid,details,parse_mode='HTML',reply_markup=_support_keyboard([[('↩ رجوع','view:'+key)]]))
         return
     if op in ('accept','reject'):
         if not await _support_can_decide(context.bot, uid, t, accept=(op=='accept')) or t['status']!='open': return await screen(tr('غير متاح أو غير مصرح','Unavailable or access denied'),[])
@@ -9519,16 +9555,16 @@ async def _support_callback(update, context):
             if not i or not r or r.get('incident_id')!=i['id'] or i.get('user_id')!=t['uid'] or i.get('chat_id')!=t.get('chat_id'):
                 return await screen(tr('الإجراء تغير أو القرائن غير متاحة','Restriction changed or evidence unavailable'),[])
             t['status']='processing'
-            if not save_state(sync=True): t['status']='open'; return await screen('Save failed',[])
+            if not save_state(sync=True): t['status']='open'; return await screen('تعذر الحفظ',[])
             try: await protection.correct(q,context.bot,uid,i['id'],'safe', appeal_ticket=t)
             except Exception: logger.exception('appeal_correction_failed')
             if i.get('correction_status')!='restriction_restored':
                 t['status']='review_required'; save_state(sync=True)
                 return await screen(tr('يتطلب مراجعة القيد يدوياً','Manual restriction review required'),[])
         t.update(status='closed',resolution=op,decided_by=uid,decided_name=update.effective_user.full_name,decided_at=time.time())
-        if not save_state(sync=True): return await screen('Save failed',[])
+        if not save_state(sync=True): return await screen('تعذر الحفظ',[])
         await screen(tr('تم تسجيل القرار','Decision recorded'),[])
-        try: await context.bot.send_message(t['uid'],_support_header()+'\n'+key+' | '+('تم قبول الاعتراض / Appeal accepted' if op=='accept' else 'تم رفض الطلب / Request rejected'))
+        try: await context.bot.send_message(t['uid'],_support_header()+'\n'+_ticket_number(t)+' | '+('تم قبول الاعتراض' if op=='accept' else 'تم رفض الطلب'))
         except TelegramError: logger.warning('support_delivery_failed')
         return
     if op=='photos':
@@ -9551,6 +9587,8 @@ async def _support_input(update,context):
         if len(tickets)>=2000 or sum(v['uid']==uid and v['status']=='open' for v in tickets.values())>=5 or any(v['uid']==uid and time.time()-v['time']<60 for v in tickets.values()): await msg.reply_text(tr('بلغت الحد أو انتظر دقيقة','Limit reached or wait one minute')); return True
         if d.get('incident_id') and any(v.get('incident_id')==d['incident_id'] and v['uid']==uid for v in tickets.values()): await msg.reply_text(tr('سبق تقديم اعتراض على هذا الإجراء','Appeal already submitted')); return True
         key=secrets.token_hex(5); tickets[key]={'uid':uid,'category':d['category'],'body':body,'photo':photo,'time':time.time(),'status':'open','replies':[]}
+        tickets[key].update(member_name=update.effective_user.full_name,member_username=update.effective_user.username)
+        _ticket_number(tickets[key])
         tickets[key].update({k:d[k] for k in ('incident_id','chat_id','restriction_at','reason') if k in d})
     elif op=='reply':
         context.user_data.pop('ok_support_draft',None)
@@ -9562,17 +9600,23 @@ async def _support_input(update,context):
         else: global_settings['ok_support_staff']=old
         await msg.reply_text(tr('تعذر الحفظ، حاول مجدداً','Save failed, try again')); return True
     context.user_data.pop('ok_support_draft',None)
-    await msg.reply_text(_support_header()+'\n'+tr('تم الحفظ','Saved')+' '+key,reply_markup=_support_home(uid))
+    await msg.reply_text(_support_header()+'\n'+tr('تم الحفظ','Saved')+' '+(_ticket_number(tickets[key]) if key in tickets else ''),reply_markup=_support_home(uid))
     if op in ('new','reply'):
         t=tickets[key]; recipients=[t['uid']] if uid!=t['uid'] else set(BOT_OWNER_IDS)|set(global_settings.get('ok_support_staff',[]))
         await _support_notify(context,recipients,key,uid)
     return True
 
 
+async def _contact_shortcut(update,context):
+    from telegram.ext import ApplicationHandlerStop
+    await support_command(update,context)
+    raise ApplicationHandlerStop
+
 def register_handlers():
     global _HANDLERS_REGISTERED
     if _HANDLERS_REGISTERED:
         return
+    application.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"(?i)^\s*cc\s*$") & (filters.ChatType.PRIVATE | filters.ChatType.GROUPS), _contact_shortcut), group=-6)
     # ========= أوامر أساسية =========
     application.add_handler(CallbackQueryHandler(_support_callback, pattern=r"^oks:", block=True), group=0)
     application.add_handler(CommandHandler("start", start_with_token))

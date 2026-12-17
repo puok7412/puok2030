@@ -4665,7 +4665,7 @@ class GroupProtection:
         if not permitted:
             notice = await msg.reply_text("🛡️ OK | هذا الأمر مخصص للمشرفين المخولين فقط.")
             async def cleanup():
-                await asyncio.sleep(90)
+                await asyncio.sleep(30)
                 for m in (msg, notice):
                     try: await m.delete()
                     except Exception: pass
@@ -4704,14 +4704,14 @@ class GroupProtection:
         elif not delete or not restrict:
             blockers.append("صلاحيات الحذف أو التقييد غير مكتملة")
         blockers_text = "\n".join("• " + item for item in blockers) if blockers else "✅ لم يظهر مانع في الإعدادات والصلاحيات"
-        await msg.reply_text(
+        notice = await msg.reply_text(
             "🛡️ OK | فحص الحماية المباشر\n"
             "━━━━━━━━━━━━\n"
             f"📍 المجموعة: {chat.title or chat.id}\n"
             f"⚙️ الإعداد المحفوظ: {labels.get(configured, configured)}\n"
             f"🔎 الوضع الفعلي: {labels.get(effective, effective)}\n"
             f"🔐 الاستعداد للتنفيذ: {'نعم' if armed else 'لا'}\n"
-            f"👮 حالة البوت: {bot_member_status}\n"
+            f"👮 حالة البوت: {'مشرف' if bot_member_status in ('administrator', 'creator', 'owner') else 'غير مؤكد'}\n"
             f"🗑️ حذف الرسائل: {'✅' if delete else '❌'}\n"
             f"🚫 تقييد الأعضاء: {'✅' if restrict else '❌'}\n"
             "━━━━━━━━━━━━\n"
@@ -4719,6 +4719,12 @@ class GroupProtection:
             reply_markup=self.h["InlineKeyboardMarkup"]([[self.h["InlineKeyboardButton"](
                 "📨 مركز التواصل", url=f"https://t.me/{me.username}?start=ok_support")]]) if getattr(locals().get("me"), "username", None) else None,
         )
+        async def cleanup_success():
+            await asyncio.sleep(30)
+            for m in (msg, notice):
+                try: await m.delete()
+                except Exception: pass
+        context.application.create_task(cleanup_success())
         self.trace("diagnostic", chat.id, result="read_only", configured=configured,
                    effective=effective, armed=armed, delete=delete, restrict=restrict,
                    blockers=len(blockers))

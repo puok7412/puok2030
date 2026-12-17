@@ -654,18 +654,11 @@ class ProtectionConsole:
                 or (getattr(update.effective_message, "text", "") or "").strip().casefold() != "ox"):
             return False
         uid = update.effective_user.id
-        sess = self.h.get("sessions", {}).get(uid)
-        content_input = bool(sess and (
-            getattr(sess, "stage", None) == "collecting"
-            or (getattr(sess, "stage", None) == "waiting_first_input"
-                and not getattr(sess, "entry_idle", False))
-            or (getattr(sess, "poll_ui", None) or {}).get("stage") == "input"
-            or getattr(sess, "poll_edit_pending", False)))
-        if (content_input or uid in self.inputs
-                or uid in self.p.pending
-                or getattr(context, "user_data", {}).get("permission_search_pending")):
-            return False
-        await self.open(update, context)
+        context.user_data.pop("ok_support_draft", None)
+        self.h["logger"].info("security_shortcut_received uid=%s", uid)
+        result = await self.open(update, context)
+        if not result:
+            await update.effective_message.reply_text("🛡️ OK | تعذر فتح لوحة الحماية أو لا تملك صلاحية الدخول. حاول مجدداً.")
         from telegram.ext import ApplicationHandlerStop
         raise ApplicationHandlerStop
 
