@@ -181,8 +181,6 @@ class ProtectionConsole:
         grant = self.h["_admin_delegates"]().get(str(uid))
         if not isinstance(grant, dict) or grant.get("active") is not True or grant.get("protection_central", True) is not True:
             return set()
-        if not await self.h["_is_current_group_admin"](bot, uid):
-            return set()
         if self.h["_admin_delegates"]().get(str(uid)) is not grant or not grant.get("active"):
             return set()
         scope = grant.get("protection_groups")
@@ -675,16 +673,20 @@ class ProtectionConsole:
                         keyboard = await self.buttons(context.bot, uid, data)
                         sent = await context.bot.send_photo(chat_id=uid, photo=io.BytesIO(raw),
                             caption=self.caption(data), parse_mode="HTML", reply_markup=keyboard, disable_notification=True)
-                        previous = self.explicit_views.get(uid)
-                        self.explicit_views[uid] = sent.message_id
-                        self.explicit_views.move_to_end(uid)
-                        while len(self.explicit_views) > 512:
-                            self.explicit_views.popitem(last=False)
-                        if previous and previous != sent.message_id:
-                            try:
-                                await context.bot.delete_message(chat_id=uid, message_id=previous)
-                            except Exception:
-                                pass
+                        record = self.panels().setdefault(str(uid), {})
+                        previous = record.get("message_id")
+                        record.update(message_id=sent.message_id, requested=True, disabled=False,
+                                      audience="public" if data.get("public") else "central" if "pending" in data else "private")
+                        record.pop("fingerprint", None)
+                        if await self.save_panel(context.bot, uid):
+                            await self.ensure_pin(context.bot, uid, sent.message_id)
+                            await self.save_panel(context.bot, uid)
+                            if record.get("pin_confirmed") and previous and previous != sent.message_id:
+                                try:
+                                    await context.bot.delete_message(chat_id=uid, message_id=previous)
+                                except Exception:
+                                    pass
+
         except Exception as exc:
             self.h["logger"].warning("security_shortcut_failed uid=%s type=%s", uid, type(exc).__name__)
             await update.effective_message.reply_text("🛡️ OK | تعذر عرض اللوحة حالياً؛ أعد الطلب لاحقاً.")

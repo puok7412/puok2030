@@ -568,7 +568,7 @@ def explicit_abuse_verdict(text, profile, enabled):
     if re.search(
         r"(?<!\w)(?:كس\s*(?:امك|اختك)|كسمك|كسم\s*امك|كسامك|"
         r"(?:انيك|بنيك|نيك)\s*(?:امك|اختك)|يا\s+(?:ابن\s+)?(?:القحبه|الشرموطه)|"
-        r"(?:ابن|بنت)\s+(?:القحبه|الشرموطه)|"
+        r"(?:ابن|بن|بنت)\s+(?:القحبه|الشرموطه)|"
         r"(?:انت|انتي)\s+(?:قحبه|شرموطه|متناك|متناكه))(?!\w)", cleaned
     ):
         return Verdict("suspect", "reported sexual abuse") if reported else Verdict("confirmed", "explicit directed sexual abuse", adaptive.context_model_key("sexual"))
@@ -2233,6 +2233,8 @@ class GroupProtection:
             return False
         if cid in await self.console.central_scope(bot, uid):
             return True
+        if capability in ("execute", "decide"):
+            return False
         if not await self.console.may(bot, uid, cid, capability):
             return False
         if capability in ("live", "details"):
@@ -3915,7 +3917,15 @@ class GroupProtection:
             or chat.type not in ("group", "supergroup")
         ):
             return
-        if not await self.authorized(context.bot, actor.id, chat.id, group_only=True):
+        if chat.id not in await self.console.central_scope(context.bot, actor.id):
+            self.trace("security_denied", chat.id, actor=actor.id, action="x")
+            notice = await message.reply_text("🛡️ OK | مركز الرصد والحماية\n🚨 تنبيه أمني | وصول غير مصرح به\nالسيد " + str(actor.full_name) + "\n🔐 حالة الصلاحية: غير مصرح\n🛑 الإجراء: تم رفض التنفيذ\n📋 المحاولة: تم توثيقها\nيرجى التواصل مع الإدارة للحصول على التفويض الأمني.")
+            async def cleanup():
+                await asyncio.sleep(30)
+                for item in (message, notice):
+                    try: await item.delete()
+                    except Exception: pass
+            context.application.create_task(cleanup())
             return
 
         async def report_failure(reason):
@@ -6205,6 +6215,8 @@ class GroupProtection:
     async def pending_scope(self, bot, uid, capability="decide"):
         """Expose existing decision/execution grants, retaining live role checks."""
         scope = set(await self.console.central_scope(bot, uid))
+        if capability in ("decide", "execute"):
+            return scope
         for cid in await self.console.allowed(bot, uid, capability) - scope:
             if await self.authorized(bot, uid, cid, group_only=True, capability=capability):
                 scope.add(cid)
@@ -6932,6 +6944,10 @@ class GroupProtection:
             return
         inflight.add(key)
         try:
+            try:
+                await query.answer()
+            except Exception:
+                pass
             return await self._callback_once(update, context)
         finally:
             inflight.discard(key)
@@ -6941,7 +6957,9 @@ class GroupProtection:
         uid, data = query.from_user.id, query.data.split(":")
         async def answer(*args, **kwargs):
             try:
-                return await query.answer(*args, **kwargs)
+                if args and args[0]:
+                    return await query.message.reply_text("🛡️ OK | مركز الرصد والحماية\n" + str(args[0]))
+                return None
             except Exception as exc:
                 message = str(exc).lower()
                 if exc.__class__.__name__ == "BadRequest" and any(value in message for value in ("query is too old", "query id is invalid", "response timeout expired")):
@@ -8568,87 +8586,101 @@ class GroupProtection:
         return "شكراً لمساهمتك في حماية المجموعة. سُجل البلاغ للمراجعة لدى المشرفين. لم يُعتمد كقاعدة للرصد أو تُفرض عقوبة تلقائياً."
 
     def queue_member_forward(self, update, context):
-        # Cheap flags only; the bounded worker verifies origin, membership,
-        # group policy, quotas and duplicate reports before any review.
-        flags = self.h.get("global_settings", {}).get("group_protection", {})
-        if isinstance(flags, dict) and flags.get("enabled") is True and not flags.get("emergency_stop"):
-            groups = flags.get("groups", {})
-            if isinstance(groups, dict) and any(
-                isinstance(group, dict) and group.get("member_reports") is True
-                and group.get("mode") in ("MONITOR", "ENFORCE")
-                for group in groups.values()
-            ):
-                self.admit_member_report(update, context)
-        return True  # Do not fall through into publishing or scan other groups.
+        return True  # Ordinary member forwards are silently discarded.
 
     async def private_input(self, update, context):
         uid = update.effective_user.id
-        if update.effective_chat.type != "private" or uid in self.h["sessions"]:
-            self.pending.pop(uid, None)
-            return False
         message = update.effective_message
-        if not getattr(message, "forward_origin", None):
+        if update.effective_chat.type != "private" or not getattr(message, "forward_origin", None):
+            return False
+        owner = self.h["_is_bot_owner"](uid)
+        grant = self.h["_admin_delegates"]().get(str(uid), {})
+        cached = [int(cid) for cid, members in self.h.get("known_chats_admins", {}).items()
+                  if uid in members or str(uid) in members]
+        if not owner and not grant.get("active") and not cached:
+            return True
+        central = await self.console.central_scope(context.bot, uid)
+        managed = set()
+        if not central:
+            for cid in cached:
+                try:
+                    if (await context.bot.get_chat_member(cid, uid)).status in ("administrator", "creator"):
+                        managed.add(cid)
+                except Exception:
+                    pass
+            if not managed:
+                return True
+        if uid in self.h["sessions"]:
             return False
         if self.h["_release_locked"]():
-            await message.reply_text("الحالة مقفلة للتحويل الآمن؛ لم يُتخذ إجراء.")
             return True
-        # Cached admin IDs are routing hints only; the original path below
-        # still checks live authorization before learning/enforcement.
-        cached_admin = any(
-            uid in members or str(uid) in members
-            for members in self.h.get("known_chats_admins", {}).values()
-        )
-        owner = self.h["_is_bot_owner"](uid)
-        if not owner and not cached_admin and uid not in self.pending:
-            return self.queue_member_forward(update, context)
         sample = content(message)
         source = self.resolve_forward(message, sample)
-        if source is not None:
-            if not await self.authorized(
-                context.bot, uid, source["chat_id"], group_only=True
-            ):
-                # An admin elsewhere is still an ordinary member here. The
-                # member worker rechecks membership and source-group policy.
-                return self.queue_member_forward(update, context)
-            incident = self.incident(
-                source["chat_id"],
-                source["user_id"],
-                source["message_id"],
-                sample,
-                kind="manual",
-                source=source,
-            )
-            if self.mode(source["chat_id"]) == "OFF":
-                await message.reply_text("الحماية متوقفة؛ لم ينفذ إجراء أو تعلم جديد.")
-                return True
-            self.remember_actor(update.effective_user, source["chat_id"])
-            fresh = await self.decide(context.bot, incident, "violation", uid,
-                                      retry_partial=bool(incident.get("decision") == "violation"))
-            if not all(
-                incident.get("results", {}).get(key) is True
-                for key in ("delete", "restrict", "knowledge")
-            ):
-                await message.reply_text(self.outcome(incident, fresh))
+        if source and source["chat_id"] not in central | managed:
             return True
-        # Without a proven origin, a non-owner's admin role in another group
-        # cannot authorize learning. Use the bounded report path (which will
-        # return one source-unverified status if admitted), not a group scan.
-        if not owner:
-            return self.queue_member_forward(update, context)
-        # Read-only diagnostic: no incident, source inference, punishment or learning.
-        try:
-            knowledge = self.knowledge()
-            state = self.state() or {}
-            verdict = await asyncio.to_thread(classify, sample, state.get("models", {}), None, False, knowledge)
-            label = {"confirmed": "محتوى مخالف", "suspect": "محتوى مشتبه به", "safe": "لم تثبت مخالفة"}.get(verdict.level, "غير محسوم")
-            if sample.get("attachments"):
-                label += " — تحليل النص فقط؛ المرفقات لم تُفحص"
-            await message.reply_text("🛡️ OK | تحليل المحتوى المحول\nنتيجة التحليل: " + label
-                + "\nالتصنيف: " + decision_explanation(verdict.reason)
-                + "\nتعذر إثبات مصدر الرسالة؛ لم ينفذ حذف أو تقييد أو تعلم. لاعتماد الإجراء رد على الأصل بـ /x داخل المجموعة.")
-        except Exception as exc:
-            self.trace("forward_diagnostic", 0, result="failed", error=type(exc).__name__)
-            await message.reply_text("🛡️ OK | تعذر تحليل المحتوى المحول. لم ينفذ إجراء أو تعلم.")
+        knowledge = self.knowledge()
+        state = self.state() or {}
+        verdict = await asyncio.to_thread(classify, sample, state.get("models", {}), source["chat_id"] if source else None, False, knowledge)
+        media_note = ""
+        if sample.get("attachments"):
+            media_note = "\nالمرفقات: لم يكتمل الفحص؛ تحتاج مراجعة."
+            if verdict.level == "safe":
+                verdict = Verdict("suspect", "media review required")
+            if not semantic_analysis.free_visual_child_hold(sample.get("text", "")):
+                try:
+                    for ref in media_analysis.file_refs(message)[:1]:
+                        remote = await context.bot.get_file(ref["file_id"])
+                        if getattr(remote, "file_size", None) is None or remote.file_size > media_analysis.MAX_DOWNLOAD_BYTES:
+                            continue
+                        payload = await remote.download_as_bytearray()
+                        if len(payload) > media_analysis.MAX_DOWNLOAD_BYTES:
+                            continue
+                        jpeg = await asyncio.to_thread(media_analysis.prepare_moderation_jpeg, bytes(payload))
+                        if not jpeg:
+                            continue
+                        status, flags = await self.free_ai.scan_image(jpeg, sample.get("text", ""))
+                        if status in ("ok", "cached"):
+                            media_note = "\nالصورة: تم الفحص البصري."
+                            overlay = semantic_analysis.free_visual_overlay(flags, sample.get("text", ""), adaptive.features(sample.get("text", "")), knowledge.get("reference_enabled", {}))
+                            if overlay and verdict.level != "confirmed":
+                                verdict = Verdict(overlay[0], overlay[2])
+                except Exception as exc:
+                    self.trace("forward_media", 0, result="failed", error=type(exc).__name__)
+        label = {"confirmed": "مخالفة مؤكدة", "suspect": "تحتاج مراجعة", "safe": "لم تثبت مخالفة"}.get(verdict.level, "غير محسوم")
+        header = "🛡️ OK | مركز الرصد والحماية\n"
+        if not source:
+            await message.reply_text(header + "نتيجة التحليل: " + label + media_note + "\nتعذر إثبات المصدر؛ لم ينفذ حذف أو تقييد أو تعلم.")
+            return True
+        cid, mid = source["chat_id"], source["message_id"]
+        if self.mode(cid) == "OFF":
+            return True
+        incident = self.incident(cid, source["user_id"], mid, sample, kind="manual", source=source)
+        async with self.decision_locks.setdefault(incident["id"], asyncio.Lock()):
+            if incident.get("decision"):
+                await message.reply_text(header + self.outcome(incident, False))
+                return True
+            incident.update(review_level=verdict.level if verdict.level != "safe" else "suspect", review_reason=verdict.reason or "manual report", moderator_review=True)
+            self.event(cid, source["user_id"], mid, Verdict("suspect", incident["review_reason"]), "review_only", notify=True, persist=False)
+            if not await self.persist(context.bot, wait_remote=False):
+                await message.reply_text(header + "تعذر حفظ البلاغ؛ لم ينفذ حذف أو تقييد.")
+                return True
+            removed = incident.setdefault("results", {}).get("delete") is True
+            if verdict.level == "confirmed" and not removed and source.get("user_id") and not self.h["_is_bot_owner"](source["user_id"]):
+                try:
+                    target = await context.bot.get_chat_member(cid, source["user_id"])
+                    if target.status in ("member", "restricted") and self.current_proof(cid, mid, sample, self.generation):
+                        incident["pending_operation"] = "delete"
+                        if await self.persist(context.bot, wait_remote=False):
+                            async def guard():
+                                return self.current_proof(cid, mid, sample, self.generation)
+                            removed = await self.api(context.bot.delete_message, guard, chat_id=cid, message_id=mid)
+                            incident["results"]["delete"] = removed
+                            incident.pop("pending_operation", None)
+                            await self.persist(context.bot, wait_remote=False)
+                except Exception as exc:
+                    self.trace("forward_delete", cid, mid, result="unconfirmed", error=type(exc).__name__)
+            self.arm_notice(cid)
+        await message.reply_text(header + "📨 تم استلام البلاغ\nعزيزي " + str(update.effective_user.full_name) + "، نشكر حرصك على سلامة المحتوى.\nنتيجة التحليل: " + label + media_note + "\nالمحتوى: " + ("تمت إزالته" if removed else "لم يتأكد الحذف") + "\nالبلاغ: أحيل للمراجعة الأمنية\nالإجراء بحق الحساب: بانتظار الاعتماد")
         return True
 
     async def training_targets(self, message, bot, uid, pending, page=0):
