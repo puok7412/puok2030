@@ -2309,6 +2309,9 @@ class GroupProtection:
                 or "اسم المرسل غير متاح"
             )[:128],
         }
+        refs = media_analysis.file_refs(message)
+        if refs and refs[0]["kind"] == "photo" and not semantic_analysis.free_visual_child_hold(sample.get("text", "")):
+            self.sources[key]["review_photo_id"] = refs[0]["file_id"]
         self.sources.move_to_end(key)
         profile = adaptive.features(sample.get("text", ""))
         indexed_sample = copy.deepcopy(sample)
@@ -3803,17 +3806,42 @@ class GroupProtection:
             rows.append([Button("اعتماد رسالة سليمة", callback_data=f"protect:decision:{iid}:safe:{token}")])
         return self.h["InlineKeyboardMarkup"](rows)
 
+    async def send_review_photo(self, bot, uid, item):
+        # Evidence is private, scoped and never forwarded to ordinary members.
+        source = item.get("source") or {}
+        photo = source.get("review_photo_id")
+        sample = self.incident_sample(item) or {}
+        if (not photo or source.get("proof") != item.get("proof")
+                or semantic_analysis.free_visual_child_hold(sample.get("text", ""))
+                or item["chat_id"] not in await self.console.central_scope(bot, uid)
+                or not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide")):
+            return False
+        try:
+            await bot.send_photo(chat_id=uid, photo=photo, caption="🛡️ OK | القرينة الأصلية للمراجعة", has_spoiler=True, protect_content=True)
+            return True
+        except Exception as exc:
+            self.trace("review_photo", item["chat_id"], result="failed", error=api_failure(exc))
+            return False
+
     def review_message(self, ids):
         state = self.state() or {}
         item = state.get("incidents", {}).get(ids[0]) if len(ids)==1 else None
         if not item:
             return "الحالة غير متاحة؛ ارجع إلى قائمة المخالفات.", None
         sample = self.incident_sample(item) or {}
-        body = sample.get("analysis_text") or sample.get("text") or sample.get("ocr_text") or "وسائط؛ افتح الأصل لمراجعتها."
+        body = sample.get("text") or ("صورة أو وسائط؛ راجع القرينة الأصلية إن توفرت." if sample.get("attachments") else sample.get("analysis_text") or "لا يوجد نص محفوظ.")
         body = re.sub(r"https?://[^\s<>]+", "[رابط في الأصل]", body).replace("@", "＠")
-        lines = ["<b>🛡️ OK | مركز الرصد والحماية</b>", "<b>المجموعة:</b> " + html.escape(self.group_title(item["chat_id"])), html.escape(self.outcome(item, moderator_view=True))]
+        results = item.get("results", {})
+        lines = ["<b>🛡️ OK | مركز الرصد والحماية</b>",
+                 "<b>المجموعة:</b> " + html.escape(self.group_title(item["chat_id"])),
+                 "<b>الحساب:</b> " + html.escape(str(item.get("sender_name") or "غير متاح")),
+                 "<b>السبب:</b> " + html.escape(decision_explanation(item.get("review_reason") or item.get("category"))),
+                 "المحتوى: " + ("تمت إزالته" if results.get("delete") is True else "لم يتأكد الحذف"),
+                 "الحساب: " + ("مقيّد" if results.get("restrict") is True else "لم يتأكد التقييد")]
+        if item.get("decision"):
+            lines = [html.escape(self.outcome(item, moderator_view=True))]
         if not self.review_complete(item):
-            lines.insert(0, "<b>🚨 OK | مخالفات تتطلب تدخلك</b>")
+            lines[0] = "<b>🚨 OK | مخالفات تتطلب تدخلك</b>" if not item.get("decision") else lines[0]
         if not item.get("decision") and not item.get("context_resolved_by"):
             lines += ["<b>مقتطف للمراجعة</b>",
                       "<blockquote>" + html.escape(body[:350]) + ("…" if len(body) > 350 else "") + "</blockquote>"]
@@ -4586,6 +4614,9 @@ class GroupProtection:
                             return None
                         text, keyboard = self.review_message([iid])
                         started = time.perf_counter()
+                        if (self.incident_sample(incident) or {}).get("attachments"):
+                            attached = await self.send_review_photo(context.bot, uid, incident)
+                            text += "\n\n" + ("القرينة المرئية مرفقة في الرسالة السابقة." if attached else "القرينة المرئية غير متاحة؛ راجع الأصل قبل الاعتماد.")
                         sent = await context.bot.send_message(
                             text=text,
                             reply_markup=keyboard,
@@ -6337,6 +6368,21 @@ class GroupProtection:
         self.h["logger"].info("security_disposition_committed actor=%s count=%s remote_confirmed=true", uid, len(changes))
         return len(changes), "remote_committed"
 
+    async def all_review_cases(self, bot, uid, scope=0, bucket="p"):
+        candidates = []
+        for row in self.records.summaries():
+            if not row[6] or (scope and row[1] != scope):
+                continue
+            item = await self.records.incident(bot, row[0], activate=False)
+            if not item or not incident_pending(item):
+                continue
+            saved = bool(item.get("decision") or item.get("corrected_decision"))
+            if bucket == "r" and not saved:
+                continue
+            if await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute" if saved else "decide"):
+                candidates.append((item["id"], item["proof"], saved))
+        return candidates
+
     async def executable_review_cases(self, bot, uid, scope=0):
         candidates = []
         for row in self.records.summaries():
@@ -6392,6 +6438,7 @@ class GroupProtection:
         """
         total = len(snapshot)
         completed = skipped = failed = 0
+        reasons = {}
         last_report = time.monotonic()
         progress = None
         try:
@@ -6407,6 +6454,7 @@ class GroupProtection:
                     if self.h["_release_locked"]():
                         skipped += total - index + 1
                         reason = "release_locked"
+                        reasons[reason] = reasons.get(reason, 0) + total-index+1
                         self.h["logger"].warning("security_casebatch_paused reason=%s remaining=%s", reason, total-index+1)
                         break
                     item = await self.records.incident(bot, iid)
@@ -6420,6 +6468,15 @@ class GroupProtection:
                                                    capability="execute" if saved else "decide"):
                         skipped += 1
                         reason = "permission_not_confirmed"
+                    elif (not saved and item.get("review_level") != "confirmed") or item.get("decision") not in (None, "violation"):
+                        skipped += 1
+                        reason = "individual_review_required"
+                    elif (item.get("source") or {}).get("generation") != self.generation or not self.sources.get(f"{item['chat_id']}:{item['message_id']}") or self.sources[f"{item['chat_id']}:{item['message_id']}"].get("proof") != proof:
+                        skipped += 1
+                        reason = "source_unverified"
+                    elif item.get("uncertain_operations") or item.get("status") in ("processing", "action_uncertain", "protected_account_no_action"):
+                        skipped += 1
+                        reason = "manual_verification_required"
                     else:
                         await self.decide(bot, item, "violation", uid, retry_partial=saved)
                         # Read the current record; a returned coroutine does not prove
@@ -6441,6 +6498,8 @@ class GroupProtection:
                 except Exception as exc:
                     failed += 1
                     reason = type(exc).__name__
+                if reason != "telegram_actions_verified":
+                    reasons[reason] = reasons.get(reason, 0) + 1
                 self.h["logger"].info("security_casebatch_item index=%s total=%s result=%s", index, total, reason)
                 if progress and (index == total or index % 3 == 0 or time.monotonic()-last_report >= 12):
                     try:
@@ -6456,6 +6515,12 @@ class GroupProtection:
                      f"⚠️ لم يكتمل تنفيذها: {failed}\n"
                      f"⏭️ تغيرت/لم تتأكد صلاحيتها: {skipped}\n"
                      "الحالات غير المكتملة بقيت في المراجعة؛ لم تُعتبر معالجة.")
+            labels = {"release_locked": "النظام مقفل؛ استأنف بعد فتحه", "changed_or_already_closed": "تغيرت الحالة أو حسمت سابقاً", "source_or_mode_unavailable": "الأصل غير متاح أو الحماية متوقفة", "permission_not_confirmed": "تحقق من الصلاحيات", "individual_review_required": "اشتباه يحتاج قراراً فردياً", "source_unverified": "تعذر إثبات الأصل؛ راجع القرائن", "manual_verification_required": "تحقق يدوياً من الإجراء السابق"}
+            final = "🛡️ OK | مركز الرصد والحماية\n" + final + "\n" + "\n".join(f"• {labels.get(reason, human(reason))}: {count}" for reason, count in reasons.items())
+            try:
+                await self.console.update_panel(bot, uid)
+            except Exception as exc:
+                self.h["logger"].warning("security_batch_panel type=%s", type(exc).__name__)
             keyboard = self.markup([[ ("فتح المراجعة المتبقية", f"protect:cases:p:0:{scope}") ], [("لوحة الحماية", "protect:home")]])
             try:
                 if progress:
@@ -6506,9 +6571,8 @@ class GroupProtection:
                 label = "تحقق من رفع القيد" if incident_pending(item) else "صُححت إلى سليمة"
             rows.append([(f"{self.group_title(item['chat_id'])[:25]} · {label}", f"protect:case:{iid}:{bucket}:{page}:{scope}")])
         if bucket in ("p", "r"):
-            eligible = await self.executable_review_cases(bot, uid, scope)
-            if eligible:
-                rows.insert(0, [(f"تنفيذ الحالات ذات المصدر المتاح ({len(eligible)})", f"protect:casebatch:{bucket}:{scope}")])
+            if records:
+                rows.insert(0, [(f"✅ اعتماد جميع المخالفات ({len(records)})", f"protect:casebatch:{bucket}:{scope}")])
             historical = await self.historical_review_cases(bot, uid, scope)
             if historical:
                 rows.insert(0, [(f"إغلاق إداري للحالات التاريخية ({len(historical)})", f"protect:histbatch:{bucket}:{scope}")])
@@ -6556,6 +6620,9 @@ class GroupProtection:
         if incident_pending(item) and item.get("corrected_decision") == "safe":
             text += "\nالرسالة سليمة؛ تحقق من القيود المتبقية وقرارات المجموعة قبل رفعها."
         rows.append([("رجوع إلى نفس الصفحة", f"protect:cases:{bucket}:{page}:{scope}")])
+        if (self.incident_sample(item) or {}).get("attachments"):
+            attached = await self.send_review_photo(bot, uid, item)
+            text += "\n\n" + ("القرينة المرئية أرسلت بالخاص." if attached else "القرينة المرئية غير متاحة؛ راجع الأصل قبل الاعتماد.")
         await self.h["_panel_replace"](query, text, reply_markup=self.markup(rows), parse_mode="HTML")
 
     async def dashboard_callback(self, query, context, uid, data):
@@ -7118,11 +7185,11 @@ class GroupProtection:
             if action == "casebatch":
                 if any(not job.done() for job in self.casebatch_jobs.values()):
                     return await self.h["_panel_replace"](query, "هناك دفعة قيد التنفيذ، راجع رسالة تقدم المعالجة قبل بدء دفعة أخرى.", reply_markup=self.markup([[ ("رجوع للمراجعة", f"protect:cases:{bucket}:0:{scope}") ]]))
-                candidates = await self.executable_review_cases(context.bot, uid, scope)
+                candidates = await self.all_review_cases(context.bot, uid, scope, bucket)
                 if not candidates:
                     return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "لا توجد حالات مؤكدة قابلة للتنفيذ حالياً.")
                 self.pending[key] = {"items": candidates, "expires": time.monotonic()+300}
-                return await self.h["_panel_replace"](query, f"تأكيد اعتماد واستكمال {len(candidates)} حالة مؤكدة فقط؟\nسيظهر تقدم كل دفعة، وأي حالة غير مكتملة ستبقى للمراجعة دون ادعاء نجاحها.", reply_markup=self.markup([[ ("تأكيد التنفيذ", f"protect:casebatch_apply:{bucket}:{scope}") ], [("رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
+                return await self.h["_panel_replace"](query, f"تأكيد اعتماد واستكمال {len(candidates)} حالة؟ الحالات المشتبهة وغير المثبتة ستبقى للمراجعة الفردية.\nسيظهر تقدم كل دفعة، وأي حالة غير مكتملة ستبقى للمراجعة دون ادعاء نجاحها.", reply_markup=self.markup([[ ("تأكيد التنفيذ", f"protect:casebatch_apply:{bucket}:{scope}") ], [("رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
             snapshot = self.pending.pop(key, None)
             if not snapshot or snapshot.get("expires", 0) < time.monotonic():
                 return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "انتهت مهلة التأكيد، افتح اعتماد الدفعة مجدداً.")
