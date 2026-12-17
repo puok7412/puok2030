@@ -759,6 +759,39 @@ def auto_knowledge_match(sample, profile, knowledge, *, correction_only=False):
     return None
 
 
+def medical_image_context(sample, enabled):
+    """Independent document-service evidence, not generic marketing terms."""
+    if not enabled.get("medical", True) or sample.get("media_analysis_status") != "analyzed":
+        return None
+    ocr = sample.get("ocr_text", "")
+    if not ocr.strip():
+        return None
+    combined = sample.get("analysis_text") or ocr
+    dense = adaptive.dense(combined)
+    def has(*phrases):
+        return any(adaptive.dense(x) in dense for x in phrases)
+    if has("احذر", "تحذير", "توعية", "لا تتعامل", "لا تتواصل", "لا تحول", "بلاغ عن", "رسالة مخالفة", "اعلان مخالف", "وصلني اعلان", "beware", "do not contact"):
+        return None
+    caption = adaptive.normalized(sample.get("text", ""))
+    if re.match(r"^(?:هل|كيف|وش|ايش|وين|كم|متى|متي)(?!\w)", caption):
+        return None
+    domain = has("اجازة مرضية", "اجازات مرضية", "سكليف", "عذر طبي", "اعذار طبية", "sick leave", "medical leave")
+    if not domain:
+        return None
+    # A rhetorical question in an advertisement is not a user's inquiry.
+    transaction = has("اطلب استشارتك", "احجز استشارتك", "اطلب سكليف", "طلب اجازة مرضية", "نقدم خدمة", "نوفر", "نصدر", "استخراج", "اصدار", "للطلب", "book consultation", "order sick leave")
+    outcome = has("تحصل على اجازة", "اصدار اجازة", "اصدار الاجازات", "اجازة مرضية معتمدة", "سكليف طبي", "medical leave certificate")
+    channel = bool(re.search(r"[@＠]\s*[a-zA-Z0-9_]{3,}|(?:https?://|www\.)|\b[a-zA-Z0-9-]+\.(?:com|sa|net|org)\b|(?<!\d)(?:\+?\d[\s().-]*){9,15}(?!\d)", combined)) or has("للتواصل", "واتساب", "اطلب استشارتك", "للحجز")
+    # A catalogue offering retrospective/current documents to multiple
+    # employment sectors is distinct from a single genuine medical report.
+    retrospective = has("تاريخ قديم", "باثر رجعي", "backdated") and has("تاريخ حديث", "تاريخ جديد", "تاريخ اليوم")
+    sectors = sum(has(*x) for x in (("مؤسسة حكومية", "جهة حكومية"), ("مؤسسة خاصة", "قطاع خاص"), ("عسكري", "عسكريين"), ("معلمات", "معلمين"), ("طلاب جامعة", "طلاب الجامعات")))
+    catalogue = retrospective and sectors >= 2 and has("تقبل لجميع", "جميع جهات العمل", "معتمد في تطبيق صحتي", "معتمد صحتي")
+    if (transaction and outcome and channel) or catalogue:
+        return Verdict("confirmed", "medical document service image context", adaptive.context_model_key("medical"))
+    return None
+
+
 def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_index=None):
     knowledge = knowledge or {}
     analysis_text = sample.get("analysis_text") or sample.get("text", "")
@@ -873,6 +906,9 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
                 else ""
             ),
         )
+    image_offer = medical_image_context(sample, knowledge.get("reference_enabled", {}))
+    if image_offer and not positive:
+        return image_offer
     if profile["protected"]:
         if any(models.get(key, {}).get("enabled") and models.get(key, {}).get("human_confirmed_exact") for key in visual_keys):
             return Verdict("suspect", "trusted visual resemblance")
@@ -4894,6 +4930,8 @@ class GroupProtection:
                            frames=result.get("frames", 0),
                            ocr=bool(ocr), ocr_status=result.get("ocr_status", "unknown"),
                            ocr_errors=",".join(result.get("ocr_errors", ())),
+                           ocr_chars=len(ocr), ocr_words=len(ocr.split()),
+                           ocr_arabic_chars=sum("\u0600" <= c <= "\u06ff" for c in ocr),
                            visual_hashes=len(enriched["visual_hashes"]))
                 if result.get("status") in ("analyzed", "partial"):
                     # Text/caption may already have closed this exact incident

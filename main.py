@@ -574,27 +574,22 @@ def _snapshot_digest(data):
 
 
 def _meaningful_digest(data):
-    meaningful = copy.deepcopy(
-        {
-            key: value
-            for key, value in data.items()
-            if key not in ("_state_meta", "panel_state")
-        }
-    )
-    for record in meaningful.get("admin_settings", {}).values():
-        if isinstance(record, dict):
-            record.pop("logs", None)
-    for session in meaningful.get("sessions", {}).values():
-        if isinstance(session, dict):
-            for key in (
-                "picker_msg_id",
-                "panel_msg_id",
-                "preview_action_msg_id",
-                "_published_chat_ids",
-                "_delivery_incomplete_chats",
-                "_publication_uncertain",
-            ):
-                session.pop(key, None)
+    # Only copy the records we filter. canonical_sets below constructs a
+    # fresh tree, so copying every knowledge entry twice is unnecessary.
+    meaningful = {key: value for key, value in data.items()
+                  if key not in ("_state_meta", "panel_state")}
+    if isinstance(meaningful.get("admin_settings"), dict):
+        meaningful["admin_settings"] = {
+            key: {k: v for k, v in rec.items() if k != "logs"}
+            if isinstance(rec, dict) else rec
+            for key, rec in meaningful["admin_settings"].items()}
+    excluded = {"picker_msg_id", "panel_msg_id", "preview_action_msg_id",
+                "_published_chat_ids", "_delivery_incomplete_chats", "_publication_uncertain"}
+    if isinstance(meaningful.get("sessions"), dict):
+        meaningful["sessions"] = {
+            key: {k: v for k, v in rec.items() if k not in excluded}
+            if isinstance(rec, dict) else rec
+            for key, rec in meaningful["sessions"].items()}
 
     def canonical_sets(value):
         if isinstance(value, dict):
