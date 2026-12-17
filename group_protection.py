@@ -3846,7 +3846,7 @@ class GroupProtection:
         if not item:
             return "الحالة غير متاحة؛ ارجع إلى قائمة المخالفات.", None
         sample = self.incident_sample(item) or {}
-        body = sample.get("text") or ("صورة أو وسائط؛ راجع القرينة الأصلية إن توفرت." if sample.get("attachments") else sample.get("analysis_text") or "لا يوجد نص محفوظ.")
+        body = sample.get("text") or ("صورة أو وسائط — الأصل غير متاح في هذه البطاقة." if sample.get("attachments") else sample.get("analysis_text") or "لا يوجد نص محفوظ.")
         body = re.sub(r"https?://[^\s<>]+", "[رابط في الأصل]", body).replace("@", "＠")
         results = item.get("results", {})
         lines = ["<b>🛡️ OK | مركز الرصد والحماية</b>",
@@ -3858,12 +3858,14 @@ class GroupProtection:
         if item.get("target_is_admin"):
             lines.append("⚠️ المخالفة صادرة من حساب مشرف؛ إزالة الإشراف مسؤولية الإدارة.")
         if item.get("decision"):
-            lines.append(html.escape(self.outcome(item, moderator_view=True)))
+            if item.get("status") == "protected_account_no_action":
+                lines.append("لم تنفذ عقوبة: الحساب مستثنى من الحماية.")
+            lines.append("القرار: " + ("محتوى سليم" if item.get("decision") == "safe" else "محتوى مخالف"))
         if not self.review_complete(item):
             lines[0] = "<b>🚨 OK | مخالفات تتطلب تدخلك</b>" if not item.get("decision") else lines[0]
-        if not item.get("decision") and not item.get("context_resolved_by"):
-            lines += ["<b>مقتطف للمراجعة</b>",
-                      "<blockquote>" + html.escape(body[:350]) + ("…" if len(body) > 350 else "") + "</blockquote>"]
+        if not item.get("context_resolved_by"):
+            lines += ["<b>دليل المخالفة</b>",
+                      "<blockquote>" + html.escape(body[:1800]) + ("…" if len(body) > 1800 else "") + "</blockquote>"]
         _, link_note = self.original_message_link(item)
         if not item.get("decision") and not item.get("context_resolved_by"):
             lines.append(html.escape(link_note))

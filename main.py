@@ -6628,6 +6628,13 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
     elif not text.startswith(plain_brand) and not re.match(r"^(?:<b>)?[🛡️🚨]+\s*OK\s*\|", text):
         text = plain_brand + "\n━━━━━━━━━━━━\n" + text
     reply_markup = _admin_navigation_markup(getattr(query, "data", ""), reply_markup, uid)
+    if getattr(query, "data", "").startswith(("protect:access:cap:", "protect:access:full:", "protect:access:support:")):
+        try:
+            await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+            return True
+        except Exception as exc:
+            if "not modified" in str(exc).lower():
+                return True
     try:
         sent = await query.message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
     except Exception as exc:

@@ -180,7 +180,7 @@ class ProtectionConsole:
             return groups
         grant = self.h["_admin_delegates"]().get(str(uid))
         if not isinstance(grant, dict) or grant.get("active") is not True or grant.get("protection_central", True) is not True:
-            return set()
+            return {cid for cid in groups if self.grants().get(str(uid), {}).get("active") and set(CAPABILITIES) <= set(self.grants().get(str(uid), {}).get("groups", {}).get(str(cid), []))}
         if self.h["_admin_delegates"]().get(str(uid)) is not grant or not grant.get("active"):
             return set()
         scope = grant.get("protection_groups")
@@ -665,7 +665,7 @@ class ProtectionConsole:
         try:
             async with self.lock:
                 data = await self.projection(context.bot, uid)
-                if not data or uid == self.h.get("TG_BACKUP_CHAT_ID"):
+                if not data or data.get("public") or uid == self.h.get("TG_BACKUP_CHAT_ID"):
                     await update.effective_message.reply_text("🛡️ OK | لا تملك صلاحية عرض لوحة الحماية.")
                 else:
                     _, raw = await self.image(data)
@@ -839,8 +839,20 @@ class ProtectionConsole:
             if page: nav.append(("السابق", f"protect:access:user:{target}:{page-1}"))
             if (page+1)*6 < len(groups): nav.append(("التالي", f"protect:access:user:{target}:{page+1}"))
             if nav: rows.append(nav)
-            rows += [[("سحب جميع الصلاحيات", f"protect:access:revoke:{target}")], [("رجوع إلى المفوضين", "protect:access:list:0")]]
+            rows += [[("منح جميع صلاحيات الحماية والدعم", f"protect:access:full:{target}")], [("الدعم التقني: " + ("✓" if str(target) in self.h["global_settings"].get("ok_support_staff", []) else "○"), f"protect:access:support:{target}")], [("سحب جميع الصلاحيات", f"protect:access:revoke:{target}")], [("رجوع إلى المفوضين", "protect:access:list:0")]]
+            memberships = []
+            async def membership(cid):
+                try:
+                    member = await asyncio.wait_for(bot.get_chat_member(cid, target), timeout=2)
+                    if member.status not in ("left", "kicked") and (member.status != "restricted" or getattr(member, "is_member", False)):
+                        return self.p.group_title(cid)
+                except Exception:
+                    pass
+            if getattr(query, "data", "").startswith("protect:access:user:"):
+                memberships = [v for v in await asyncio.gather(*(membership(cid) for cid in groups[:32])) if v]
             text = f"تفويض {self.p.actor_name(target)}\nاختر صلاحيات كل مجموعة. المشاهدة لا تمنح التنفيذ."
+            if memberships:
+                text += "\nعضوية مؤكدة: " + "، ".join(memberships)[:700]
         await self.h["_panel_replace"](query, text, reply_markup=self.p.markup(rows))
 
     async def access_callback(self, query, bot, uid, data):
@@ -885,13 +897,27 @@ class ProtectionConsole:
                 reply_markup=self.p.markup([[("إلغاء", "protect:access:list:0")]]))
             return
         self.inputs.pop(uid, None)
-        if action in ("cap", "revoke"):
+        if action in ("cap", "revoke", "full", "support"):
             target = int(data[3])
             if target <= 0 or self.h["_is_bot_owner"](target):
                 return
             grant = self.grants().setdefault(str(target), {"active": True, "groups": {}})
+            import copy
+            old_grant = copy.deepcopy(grant)
+            settings = self.h["global_settings"]
+            old_staff = list(settings.get("ok_support_staff", []))
+            staff = set(old_staff)
             if action == "revoke":
                 grant["active"] = False
+                staff.discard(str(target))
+                delegate = self.h["_admin_delegates"]().get(str(target), {})
+                if delegate.get("active"):
+                    delegate["protection_central"] = False
+            elif action == "full":
+                grant.update(active=True, groups={str(cid): sorted(CAPABILITIES) for cid in self.groups()})
+                staff.add(str(target))
+            elif action == "support":
+                staff.symmetric_difference_update({str(target)})
             else:
                 cid, cap = int(data[4]), data[5]
                 if cid not in self.groups() or cap not in CAPABILITIES:
@@ -900,15 +926,26 @@ class ProtectionConsole:
                 caps.symmetric_difference_update({cap})
                 grant["groups"][str(cid)] = sorted(caps)
                 grant["active"] = True
+            settings["ok_support_staff"] = sorted(staff)
             grant.update(revision=secrets.token_hex(8), actor_id=uid, at=time.time())
             if not await self.p.persist(bot):
                 # A failed grant is denied; a revocation remains denied locally.
-                grant["active"] = False
+                if action != "revoke":
+                    grant.clear(); grant.update(old_grant)
+                    settings["ok_support_staff"] = old_staff
                 self.h["save_state"](sync=True)
+                self.h["_request_remote_checkpoint"]()
+                await query.message.reply_text("🛡️ OK | لم يتأكد حفظ الصلاحيات؛ أعد المحاولة بعد نجاح النسخ الاحتياطي.")
+                return
+            if action in ("full", "revoke", "support"):
+                try:
+                    await bot.send_message(chat_id=target, text="🛡️ OK | مركز إدارة الصلاحيات\n" + ("تم سحب صلاحيات الحماية والدعم." if action == "revoke" else "تم تحديث صلاحياتك الإدارية. أرسل Ox لفتح لوحة الحماية، أو /cc للدعم التقني."))
+                except Exception as exc:
+                    self.h["logger"].warning("delegate_notice_failed type=%s", type(exc).__name__)
             await self.remove_panel(bot, target, workspace=True)
             self.dirty = True
-            if action == "cap":
-                await self.access_page(query, bot, uid, target, int(data[6]))
+            if action != "revoke":
+                await self.access_page(query, bot, uid, target, int(data[6]) if action == "cap" else 0)
             else:
                 await self.access_page(query, bot, uid)
             return
