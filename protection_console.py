@@ -660,6 +660,10 @@ class ProtectionConsole:
             await update.effective_message.reply_text("🛡️ OK | مركز الرصد والحماية\nالخدمة متوقفة مؤقتاً أثناء التحديث.")
             from telegram.ext import ApplicationHandlerStop
             raise ApplicationHandlerStop
+        if not self.h["_is_bot_owner"](uid) and not any([await self.allowed(context.bot, uid, cap) for cap in CAPABILITIES]):
+            await update.effective_message.reply_text("🛡️ OK | مركز الحماية متاح بتصريح إداري فقط.")
+            from telegram.ext import ApplicationHandlerStop
+            raise ApplicationHandlerStop
         # Editing a pinned message cannot bring it to the bottom of the chat.
         # Send an explicit, current view without changing the canonical pin.
         try:
@@ -813,7 +817,6 @@ class ProtectionConsole:
         rows = []
         if not target:
             rows.append([("منح صلاحية أو تعديل نطاقها", "protect:access:input")])
-            rows.append([("إدارة صلاحية الدعم التقني والاعتراض", "oks:access")])
             entries = sorted((int(key), value) for key, value in {**self.grants(), **self.h["_admin_delegates"]()}.items() if str(key).isdigit() and value.get("active"))
             page = min(max(0, page), max(0, (len(entries)-1)//8))
             for user, _ in entries[page*8:page*8+8]:
@@ -935,7 +938,7 @@ class ProtectionConsole:
                     settings["ok_support_staff"] = old_staff
                 self.h["save_state"](sync=True)
                 self.h["_request_remote_checkpoint"]()
-                await query.message.reply_text("🛡️ OK | لم يتأكد حفظ الصلاحيات؛ أعد المحاولة بعد نجاح النسخ الاحتياطي.")
+                await query.message.reply_text("🛡️ OK | لم يتأكد الحفظ. " + ("تم إيقاف الصلاحيات محلياً." if action == "revoke" else "لم تُفعّل الصلاحيات؛ أعد الحفظ بعد تأكيد النسخ."))
                 return
             if action in ("full", "revoke", "support"):
                 try:
@@ -1004,7 +1007,20 @@ class ProtectionConsole:
                         matches[user.id] = user.full_name
                 if matches:
                     break
-        rows = [[(f"{name[:35]} — {target}", f"protect:access:user:{target}:0")] for target, name in sorted(matches.items())[:20]]
+        rows = []
+        semaphore = asyncio.Semaphore(4)
+        async def identity_group(cid, target):
+            async with semaphore:
+                try:
+                    member = await asyncio.wait_for(context.bot.get_chat_member(cid, target), timeout=2)
+                    if member.status not in ("left", "kicked") and (member.status != "restricted" or getattr(member, "is_member", False)):
+                        return self.p.group_title(cid)
+                except Exception:
+                    return None
+        for target, name in sorted(matches.items())[:5]:
+            groups = [g for g in await asyncio.gather(*(identity_group(cid, target) for cid in sorted(self.groups())[:32])) if g]
+            label = f"{name[:25]} — {target} | " + ("، ".join(groups)[:65] if groups else "لم تتأكد العضوية")
+            rows.append([(label, f"protect:access:user:{target}:0")])
         rows.append([("بحث جديد", "protect:access:input"), ("رجوع إلى المفوضين", "protect:access:list:0")])
         # A user message is not a callback: never reuse the obsolete query.
         text = "اختر الحساب لتأكيد هويته قبل منح الصلاحيات." if matches else "لم يُعثر على حساب معروف مطابق. أرسل الرقم أو حوّل رسالة بهوية ظاهرة، أو اطلب من العضو فتح البوت."

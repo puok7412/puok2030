@@ -2237,11 +2237,9 @@ class GroupProtection:
             return False
         if cid in await self.console.central_scope(bot, uid):
             return True
-        if capability in ("execute", "decide"):
-            return False
         if not await self.console.may(bot, uid, cid, capability):
             return False
-        if capability in ("live", "details"):
+        if capability in ("live", "details", "execute", "decide"):
             return True
         try:
             member = await bot.get_chat_member(cid, uid)
@@ -3117,6 +3115,10 @@ class GroupProtection:
         if source:
             current["sender_kind"] = source["sender_kind"]
         current["kind"] = kind
+        evidence = getattr(self, "review_photos", {}).get(f"{cid}:{mid}")
+        if evidence and evidence[0] == proof:
+            current["review_photo_id"] = evidence[1]
+        current["review_evidence"] = {"text": sample.get("text", "")[:8192], "attachments": list(sample.get("attachments", [])), "analysis_text": sample.get("analysis_text", "")[:2048]}
         self.compact_samples()
         return current
 
@@ -3825,12 +3827,12 @@ class GroupProtection:
         # Evidence is private, scoped and never forwarded to ordinary members.
         source = item.get("source") or {}
         evidence = getattr(self, "review_photos", {}).get(f"{item['chat_id']}:{item['message_id']}")
-        photo = evidence[1] if evidence and evidence[0] == item.get("proof") else None
+        photo = evidence[1] if evidence and evidence[0] == item.get("proof") else item.get("review_photo_id")
         sample = self.incident_sample(item) or {}
-        if (not photo or source.get("proof") != item.get("proof")
+        if (not photo or (not item.get("review_photo_id") and source.get("proof") != item.get("proof"))
                 or semantic_analysis.free_visual_child_hold(sample.get("text", ""))
                 or "sexual/minors" in (sample.get("free_ai_scores") or {})
-                or item["chat_id"] not in await self.console.central_scope(bot, uid)
+                or item["chat_id"] not in await self.console.allowed(bot, uid, "details")
                 or not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide")):
             return False
         try:
@@ -3845,7 +3847,7 @@ class GroupProtection:
         item = state.get("incidents", {}).get(ids[0]) if len(ids)==1 else None
         if not item:
             return "الحالة غير متاحة؛ ارجع إلى قائمة المخالفات.", None
-        sample = self.incident_sample(item) or {}
+        sample = self.incident_sample(item) or item.get("review_evidence") or {}
         body = sample.get("text") or ("صورة أو وسائط — الأصل غير متاح في هذه البطاقة." if sample.get("attachments") else sample.get("analysis_text") or "لا يوجد نص محفوظ.")
         body = re.sub(r"https?://[^\s<>]+", "[رابط في الأصل]", body).replace("@", "＠")
         results = item.get("results", {})
@@ -6270,8 +6272,6 @@ class GroupProtection:
     async def pending_scope(self, bot, uid, capability="decide"):
         """Expose existing decision/execution grants, retaining live role checks."""
         scope = set(await self.console.central_scope(bot, uid))
-        if capability in ("decide", "execute"):
-            return scope
         for cid in await self.console.allowed(bot, uid, capability) - scope:
             if await self.authorized(bot, uid, cid, group_only=True, capability=capability):
                 scope.add(cid)
@@ -6355,7 +6355,7 @@ class GroupProtection:
             if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute" if item.get("decision") else "decide"):
                 continue
             source = self.sources.get(f"{item['chat_id']}:{item['message_id']}")
-            if source and source.get("proof") == proof and item.get("source", {}).get("generation") == self.generation:
+            if source and source.get("proof") == proof and (item.get("source") or {}).get("generation") == self.generation and not (item.get("target_is_admin") and item.get("results", {}).get("delete") is True):
                 continue
             # Never touch incident['results'], status, proof, decision or knowledge.
             changes.append((item, copy.deepcopy(item.get("administrative_closure"))))
@@ -6667,7 +6667,7 @@ class GroupProtection:
         if incident_pending(item) and item.get("corrected_decision") == "safe":
             text += "\nالرسالة سليمة؛ تحقق من القيود المتبقية وقرارات المجموعة قبل رفعها."
         rows.append([("رجوع إلى نفس الصفحة", f"protect:cases:{bucket}:{page}:{scope}")])
-        if (self.incident_sample(item) or {}).get("attachments"):
+        if (self.incident_sample(item) or item.get("review_evidence") or {}).get("attachments") or item.get("review_photo_id"):
             attached = await self.send_review_photo(bot, uid, item)
             text += "\n\n" + ("القرينة المرئية أرسلت بالخاص." if attached else "القرينة المرئية غير متاحة؛ راجع الأصل قبل الاعتماد.")
         await self.h["_panel_replace"](query, text, reply_markup=self.markup(rows), parse_mode="HTML")
@@ -6694,6 +6694,10 @@ class GroupProtection:
                                       "تأكد رفع القيد." if ok else "لم يتأكد رفع القيد؛ راجع صلاحيات المجموعة.")
                 return
             if op == "r":
+                if item.get("target_is_admin") and item.get("results", {}).get("delete") is True:
+                    count, reason = await self.close_historical_batch(bot, uid, [(iid, item["proof"])])
+                    await self.cases_page(query, bot, uid, origin["bucket"], origin["page"], origin["scope"], "تم الإغلاق الإداري دون تقييد المشرف." if count else "تعذر تأكيد الإغلاق؛ النسخ الاحتياطي قيد الانتظار.")
+                    return
                 if (item.get("decision") == "violation" and incident_pending(item) and not item.get("corrected_decision")
                         and item.get("status") not in self.HISTORICAL_UNEXECUTABLE
                         and item.get("source", {}).get("generation") == self.generation):

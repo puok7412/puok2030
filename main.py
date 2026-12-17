@@ -8638,6 +8638,7 @@ async def _send_checkpoint_document(bot, payload, name, caption):
             document=document,
             caption=caption,
             disable_content_type_detection=True,
+            connect_timeout=15, read_timeout=60, write_timeout=90, pool_timeout=15,
         )
     except RetryAfter as exc:
         seconds = exc.retry_after
@@ -8752,17 +8753,17 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             ):
                 resolved = await _find_referenced_upload(bot, chat, intent)
                 if resolved is None:
-                    _LAST_BACKUP_RESULT = {
-                        "ok": False,
-                        "reason": "upload_outcome_uncertain",
-                        "manual_review_required": True,
-                    }
-                    if reason != "automatic" and _STARTED:
-                        _schedule_backup_failure(application)
-                    return False
-                pending = resolved
-                _backup_tracking()["pending_upload"] = copy.deepcopy(resolved)
-                _finish_upload_intent(_backup_tracking(), resolved["sha256"])
+                    # An unreferenced upload cannot be discovered via Bot API history.
+                    # Retry only through the existing bounded scheduled backoff.
+                    if reason not in ("automatic", "protection") or not tracker.get("attempts"):
+                        _LAST_BACKUP_RESULT = {"ok": False, "reason": "upload_outcome_uncertain"}
+                        return False
+                    logger.warning("backup_uncertain_retry revision=%s", meta.get("revision"))
+                    pending = {}
+                else:
+                    pending = resolved
+                    _backup_tracking()["pending_upload"] = copy.deepcopy(resolved)
+                    _finish_upload_intent(_backup_tracking(), resolved["sha256"])
             if (
                 (
                     pending.get("sha256") == meta["sha256"]
