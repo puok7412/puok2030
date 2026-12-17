@@ -786,7 +786,9 @@ def medical_image_context(sample, enabled):
     # employment sectors is distinct from a single genuine medical report.
     retrospective = has("تاريخ قديم", "باثر رجعي", "backdated") and has("تاريخ حديث", "تاريخ جديد", "تاريخ اليوم")
     sectors = sum(has(*x) for x in (("مؤسسة حكومية", "جهة حكومية"), ("مؤسسة خاصة", "قطاع خاص"), ("عسكري", "عسكريين"), ("معلمات", "معلمين"), ("طلاب جامعة", "طلاب الجامعات")))
-    catalogue = retrospective and sectors >= 2 and has("تقبل لجميع", "جميع جهات العمل", "معتمد في تطبيق صحتي", "معتمد صحتي")
+    document_types = sum(has(*x) for x in (("شهادة صحية", "شهادات صحية"), ("فحص طبي", "فحص تقرير طبي", "تقرير فحص طبي"), ("عذر طبي", "اعذار طبية")))
+    # OCR may lose one column or the second date in a service catalogue.
+    catalogue = (retrospective and sectors >= 2 and has("تقبل لجميع", "جميع جهات العمل", "معتمد في تطبيق صحتي", "معتمد صحتي")) or (has("تاريخ قديم", "باثر رجعي", "backdated") and sectors >= 3 and document_types >= 2)
     if (transaction and outcome and channel) or catalogue:
         return Verdict("confirmed", "medical document service image context", adaptive.context_model_key("medical"))
     return None
@@ -4696,10 +4698,9 @@ class GroupProtection:
             f"🗑️ حذف الرسائل: {'✅' if delete else '❌'}\n"
             f"🚫 تقييد الأعضاء: {'✅' if restrict else '❌'}\n"
             "━━━━━━━━━━━━\n"
-            f"📋 التشخيص:\n{blockers_text}\n\n"
-            "ℹ️ رسائل المالك والمشرفين مستثناة من الرصد تلقائياً. "
-            "اختبار الرصد الحقيقي يكون من حساب عضو عادي برسالة تجريبية آمنة، "
-            "ولا يثبت هذا الفحص وحده أن التصنيف أو الحذف يعملان."
+            f"📋 التشخيص:\n{blockers_text}",
+            reply_markup=self.h["InlineKeyboardMarkup"]([[self.h["InlineKeyboardButton"](
+                "🎧 الدعم الفني", url=f"https://t.me/{me.username}?start=ok_support")]]) if getattr(locals().get("me"), "username", None) else None,
         )
         self.trace("diagnostic", chat.id, result="read_only", configured=configured,
                    effective=effective, armed=armed, delete=delete, restrict=restrict,
