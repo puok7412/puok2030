@@ -280,7 +280,7 @@ class ProtectionConsole:
         elif not data.get("public") and await self.allowed(bot, uid, "details"):
             rows = [[("المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
         if self.h.get("_support_allowed", lambda _: False)(uid):
-            rows.append([("📨 إدارة طلبات التواصل والاعتراض", "oks:staff")])
+            rows.append([("📨 إدارة طلبات الدعم التقني والاعتراض", "oks:staff")])
         if not data.get("public") and not self.always_visible(uid):
             rows.append([("إيقاف لوحتي", "protect:live:hide")])
         # A persisted nonce identifies this bot's panel after an uncertain send.
@@ -649,13 +649,17 @@ class ProtectionConsole:
 
     async def ox(self, update, context):
         """Consume only the standalone private shortcut outside input workflows."""
-        if (self.h["_release_locked"]() or not update.effective_user
+        if (not update.effective_user
                 or update.effective_chat.type != "private"
                 or (getattr(update.effective_message, "text", "") or "").strip().casefold() != "ox"):
             return False
         uid = update.effective_user.id
         context.user_data.pop("ok_support_draft", None)
         self.h["logger"].info("security_shortcut_received uid=%s", uid)
+        if self.h["_release_locked"]():
+            await update.effective_message.reply_text("🛡️ OK | مركز الرصد والحماية\nالخدمة متوقفة مؤقتاً أثناء التحديث.")
+            from telegram.ext import ApplicationHandlerStop
+            raise ApplicationHandlerStop
         result = await self.open(update, context)
         if not result:
             await update.effective_message.reply_text("🛡️ OK | تعذر فتح لوحة الحماية أو لا تملك صلاحية الدخول. حاول مجدداً.")
@@ -773,7 +777,7 @@ class ProtectionConsole:
         rows = []
         if not target:
             rows.append([("منح صلاحية أو تعديل نطاقها", "protect:access:input")])
-            rows.append([("إدارة صلاحية التواصل والاعتراض", "oks:access")])
+            rows.append([("إدارة صلاحية الدعم التقني والاعتراض", "oks:access")])
             entries = sorted((int(key), value) for key, value in {**self.grants(), **self.h["_admin_delegates"]()}.items() if str(key).isdigit() and value.get("active"))
             page = min(max(0, page), max(0, (len(entries)-1)//8))
             for user, _ in entries[page*8:page*8+8]:

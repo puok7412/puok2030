@@ -4717,7 +4717,7 @@ class GroupProtection:
             "━━━━━━━━━━━━\n"
             f"📋 التشخيص:\n{blockers_text}",
             reply_markup=self.h["InlineKeyboardMarkup"]([[self.h["InlineKeyboardButton"](
-                "📨 مركز التواصل", url=f"https://t.me/{me.username}?start=ok_support")]]) if getattr(locals().get("me"), "username", None) else None,
+                "📨 مركز الدعم التقني", url=f"https://t.me/{me.username}?start=ok_support")]]) if getattr(locals().get("me"), "username", None) else None,
         )
         async def cleanup_success():
             await asyncio.sleep(30)
