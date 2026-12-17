@@ -1326,6 +1326,7 @@ class GroupProtection:
         if fresh and state["groups"][key]["mode"] != "OFF":
             state["enabled"] = True
             self.knowledge(create=True)
+        checkpoint_started = time.perf_counter()
         if not self.h["save_state"](sync=True):
             state["groups"].pop(key, None)
             if fresh:
@@ -2208,6 +2209,7 @@ class GroupProtection:
         if not self.h["save_state"](sync=True):
             self.h["logger"].warning("protection_checkpoint result=local_failed")
             return False
+        self.h["logger"].info("protection_local_checkpoint duration_ms=%.1f", (time.perf_counter()-checkpoint_started)*1000)
         if not wait_remote:
             self.h["_request_remote_checkpoint"]()
             return True  # Local journal only; never label this a remote commit.
@@ -2766,8 +2768,6 @@ class GroupProtection:
                 profile.get("signals", ())
             )
             candidate_keys = set(exact_keys)
-            for topic in topics:
-                candidate_keys.update(self.security_topics.get(topic, ()))
             candidates = []
             excluded = set(state.get("cross_group_excluded", ()))
             excluded.update(state.get("central_excluded", ()))
@@ -2788,10 +2788,10 @@ class GroupProtection:
                     or not source.get("user_id")
                 ):
                     continue
-                if key not in exact_keys:
-                    other_topics = set(record.get("topics", ()))
-                    if len(topics & other_topics) < 2:
-                        continue
+                if (source.get("user_id") != incident.get("user_id")
+                        or record.get("sample", {}).get("exact_fingerprint") != exact
+                        or source.get("generation") != self.generation):
+                    continue
                 current = self.sources.get(key)
                 if not current or current.get("proof") != source.get("proof"):
                     continue
@@ -2873,8 +2873,8 @@ class GroupProtection:
                     skipped += 1
                     continue
                 existing_id = self.incident_id(cid, source["message_id"])
-                existing = fresh.get("incidents", {}).get(existing_id)
-                if existing and existing.get("decision"):
+                existing = fresh.get("incidents", {}).get(fresh.get("message_incidents", {}).get(existing_id, existing_id))
+                if existing and (existing.get("decision") or existing.get("corrected_decision") or existing.get("context_resolved_by")):
                     self.cross_action_claims[claim] = time.monotonic()
                     skipped += 1
                     continue
@@ -3498,13 +3498,15 @@ class GroupProtection:
             return
         for key in list(self.security_exact.get(exact, ())):
             state = self.state() or {}
-            if self.h["_release_locked"]() or state.get("emergency_stop") or parent.get("corrected_decision") == "safe":
+            if (self.h["_release_locked"]() or state.get("emergency_stop") or not state.get("cross_group_cleanup_enabled")
+                    or state.get("incidents", {}).get(parent["id"], {}).get("corrected_decision") == "safe"):
                 return
             record = self.security_index.get(key) or {}
             source = record.get("source", {})
             cid = source.get("chat_id")
             if (not cid or cid == parent["chat_id"] or source.get("user_id") != parent["user_id"]
                     or self.mode(cid) != "ENFORCE" or cid not in self.armed
+                    or state.get("groups", {}).get(str(cid), {}).get("cross_group_cleanup") is not True
                     or str(cid) in set(state.get("central_excluded", ())) | set(state.get("cross_group_excluded", ()))
                     or source.get("generation") != self.generation or source.get("sender_kind") == "channel"):
                 continue
@@ -5459,6 +5461,109 @@ class GroupProtection:
                 incident["status"] = "protected_account_no_action"
                 return
 
+            async def guard():
+                active = self.state()
+                if verdict.learning_id:
+                    learned = self.cached_auto_entry(verdict.learning_id)
+                    if learned.get("enabled") is not True or learned.get("corrected_safe") is True:
+                        return False
+                model = (active["models"].get(verdict.model) or self.records.cached("models", verdict.model) or incident.get("rule_snapshot")) if active else None
+                if model:
+                    model = {**model, **active.get("record_overrides", {}).get(f"models:{verdict.model}", {})}
+                behavioral = bool(incident.get("behavioral_policy"))
+                builtin_context = verdict.model in {
+                    adaptive.context_model_key(category)
+                    for category in ("medical", "financial", "sexual", "promotion")
+                }
+                approved_review = (moderator_review and incident.get("decision") == "violation"
+                                   and incident.get("decision_saved") is True and incident.get("manual_authorized") is True
+                                   and incident.get("corrected_decision") != "safe")
+                source = self.sources.get(f"{cid}:{mid}")
+                if (
+                    (
+                        not behavioral
+                        and not builtin_context
+                        and not approved_review
+                        and (not model or not model.get("enabled"))
+                    )
+                    or not self.execution_enabled(incident, generation)
+                    or (source and source["proof"] != incident["proof"])
+                ):
+                    return False
+                actor = incident.get("execution_actor_id") or incident.get("actor_id")
+                if actor and not await self.authorized(bot, actor, cid, group_only=True):
+                    return False
+                operation = incident.get("pending_operation")
+                if operation != "restrict":
+                    # Telegram remains the authority for delete permission; a
+                    # target-member permission lookup is intentionally not a
+                    # prerequisite for deleting an approved source message.
+                    return True
+                if not restriction_ready or not record or existing_restriction:
+                    return False
+                try:
+                    fresh, me = await asyncio.gather(bot.get_chat_member(cid, uid), bot.get_me())
+                    bot_rights = await bot.get_chat_member(cid, me.id)
+                except Exception as exc:
+                    incident["restriction_failure"] = "restriction_guard_failed"
+                    incident["restriction_diagnostic"] = api_diagnostic(exc)
+                    return False
+                return bool(
+                    fresh.status == (
+                        "restricted"
+                        if record.get("previous_status") == "restricted"
+                        else "member"
+                    )
+                    and bot_rights.status == "administrator"
+                    and getattr(bot_rights, "can_restrict_members", False) is True
+                    and (
+                        record.get("previous_status") != "restricted"
+                        or all(
+                            getattr(fresh, name, None) is record["previous"].get(name)
+                            for name in PERMISSIONS
+                        )
+                    )
+                    and self.execution_enabled(incident, generation)
+                )
+
+            # Automatic confirmed messages: journal deletion before fetching
+            # restriction defaults. Keep the existing guard and uncertainty rules.
+            if (not incident.get("actor_id") and not incident.get("execution_actor_id")
+                    and verdict.level == "confirmed" and member is not None
+                    and member.status in ("member", "restricted")
+                    and not incident.get("command_message_id")
+                    and not incident.get("command_message_ids")
+                    and results.get("delete") is not True and not uncertain.get("delete")):
+                incident["pending_operation"] = "delete"
+                if not await self.persist(bot, wait_remote=False):
+                    incident["status"] = "checkpoint_failed"
+                    return
+                delete_started = time.perf_counter()
+                try:
+                    ok = await self.api(bot.delete_message, guard, chat_id=cid, message_id=mid)
+                    results["delete"] = ok is True
+                    if ok is True:
+                        incident.setdefault("confirmed_action_at", {}).setdefault("delete", time.time())
+                except Exception as exc:
+                    absent = exc.__class__.__name__ == "BadRequest" and "message to delete not found" in str(exc).lower()
+                    rejected = exc.__class__.__name__ in ("Forbidden", "BadRequest", "RetryAfter")
+                    results["delete"] = True if absent else False if rejected else None
+                    if absent:
+                        incident["delete_confirmed_absent"] = True
+                    elif not rejected:
+                        uncertain["delete"] = True
+                    incident["failure_reason"] = api_failure(exc)
+                elapsed = round((time.perf_counter() - delete_started)*1000, 1)
+                self.trace("action", cid, mid, operation="delete", result="confirmed" if results.get("delete") is True else "not_confirmed", duration_ms=elapsed, path="early_delete")
+                incident.setdefault("timing_ms", {})["delete"] = elapsed
+                incident.pop("pending_operation", None)
+                if not await self.persist(bot, wait_remote=False):
+                    incident["status"] = "checkpoint_failed"
+                    return
+                if results.get("delete") is not True:
+                    incident["status"] = "action_uncertain" if uncertain.get("delete") else "action_incomplete"
+                    return
+
             preparation_started = time.perf_counter()
             state = self.state()
             key = f"{cid}:{uid}" if uid else None
@@ -5656,71 +5761,6 @@ class GroupProtection:
             if not await self.persist(bot, wait_remote=False):
                 incident["status"] = "checkpoint_failed"
                 return
-
-            async def guard():
-                active = self.state()
-                if verdict.learning_id:
-                    learned = self.cached_auto_entry(verdict.learning_id)
-                    if learned.get("enabled") is not True or learned.get("corrected_safe") is True:
-                        return False
-                model = (active["models"].get(verdict.model) or self.records.cached("models", verdict.model) or incident.get("rule_snapshot")) if active else None
-                if model:
-                    model = {**model, **active.get("record_overrides", {}).get(f"models:{verdict.model}", {})}
-                behavioral = bool(incident.get("behavioral_policy"))
-                builtin_context = verdict.model in {
-                    adaptive.context_model_key(category)
-                    for category in ("medical", "financial", "sexual", "promotion")
-                }
-                approved_review = (moderator_review and incident.get("decision") == "violation"
-                                   and incident.get("decision_saved") is True and incident.get("manual_authorized") is True
-                                   and incident.get("corrected_decision") != "safe")
-                source = self.sources.get(f"{cid}:{mid}")
-                if (
-                    (
-                        not behavioral
-                        and not builtin_context
-                        and not approved_review
-                        and (not model or not model.get("enabled"))
-                    )
-                    or not self.execution_enabled(incident, generation)
-                    or (source and source["proof"] != incident["proof"])
-                ):
-                    return False
-                actor = incident.get("execution_actor_id") or incident.get("actor_id")
-                if actor and not await self.authorized(bot, actor, cid, group_only=True):
-                    return False
-                operation = incident.get("pending_operation")
-                if operation != "restrict":
-                    # Telegram remains the authority for delete permission; a
-                    # target-member permission lookup is intentionally not a
-                    # prerequisite for deleting an approved source message.
-                    return True
-                if not restriction_ready or not record or existing_restriction:
-                    return False
-                try:
-                    fresh, me = await asyncio.gather(bot.get_chat_member(cid, uid), bot.get_me())
-                    bot_rights = await bot.get_chat_member(cid, me.id)
-                except Exception as exc:
-                    incident["restriction_failure"] = "restriction_guard_failed"
-                    incident["restriction_diagnostic"] = api_diagnostic(exc)
-                    return False
-                return bool(
-                    fresh.status == (
-                        "restricted"
-                        if record.get("previous_status") == "restricted"
-                        else "member"
-                    )
-                    and bot_rights.status == "administrator"
-                    and getattr(bot_rights, "can_restrict_members", False) is True
-                    and (
-                        record.get("previous_status") != "restricted"
-                        or all(
-                            getattr(fresh, name, None) is record["previous"].get(name)
-                            for name in PERMISSIONS
-                        )
-                    )
-                    and self.execution_enabled(incident, generation)
-                )
 
             self.trace("action_preparation", cid, mid, duration_ms=round((time.perf_counter()-preparation_started)*1000, 1))
             ChatPermissions = self.h["ChatPermissions"]

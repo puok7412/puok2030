@@ -128,9 +128,20 @@ def _ocr(image: Any, *, diagnostics=None) -> str:
         if max(gray.size) < 1200:
             scale = min(2.0, 1200 / max(gray.size))
             gray = gray.resize((int(gray.width * scale), int(gray.height * scale)))
+        started = time.monotonic()
         text = pytesseract.image_to_string(
             gray, lang="ara+eng", config="--oem 1 --psm 11", timeout=OCR_TIMEOUT_SECONDS
         )[:8192]
+        remaining = OCR_TIMEOUT_SECONDS - (time.monotonic() - started)
+        if len(text.strip()) < 24 and remaining > .5:
+            try:
+                alternate = pytesseract.image_to_string(
+                    gray, lang="ara+eng", config="--oem 1 --psm 6", timeout=remaining
+                )[:8192]
+                if len(alternate.strip()) > len(text.strip()):
+                    text = alternate
+            except Exception:
+                pass  # Retain the successful first pass.
         if diagnostics is not None:
             diagnostics["status"] = "text" if text.strip() else "no_text"
         return text
