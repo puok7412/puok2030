@@ -6237,7 +6237,7 @@ class GroupProtection:
             rows = [rows[index] for index in (0, 2, 3, 4)]
         elif not settings_owner:
             rows = [row for row in rows if row[0][1] != "protect:settingshub"]
-        return self.markup(rows)
+        return self.markup(rows + [[("✖️ إغلاق القائمة", "protect:close_ui")]])
 
     async def scoped_groups(self, bot, uid):
         return sorted(await self.console.allowed(bot, uid, "details") | await self.console.allowed(bot, uid, "execute")
@@ -6265,7 +6265,7 @@ class GroupProtection:
             rows.append([("مراجعة المحتوى", "protect:cases:p:0:0")])
         if await self.console.allowed(bot, uid, "details"):
             rows += [[("المخالفات المعالجة", "protect:cases:h:0:0")], [("تقارير الحماية", "protect:reporthub")]]
-        return self.markup(rows)
+        return self.markup(rows + [[("✖️ إغلاق القائمة", "protect:close_ui")]])
 
     # Historical incidents have persisted moderator verdicts, but their original
     # Telegram messages are not present in this runtime's trusted source cache.
@@ -7037,16 +7037,33 @@ class GroupProtection:
             await answer("غير متاح هنا", show_alert=True)
             return
         panel = self.console.panels().get(str(uid), {})
+        if data[1] == "close_ui":
+            # Close only this menu, never stop protection or remove the canonical pin.
+            if query.message.message_id == panel.get("message_id"):
+                return
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            active = self.h.get("_ACTIVE_ADMIN_UI", {})
+            if active.get(uid) == (uid, query.message.message_id):
+                active.pop(uid, None)
+            return
         if data[1] == "live":
             await answer()
-            if data[2] == "hide":
+            if data[2] == "close":
+                if query.message.message_id == panel.get("message_id") and await self.console.allowed(context.bot, uid, "live"):
+                    async with self.console.lock:
+                        await self.console.remove_panel(context.bot, uid, workspace=True)
+                    self.h.get("_ACTIVE_ADMIN_UI", {}).pop(uid, None)
+            elif data[2] == "hide":
                 if not self.console.always_visible(uid):
                     await self.console.remove_panel(context.bot, uid)
             elif data[2] in ("theme", "style", "report", "delegates"):
                 if not await self.console.allowed(context.bot, uid, "live"):
                     return
                 if data[2] == "theme":
-                    await query.message.reply_text("🎨 OK | تخصيص مظهر اللوحة", reply_markup=self.markup([[(label, "protect:live:style:" + key)] for key, label in (("original", "المظهر الأصلي"), ("night", "الأمني الليلي"), ("blue", "الأزرق التقني"), ("emerald", "الزمردي"))]))
+                    await query.message.reply_text("🎨 OK | تخصيص مظهر اللوحة", reply_markup=self.markup([[(label, "protect:live:style:" + key)] for key, label in (("original", "المظهر الأصلي"), ("night", "الأمني الليلي"), ("blue", "الأزرق التقني"), ("emerald", "الزمردي"))] + [[("✖️ إغلاق القائمة", "protect:close_ui")]]))
                 elif data[2] == "style" and len(data) == 4 and data[3] in ("original", "night", "blue", "emerald"):
                     panel["theme"] = data[3]
                     if await self.persist(context.bot, wait_remote=False):

@@ -2339,6 +2339,9 @@ async def push_panel(
         else keyboard_ready_options(sess, get_settings(chat_id), chat_id)
     )
 
+    if not any(b.callback_data == "publish_close" for row in kb.inline_keyboard for b in row):
+        kb = InlineKeyboardMarkup([list(row) for row in kb.inline_keyboard] + [[InlineKeyboardButton("✖️ إغلاق القائمة", callback_data="publish_close")]])
+
     # نص منسّق Markdown عادي (بدون \\n)
     text = f"📋 *لوحة المنشور*\n{header_text}\n\n{status_text(sess, chat_id)}"
 
@@ -2959,6 +2962,8 @@ async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE, *, 
         )]
         if buttons:
             rows.append(buttons)
+    if sess.stage != "publishing" and user_id not in _PUBLISHING_USERS:
+        rows.append([InlineKeyboardButton("✖️ إغلاق القائمة", callback_data="publish_close")])
     keyboard = InlineKeyboardMarkup(rows)
     sent = await context.bot.send_message(
         chat_id=user_id, text=welcome, parse_mode=ParseMode.HTML,
@@ -3429,6 +3434,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     s = get_settings(user_id)
     sess = sessions.get(user_id)
     if user_id in _PUBLISHING_USERS:
+        return
+
+    if data == "publish_close":
+        if query.message.chat_id == user_id and sess and query.message.message_id in (sess.panel_msg_id, getattr(sess, "picker_msg_id", None), getattr(sess, "preview_action_msg_id", None)):
+            await query.edit_message_reply_markup(reply_markup=None)
         return
 
     # لوج تشخيصي
@@ -6569,6 +6579,8 @@ def _admin_navigation_markup(route, markup, uid):
                     and button.callback_data == "panel:back"
                     and any(word in button.text for word in ("رجوع", "عودة"))):
                 button = InlineKeyboardButton(button.text, callback_data=parent)
+            if not _is_bot_owner(uid) and (button.callback_data or "").startswith(("panel:", "perm:")):
+                continue
             navigation = any(word in button.text for word in ("رجوع", "عودة", "الرئيسية"))
             if navigation and button.callback_data in seen_navigation:
                 continue
@@ -6580,14 +6592,17 @@ def _admin_navigation_markup(route, markup, uid):
     destinations = {button.callback_data for row in rows for button in row if button.callback_data}
     has_back = any("رجوع" in button.text or "عودة" in button.text for row in rows for button in row)
     has_home = any("الرئيسية" in button.text for row in rows for button in row)
-    if parent == "panel:back" and uid is not None and not (_is_bot_owner(uid) or uid in _ADMIN_PANEL_SESSIONS):
+    if parent == "panel:back" and uid is not None and not _is_bot_owner(uid):
         parent = None
     if parent and not has_back and parent != route and parent not in destinations:
         rows.append([InlineKeyboardButton("◀️ رجوع", callback_data=parent)])
     # The main admin panel is access-controlled; group moderators must never
     # receive a misleading navigation shortcut to a panel they cannot enter.
-    if uid is not None and (_is_bot_owner(uid) or uid in _ADMIN_PANEL_SESSIONS) and not has_home and "panel:back" not in destinations and route != "panel:back":
+    if uid is not None and _is_bot_owner(uid) and not has_home and "panel:back" not in destinations and route != "panel:back":
         rows.append([InlineKeyboardButton("🏠 الرئيسية", callback_data="panel:back")])
+    close_route = "protect:close_ui" if route.startswith("protect:") else "panel:exit"
+    if not any(b.callback_data == close_route for row in rows for b in row):
+        rows.append([InlineKeyboardButton("✖️ إغلاق القائمة", callback_data=close_route)])
     return InlineKeyboardMarkup(rows)
 
 
@@ -7947,26 +7962,8 @@ async def _is_current_group_admin(bot, uid):
 async def _can_use_admin_panel(bot, uid, *, enter=False):
     if _is_bot_owner(uid):
         return True
-    if not BOT_OWNER_IDS:
-        return False
-    grant = _admin_delegates().get(str(uid))
-    if not isinstance(grant, dict) or grant.get("active") is not True:
-        _ADMIN_PANEL_SESSIONS.pop(uid, None)
-        return False
-    # Telegram's authenticated immutable sender ID is the existing login
-    # identity. Do not create, change or log a password that this source lacks.
-    signature = (grant.get("revision"), tuple(sorted(BOT_OWNER_IDS)))
-    if not enter and _ADMIN_PANEL_SESSIONS.get(uid) != signature:
-        return False
-    if not await _is_current_group_admin(bot, uid):
-        _ADMIN_PANEL_SESSIONS.pop(uid, None)
-        return False
-    # A revocation may occur while the membership lookup is in flight.
-    if _admin_delegates().get(str(uid)) is not grant or grant.get("active") is not True:
-        return False
-    if enter:
-        _ADMIN_PANEL_SESSIONS[uid] = signature
-    return True
+    _ADMIN_PANEL_SESSIONS.pop(uid, None)
+    return False
 
 
 def _admin_access_keyboard(page=0):
@@ -9456,6 +9453,7 @@ def _support_header(uid=None):
     return '📨 OK | '+{'ar':'مركز الدعم التقني','en':'Technical Support Center','zh':'技术支持中心','ru':'Центр технической поддержки'}.get(_support_lang(uid),'مركز الدعم التقني')
 
 def _support_keyboard(rows):
+    rows = list(rows) + [[("✖️ إغلاق / Close", "close")]]
     return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data='oks:'+action) for label, action in row] for row in rows])
 
 def _support_home(uid):
@@ -9528,6 +9526,10 @@ async def _support_callback(update, context):
     async def screen(body,rows): await _support_screen(update,context,body,_support_keyboard(rows+[back]))
     if _release_locked(): return await screen(tr('الخدمة متوقفة مؤقتاً','Temporarily unavailable'),[])
     tickets=global_settings.setdefault('ok_support_tickets',{})
+    if op=='close':
+        context.user_data.pop('ok_support_candidates',None)
+        await q.edit_message_reply_markup(reply_markup=None)
+        return
     if op=='home':
         context.user_data.pop('ok_support_candidates',None)
         return await _support_open(update,context)
@@ -10017,7 +10019,16 @@ async def _startup():
                 "Persistent security knowledge is invalid or newer than this code"
             ) from None
         if knowledge_migrated:
-            if not save_state(sync=True) or not await protection.persist(application.bot):
+            confirmed = False
+            if save_state(sync=True):
+                for attempt in range(3):
+                    confirmed = await protection.persist(application.bot)
+                    if confirmed or _LAST_BACKUP_RESULT.get("error_type") not in ("TimedOut", "NetworkError"):
+                        break
+                    if attempt < 2:
+                        logger.warning("knowledge_checkpoint_retry attempt=%s", attempt + 2)
+                        await asyncio.sleep(5 * (attempt + 1))
+            if not confirmed:
                 await _notify_persistent_state_gate(
                     application.bot, "knowledge_checkpoint_failed"
                 )
