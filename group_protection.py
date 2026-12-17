@@ -2096,7 +2096,8 @@ class GroupProtection:
             "intake": "\u0627\u0633\u062a\u0642\u0628\u0627\u0644 \u0631\u0633\u0627\u0644\u0629",
             "permissions_unavailable": "\u062a\u0639\u0630\u0631 \u0642\u0631\u0627\u0621\u0629 \u0627\u0644\u0635\u0644\u0627\u062d\u064a\u0627\u062a",
         }
-        self.h["logger"].info(
+        log = self.h["logger"].debug if (stage == "analysis_start" or (stage == "classification" and fields.get("level") == "safe") or (stage == "intake" and fields.get("result") == "skipped")) else self.h["logger"].info
+        log(
             "\u062d\u0645\u0627\u064a\u0629_%s | %s | \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0629=%s | \u0627\u0644\u0631\u0633\u0627\u0644\u0629=%s | \u0627\u0644\u0648\u0636\u0639=%s | %s",
             stage,
             labels.get(stage, "\u062d\u062f\u062b \u062d\u0645\u0627\u064a\u0629"),
@@ -2254,7 +2255,7 @@ class GroupProtection:
         if not self.h["save_state"](sync=True):
             self.h["logger"].warning("protection_checkpoint result=local_failed")
             return False
-        self.h["logger"].info("protection_local_checkpoint duration_ms=%.1f", (time.perf_counter()-checkpoint_started)*1000)
+        self.h["logger"].debug("protection_local_checkpoint duration_ms=%.1f", (time.perf_counter()-checkpoint_started)*1000)
         if not wait_remote:
             self.h["_request_remote_checkpoint"]()
             return True  # Local journal only; never label this a remote commit.
@@ -4058,11 +4059,19 @@ class GroupProtection:
             + "\nلا تكرر الأمر عند تعذر تأكيد نتيجة الاتصال؛ راجع الحالة أولاً."
         )
 
-    async def correct(self, query, bot, actor, iid, decision):
+    def appeal_authorized(self, actor, parent, ticket):
+        return bool(ticket and ticket.get("status") == "processing"
+                    and ticket.get("incident_id") == parent.get("id")
+                    and ticket.get("chat_id") == parent.get("chat_id")
+                    and ticket.get("uid") == parent.get("user_id") != actor
+                    and not self.h["_release_locked"]()
+                    and self.h.get("_support_allowed", lambda _: False)(actor))
+
+    async def correct(self, query, bot, actor, iid, decision, *, appeal_ticket=None):
         if decision not in ("safe", "violation"):
             return
         parent = self.state().get("incidents", {}).get(iid) if self.state() else None
-        if parent and not (await self.central(bot, actor) or await self.authorized(bot, actor, parent["chat_id"], group_only=True, capability="decide")):
+        if parent and not (self.appeal_authorized(actor, parent, appeal_ticket) if appeal_ticket is not None else (await self.central(bot, actor) or await self.authorized(bot, actor, parent["chat_id"], group_only=True, capability="decide"))):
             return
         if not parent or parent.get("corrected_decision") == decision:
             return
@@ -4111,7 +4120,9 @@ class GroupProtection:
                     self.records.override("models", parent.get("model"), enabled=False, blocked_learning=True, status="disabled")
                 if key:
                     self.records.override("entries", key, enabled=False, level="disabled")
-                await self.persist(bot)
+                if not await self.persist(bot):
+                    parent["correction_status"] = "checkpoint_failed"
+                    return
                 record = self.state()["restrictions"].get(
                     f"{parent['chat_id']}:{parent['user_id']}"
                 )
@@ -4129,7 +4140,7 @@ class GroupProtection:
                     and record.get("incident_id") == iid
                     and not others
                     and await self.restore(
-                        bot, actor, parent["chat_id"], parent["user_id"]
+                        bot, actor, parent["chat_id"], parent["user_id"], appeal_ticket=appeal_ticket
                     )
                 )
                 parent["correction_status"] = (
@@ -4652,7 +4663,13 @@ class GroupProtection:
         except Exception:
             permitted = self.h["_is_bot_owner"](user.id)
         if not permitted:
-            await msg.reply_text("🔒 فحص الحماية متاح لمالك البوت ومشرفي المجموعة فقط.")
+            notice = await msg.reply_text("🛡️ OK | هذا الأمر مخصص للمشرفين المخولين فقط.")
+            async def cleanup():
+                await asyncio.sleep(90)
+                for m in (msg, notice):
+                    try: await m.delete()
+                    except Exception: pass
+            context.application.create_task(cleanup())
             return
         state = self.state()
         settings = (state or {}).get("groups", {}).get(str(chat.id), {})
@@ -4700,7 +4717,7 @@ class GroupProtection:
             "━━━━━━━━━━━━\n"
             f"📋 التشخيص:\n{blockers_text}",
             reply_markup=self.h["InlineKeyboardMarkup"]([[self.h["InlineKeyboardButton"](
-                "🎧 الدعم الفني", url=f"https://t.me/{me.username}?start=ok_support")]]) if getattr(locals().get("me"), "username", None) else None,
+                "📨 مركز التواصل", url=f"https://t.me/{me.username}?start=ok_support")]]) if getattr(locals().get("me"), "username", None) else None,
         )
         self.trace("diagnostic", chat.id, result="read_only", configured=configured,
                    effective=effective, armed=armed, delete=delete, restrict=restrict,
@@ -6014,12 +6031,19 @@ class GroupProtection:
             )
             await self.persist(bot, wait_remote=False)
 
-    async def restore(self, bot, actor, cid, uid):
+    async def restore(self, bot, actor, cid, uid, *, appeal_ticket=None):
         ChatPermissions = self.h["ChatPermissions"]
 
-        if not await self.authorized(bot, actor, cid) and not await self.central(
-            bot, actor
-        ):
+        async def permitted():
+            if appeal_ticket is not None:
+                parent = (self.state() or {}).get("incidents", {}).get(appeal_ticket.get("incident_id"), {})
+                record = (self.state() or {}).get("restrictions", {}).get(f"{cid}:{uid}", {})
+                return (self.appeal_authorized(actor, parent, appeal_ticket)
+                        and parent.get("chat_id") == cid and parent.get("user_id") == uid
+                        and record.get("incident_id") == parent.get("id"))
+            return await self.authorized(bot, actor, cid) or await self.central(bot, actor)
+
+        if not await permitted():
             return False
         async with self.lock:
             state = self.state()
@@ -6070,9 +6094,7 @@ class GroupProtection:
                 return False
 
             async def guard():
-                if not await self.authorized(
-                    bot, actor, cid
-                ) and not await self.central(bot, actor):
+                if not await permitted():
                     return False
                 current = await bot.get_chat_member(cid, uid)
                 until = getattr(current, "until_date", 0)

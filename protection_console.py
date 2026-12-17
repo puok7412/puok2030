@@ -89,6 +89,8 @@ def render_card(values, *, central=False, protection="", logo=None):
         label((x+18, 348, x+width-18, 377), "حالة مؤكدة التنفيذ" if index == 1 else "حماية مفعلة" if values.get("public") and index == 2 else "ضمن النطاق المصرح", 15, "9FBAD0", False, "center")
     footer = ("لا تدخل إداري مطلوب" if not values.get("pending") else "حالات بانتظار المراجعة") if central else "الرصد والحماية" if values.get("public") else "إحصائيات مجموعاتك المصرح بها"
     label((45, 416, 705, 464), footer, 22, green if not values.get("pending") else orange, True)
+    if "recent24" in values:
+        label((45, 387, 950, 416), f"المخالفات ذات النشاط خلال آخر 24 ساعة: {values['recent24']:,}", 18, cyan, True)
     if central:
         state_color = green if protection == "حماية فعلية" else orange
         page.draw_circle((939, 434), 5, color=rgb(state_color), fill=rgb(state_color))
@@ -214,7 +216,7 @@ class ProtectionConsole:
         scope = await self.allowed(bot, uid, "live")
         central_scope = await self.central_scope(bot, uid)
         if not scope:
-            if not self.always_visible(uid):
+            if not self.always_visible(uid) and not self.h.get("_support_allowed", lambda _: False)(uid):
                 admin_visible, public_visible = self.managers_enabled(), self.public_enabled()
                 # Avoid a Telegram membership lookup if both audiences have the same visibility.
                 if admin_visible == public_visible:
@@ -241,6 +243,14 @@ class ProtectionConsole:
             names = self.h.get("known_chats_admins", {})
             data["delegate_name"] = next((str(v.get(uid) or v.get(str(uid))) for v in names.values() if v.get(uid) or v.get(str(uid))), str(uid))[:45]
             data["delegate_role"] = "مالك النظام" if self.h["_is_bot_owner"](uid) else "مشرف الحماية المركزي"
+        cutoff = time.time() - 86400
+        recent = {}
+        for row in self.p.records.summaries():
+            if row[1] in scope and row[2] >= cutoff:
+                key = (row[1], row[3])
+                if key not in recent or row[2] > recent[key][2]:
+                    recent[key] = row
+        data["recent24"] = sum(row[4] for row in recent.values())
         data["theme"] = self.panels().get(str(uid), {}).get("theme", "original")
         return data
 
@@ -252,6 +262,8 @@ class ProtectionConsole:
             value += f"  🌐 مجموعات النطاق {len(data.get('groups', [])):,}"
         if "pending" in data:
             value += f"  🟠 تدخل {data['pending']:,}" if data["pending"] else "  ✅ لا تدخل مطلوب"
+        if "recent24" in data:
+            value += f"\nآخر 24 ساعة (نشاط المخالفات): {data['recent24']:,}"
         if data.get("delegate_name"):
             value += "\n🟢 " + html.escape(data["delegate_name"]) + " | " + html.escape(data["delegate_role"]) + " — التفويض نشط"
         return value
@@ -267,6 +279,8 @@ class ProtectionConsole:
                 rows.append([("إدارة المفوضين والصلاحيات", "protect:live:delegates")])
         elif not data.get("public") and await self.allowed(bot, uid, "details"):
             rows = [[("المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
+        if self.h.get("_support_allowed", lambda _: False)(uid):
+            rows.append([("📨 إدارة طلبات التواصل والاعتراض", "oks:staff")])
         if not data.get("public") and not self.always_visible(uid):
             rows.append([("إيقاف لوحتي", "protect:live:hide")])
         # A persisted nonce identifies this bot's panel after an uncertain send.
@@ -766,6 +780,7 @@ class ProtectionConsole:
         rows = []
         if not target:
             rows.append([("منح صلاحية أو تعديل نطاقها", "protect:access:input")])
+            rows.append([("إدارة صلاحية التواصل والاعتراض", "oks:access")])
             entries = sorted((int(key), value) for key, value in {**self.grants(), **self.h["_admin_delegates"]()}.items() if str(key).isdigit() and value.get("active"))
             page = min(max(0, page), max(0, (len(entries)-1)//8))
             for user, _ in entries[page*8:page*8+8]:
