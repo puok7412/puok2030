@@ -3224,6 +3224,9 @@ class GroupProtection:
     async def decide(
         self, bot, incident, decision, actor, *, verdict=None, retry_partial=False
     ):
+        if actor and decision in ("safe", "violation") and self.historical_source_missing(incident) and self.historical_eligible(incident, actor):
+            count, _ = await self.close_historical_batch(bot, actor, [(incident["id"], incident["proof"])], verdict=decision)
+            return bool(count)
         if len(self.initialized()["models"]) >= MAX_MODELS-1 or len(self.knowledge()["entries"]) >= MAX_KNOWLEDGE_ENTRIES-1:
             await self.records.archive(bot, exclude={incident["id"]})
         deferred = self.h.get("_REMOTE_CHECKPOINT_DEFERRED")
@@ -3725,7 +3728,7 @@ class GroupProtection:
         lines = [OK_IDENTITY, "🛡️ " + title, "━━━━━━━━━━━━━━"]
         closure = incident.get("administrative_closure") or {}
         if closure.get("phase") == "committed" and closure.get("remote_confirmed") is True:
-            lines.append("📁 اعتماد تاريخي محفوظ في Telegram؛ لا يعني حذف الرسالة أو تقييد الحساب.")
+            lines.append("📁 قرار إداري محفوظ: " + ("محتوى سليم" if closure.get("verdict") == "safe" else "محتوى مخالف") + "؛ لا يعني حذف الرسالة أو تقييد الحساب.")
         elif closure:
             lines.append("⏳ قرار إداري محلي غير مؤكد النسخ؛ الحالة لم تُغلق وتحتاج استكمال الحفظ.")
         if saved:
@@ -6296,9 +6299,14 @@ class GroupProtection:
     ))
 
     def historical_eligible(self, item, uid):
-        if item.get("corrected_decision") or item.get("cancelled") or item.get("context_resolved_by") or item.get("pending_operation") or item.get("status") in ("processing", "action_uncertain") or self._r2_exempt(item.get("user_id")):
+        if item.get("cancelled") or item.get("context_resolved_by") or item.get("pending_operation") or item.get("status") in ("processing", "action_uncertain"):
             return False
-        return (item.get("decision") == "violation" and item.get("decision_saved") is True) or bool(self.h["_is_bot_owner"](uid) and not item.get("decision") and self.incident_sample(item))
+        return bool(item.get("proof") and incident_pending(item) and not item.get("corrected_decision"))
+
+    def historical_source_missing(self, item):
+        source = self.sources.get(f"{item['chat_id']}:{item['message_id']}") or {}
+        return (source.get("proof") != item.get("proof") or
+                (item.get("source") or {}).get("generation") != self.generation)
 
     async def historical_review_cases(self, bot, uid, scope=0):
         rows = []
@@ -6314,14 +6322,16 @@ class GroupProtection:
             # A currently valid and matching source must be processed normally.
             if source and source.get("proof") == item.get("proof") and item.get("source", {}).get("generation") == self.generation:
                 continue
-            if source and item.get("status") not in self.HISTORICAL_UNEXECUTABLE and item.get("source", {}).get("generation") == self.generation:
-                continue
-            if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
+            if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute" if item.get("decision") else "decide"):
                 continue
             rows.append((item["id"], item["proof"]))
         return rows
 
-    async def close_historical_batch(self, bot, uid, snapshot):
+    async def close_historical_batch(self, bot, uid, snapshot, verdict="violation"):
+        async with self.decision_locks.setdefault("__historical_batch__", asyncio.Lock()):
+            return await self._close_historical_batch(bot, uid, snapshot, verdict)
+
+    async def _close_historical_batch(self, bot, uid, snapshot, verdict):
         """Two-phase, fail-closed historical disposition.
 
         A historical verdict never asserts a Telegram delete or restriction.
@@ -6340,12 +6350,10 @@ class GroupProtection:
                 continue
             if not self.historical_eligible(item, uid):
                 continue
-            if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
+            if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute" if item.get("decision") else "decide"):
                 continue
             source = self.sources.get(f"{item['chat_id']}:{item['message_id']}")
             if source and source.get("proof") == proof and item.get("source", {}).get("generation") == self.generation:
-                continue
-            if source and item.get("status") not in self.HISTORICAL_UNEXECUTABLE and item.get("source", {}).get("generation") == self.generation:
                 continue
             # Never touch incident['results'], status, proof, decision or knowledge.
             changes.append((item, copy.deepcopy(item.get("administrative_closure"))))
@@ -6359,7 +6367,7 @@ class GroupProtection:
                 "telegram_delete_verified": item.get("results", {}).get("delete") is True,
                 "telegram_restrict_verified": item.get("results", {}).get("restrict") is True,
                 "prior_status": item.get("status"), "proof": item.get("proof"),
-                "verdict": "violation", "actor_name": self.actor_name(uid),
+                "verdict": verdict, "actor_name": self.actor_name(uid),
             }
         # Stage 1: remote copy of the audit intent. A timeout cannot close cases.
         try:
@@ -6487,7 +6495,7 @@ class GroupProtection:
                     if not item or item.get("proof") != proof or not incident_pending(item) or item.get("corrected_decision"):
                         skipped += 1
                         reason = "changed_or_already_closed"
-                    elif self.h["_is_bot_owner"](uid) and self.historical_eligible(item, uid) and ((item.get("source") or {}).get("generation") != self.generation or (self.sources.get(f"{item['chat_id']}:{item['message_id']}") or {}).get("proof") != proof):
+                    elif self.historical_eligible(item, uid) and self.historical_source_missing(item) and await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute" if saved else "decide"):
                         historical.append((iid, proof))
                         reason = "historical_queued"
                     elif self.mode(item["chat_id"]) == "OFF" or not self.incident_sample(item):
@@ -6644,7 +6652,7 @@ class GroupProtection:
         for key, record in list(self.pending.items()):
             if isinstance(key, tuple) and record.get("expires", 0) < time.monotonic():
                 self.pending.pop(key, None)
-        if can_act and self.mode(item["chat_id"]) != "OFF":
+        if can_act and incident_pending(item) and (self.mode(item["chat_id"]) != "OFF" or self.historical_source_missing(item)):
             if not item.get("decision"):
                 rows.append([("محتوى مخالف", f"protect:ca:{iid}:v:{token}"), ("محتوى سليم", f"protect:ca:{iid}:s:{token}")])
         if incident_pending(item) and self.mode(item["chat_id"]) != "OFF" and await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):

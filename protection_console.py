@@ -919,11 +919,14 @@ class ProtectionConsole:
         uid = update.effective_user.id
         if uid not in self.inputs or update.effective_chat.type != "private":
             return False
-        expires, query = self.inputs.pop(uid)
+        expires, query = self.inputs[uid]
         if expires < time.monotonic() or not self.h["_is_bot_owner"](uid):
-            return False
+            self.inputs.pop(uid, None)
+            await update.effective_message.reply_text("OK | انتهت جلسة إضافة المفوض؛ افتح إدارة المفوضين مجدداً.")
+            return True
         value = (getattr(update.effective_message, "text", "") or "").strip()
         if value in ("إلغاء", "الغاء", "cancel"):
+            self.inputs.pop(uid, None)
             await update.effective_message.reply_text("OK | تم إلغاء إدخال التفويض.")
             return True
         names = self.h.get("_permissions_user_names", lambda: {})()
@@ -940,7 +943,12 @@ class ProtectionConsole:
             if term and (term == key or term in name.casefold() or term in username.casefold().lstrip("@")):
                 matches[int(key)] = name
         if value.isascii() and value.isdecimal() and 0 < int(value) < 2**63:
-            matches.setdefault(int(value), "حساب بالرقم؛ تحقق من الهوية")
+            try:
+                account = await asyncio.wait_for(context.bot.get_chat(int(value)), timeout=4)
+                if account.type == "private":
+                    matches.setdefault(int(value), account.full_name or value)
+            except Exception:
+                pass
         origin = getattr(update.effective_message, "forward_origin", None)
         forwarded = getattr(origin, "sender_user", None) or getattr(update.effective_message, "forward_from", None)
         if forwarded and not getattr(forwarded, "is_bot", False):
@@ -961,7 +969,18 @@ class ProtectionConsole:
                     break
         rows = [[(f"{name[:35]} — {target}", f"protect:access:user:{target}:0")] for target, name in sorted(matches.items())[:20]]
         rows.append([("بحث جديد", "protect:access:input"), ("رجوع إلى المفوضين", "protect:access:list:0")])
-        await self.h["_panel_replace"](query, "اختر الحساب لتأكيد هويته قبل منح الصلاحيات." if matches else "لم يُعثر على حساب معروف مطابق. حوّل رسالة من العضو (إن كانت هويته متاحة) أو أرسل رقمه.", reply_markup=self.p.markup(rows))
+        # A user message is not a callback: never reuse the obsolete query.
+        text = "اختر الحساب لتأكيد هويته قبل منح الصلاحيات." if matches else "لم يُعثر على حساب معروف مطابق. أرسل الرقم أو حوّل رسالة بهوية ظاهرة، أو اطلب من العضو فتح البوت."
+        sent = await update.effective_message.reply_text("🛡️ OK | مركز الرصد والحماية\n" + text, reply_markup=self.p.markup(rows))
+        old = self.h.setdefault("_ACTIVE_ADMIN_UI", {}).get(uid)
+        self.h["_ACTIVE_ADMIN_UI"][uid] = (sent.chat_id, sent.message_id)
+        if old and old != (sent.chat_id, sent.message_id):
+            try:
+                await context.bot.edit_message_reply_markup(chat_id=old[0], message_id=old[1], reply_markup=None)
+            except Exception:
+                pass
+        if matches:
+            self.inputs.pop(uid, None)
         return True
 
     async def export(self, query, bot, uid, *, scope=None):

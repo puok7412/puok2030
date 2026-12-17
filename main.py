@@ -3224,9 +3224,9 @@ def build_next_hint(sess: Session, saved_type: str) -> str:
 async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if _release_locked():
         return
-    if await _support_input(update, context):
-        return
     if await protection.console.input(update, context):
+        return
+    if await _support_input(update, context):
         return
     if await protection.private_input(update, context):
         return
