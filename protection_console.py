@@ -707,7 +707,7 @@ class ProtectionConsole:
             if panel.get("workspace_uncertain"):
                 return None
             panel["workspace_uncertain"] = True
-            if not await self.p.persist(bot):
+            if not await self.p.persist(bot, wait_remote=False):
                 panel.pop("workspace_uncertain", None)
                 return None
             sent = await self.panel_request(bot, uid, "workspace_send", bot.send_message,
@@ -873,10 +873,9 @@ class ProtectionConsole:
             await self.h["_panel_replace"](query, "نطاق الإدارة المركزية للحماية", reply_markup=self.p.markup(rows))
             return
         if action == "input":
-            if uid not in self.h.get("sessions", {}):
-                self.inputs[uid] = (time.monotonic()+600, query)
-                await self.h["_panel_replace"](query, "أرسل الاسم أو @username أو رقم الحساب المعروف للبوت، أو إلغاء.",
-                    reply_markup=self.p.markup([[("إلغاء", "protect:access:list:0")]]))
+            self.inputs[uid] = (time.monotonic()+600, query)
+            await self.h["_panel_replace"](query, "أرسل الاسم أو @username أو رقم الحساب المعروف للبوت، أو إلغاء.",
+                reply_markup=self.p.markup([[("إلغاء", "protect:access:list:0")]]))
             return
         self.inputs.pop(uid, None)
         if action in ("cap", "revoke"):
@@ -914,7 +913,7 @@ class ProtectionConsole:
         if uid not in self.inputs or update.effective_chat.type != "private":
             return False
         expires, query = self.inputs.pop(uid)
-        if expires < time.monotonic() or not self.h["_is_bot_owner"](uid) or uid in self.h.get("sessions", {}):
+        if expires < time.monotonic() or not self.h["_is_bot_owner"](uid):
             return False
         value = (getattr(update.effective_message, "text", "") or "").strip()
         if value in ("إلغاء", "الغاء", "cancel"):

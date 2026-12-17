@@ -5478,7 +5478,7 @@ class GroupProtection:
                     "member_lookup",
                     (time.perf_counter() - permission_started) * 1000,
                 )
-            if self._r2_exempt(uid) or (member and member.status not in ("member", "restricted", "administrator", "creator", "owner")):
+            if self._r2_exempt(uid):
                 self.trace("decision_skip", cid, mid, reason="protected_or_nonmember_sender")
                 return
         if not self.current_proof(cid, mid, sample, generation):
@@ -5508,7 +5508,7 @@ class GroupProtection:
         incident["review_reason"] = verdict.reason
         if verdict.learning_id:
             incident["knowledge_id"] = verdict.learning_id
-        if member_lookup_error and incident.get("kind") == "automatic":
+        if member_lookup_error and incident.get("kind") == "automatic" and verdict.level != "confirmed":
             # Unknown member status must never trigger automatic punishment;
             # keep the incident visible for human review. Manual, authorized
             # decisions can still delete the exact reported message safely.
@@ -6298,7 +6298,7 @@ class GroupProtection:
     def historical_eligible(self, item, uid):
         if item.get("corrected_decision") or item.get("cancelled") or item.get("context_resolved_by") or item.get("pending_operation") or item.get("status") in ("processing", "action_uncertain") or self._r2_exempt(item.get("user_id")):
             return False
-        return (item.get("decision") == "violation" and item.get("decision_saved") is True) or bool(self.h["_is_bot_owner"](uid) and not item.get("decision") and item.get("review_level") in ("confirmed", "suspect") and self.incident_sample(item))
+        return (item.get("decision") == "violation" and item.get("decision_saved") is True) or bool(self.h["_is_bot_owner"](uid) and not item.get("decision") and self.incident_sample(item))
 
     async def historical_review_cases(self, bot, uid, scope=0):
         rows = []
@@ -6466,6 +6466,7 @@ class GroupProtection:
         reasons = {}
         last_report = time.monotonic()
         progress = None
+        historical = []
         try:
             try:
                 progress = await bot.send_message(chat_id, f"⏳ اعتماد المخالفات: 0/{total}\nجارٍ التحقق والتنفيذ؛ لم يتم اعتماد أي حالة بعد.")
@@ -6486,6 +6487,9 @@ class GroupProtection:
                     if not item or item.get("proof") != proof or not incident_pending(item) or item.get("corrected_decision"):
                         skipped += 1
                         reason = "changed_or_already_closed"
+                    elif self.h["_is_bot_owner"](uid) and self.historical_eligible(item, uid) and ((item.get("source") or {}).get("generation") != self.generation or (self.sources.get(f"{item['chat_id']}:{item['message_id']}") or {}).get("proof") != proof):
+                        historical.append((iid, proof))
+                        reason = "historical_queued"
                     elif self.mode(item["chat_id"]) == "OFF" or not self.incident_sample(item):
                         skipped += 1
                         reason = "source_or_mode_unavailable"
@@ -6535,7 +6539,15 @@ class GroupProtection:
                     except Exception:
                         pass
                     last_report = time.monotonic()
+            archived = 0
+            if historical:
+                archived, archive_result = await self.close_historical_batch(bot, uid, historical)
+                failed += len(historical) - archived
+                reasons.pop("historical_queued", None)
+                if archived != len(historical):
+                    reasons[archive_result] = len(historical) - archived
             final = (f"📋 نتيجة اعتماد المخالفات ({total})\n"
+                     f"🗃️ اعتماد إداري موثق دون ادعاء عقوبة: {archived}\n"
                      f"✅ نُفذت وتأكدت: {completed}\n"
                      f"⚠️ لم يكتمل تنفيذها: {failed}\n"
                      f"⏭️ تغيرت/لم تتأكد صلاحيتها: {skipped}\n"
@@ -7099,6 +7111,8 @@ class GroupProtection:
                     workspace = await self.console.workspace(query, context.bot, uid)
                     if workspace:
                         await self.console.access_page(workspace, context.bot, uid)
+                    else:
+                        await answer("تعذر فتح مساحة الإدارة؛ حاول مجدداً.")
             elif data[2] == "open":
                 if query.message.message_id == panel.get("message_id") or panel.get("send_uncertain"):
                     await self.console.open(update, context)
@@ -7231,7 +7245,7 @@ class GroupProtection:
                 if not candidates:
                     return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "لا توجد حالات مؤكدة قابلة للتنفيذ حالياً.")
                 self.pending[key] = {"items": candidates, "expires": time.monotonic()+300}
-                return await self.h["_panel_replace"](query, f"تأكيد اعتماد واستكمال {len(candidates)} حالة؟ يشمل التأكيد الحالات المشتبهة ذات المصدر المطابق؛ الحالات غير المثبتة تبقى للمراجعة.\nسيظهر تقدم كل دفعة، وأي حالة غير مكتملة ستبقى للمراجعة دون ادعاء نجاحها.", reply_markup=self.markup([[ ("تأكيد التنفيذ", f"protect:casebatch_apply:{bucket}:{scope}") ], [("رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
+                return await self.h["_panel_replace"](query, f"تأكيد اعتماد واستكمال {len(candidates)} حالة؟ يشمل التأكيد الحالات المشتبهة، وللمالك اعتماد الحالات التاريخية إدارياً دون ادعاء حذف أو تقييد.\nسيظهر تقدم كل دفعة، وأي حالة غير مكتملة ستبقى للمراجعة دون ادعاء نجاحها.", reply_markup=self.markup([[ ("تأكيد التنفيذ", f"protect:casebatch_apply:{bucket}:{scope}") ], [("رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
             snapshot = self.pending.pop(key, None)
             if not snapshot or snapshot.get("expires", 0) < time.monotonic():
                 return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "انتهت مهلة التأكيد، افتح اعتماد الدفعة مجدداً.")

@@ -9532,6 +9532,11 @@ async def _support_callback(update, context):
     uid=update.effective_user.id
     tr=lambda a,b:_support_tr(uid,a,b)
     action=q.data[4:]; parts=action.split(':'); op=parts[0]; key=parts[1] if len(parts)>1 else ''
+    if op == 'security' and _is_bot_owner(uid):
+        workspace = await protection.console.workspace(q, context.bot, uid)
+        if workspace:
+            await protection.console.access_page(workspace, context.bot, uid)
+        return
     if op == 'close':
         context.user_data.pop('ok_support_draft', None)
         context.user_data.pop('ok_support_candidates', None)
@@ -9542,6 +9547,7 @@ async def _support_callback(update, context):
         return
     context.user_data.pop('ok_support_draft',None)
     back=[(tr('↩ الرئيسية','↩ Home'),'home')]
+    if _is_bot_owner(uid): back.append((tr('إدارة الحماية','Protection access'),'security'))
     async def screen(body,rows): await _support_screen(update,context,body,_support_keyboard(rows+[back]))
     if _release_locked(): return await screen(tr('الخدمة متوقفة مؤقتاً','Temporarily unavailable'),[])
     tickets=global_settings.setdefault('ok_support_tickets',{})
