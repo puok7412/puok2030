@@ -289,6 +289,8 @@ class ProtectionConsole:
         if not data.get("public"):
             rows.append([("🎨 تخصيص مظهر اللوحة", "protect:live:theme")])
         rows.append([("تحديث بيانات الحماية", f"protect:live:open:{token}")])
+        if not data.get("public"):
+            rows.append([("✖️ إغلاق اللوحة", "protect:live:close")])
         return self.p.markup(rows)
 
     def panels(self):

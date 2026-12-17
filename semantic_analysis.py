@@ -359,7 +359,7 @@ def parse_free_moderation(payload, *, image_only=False):
             valid_scores[key] = float(score)
             # Provider thresholds are not group policy thresholds. Scores below
             # a provider flag can request review, never authorize a sanction.
-            review_threshold = (.25 if image_only else .45) if key == "sexual" else .55
+            review_threshold = (.10 if image_only else .45) if key == "sexual" else .55
             if categories[key] or score >= review_threshold:
                 out[key] = float(score)
                 if not categories[key]:
@@ -460,7 +460,7 @@ def free_visual_overlay(flags, text, profile, reference_enabled):
             context = free_moderation_overlay(flags, text, profile, reference_enabled)
             if context and context[0] == "confirmed":
                 return ("confirmed", "sexual", "free_ai_visual_sexual_corroborated")
-    return ("suspect", "sexual", "free_ai_visual_sexual_review")
+    return ("suspect", "sexual", "free_ai_visual_conservative_review")
 
 
 class FreeModeration:
