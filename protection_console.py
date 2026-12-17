@@ -37,7 +37,7 @@ def case_facts(item):
 
 
 def case_stamp(item):
-    return max([item.get(key) or 0 for key in ("at", "decided_at", "executed_at")]
+    return max([item.get(key) or 0 for key in ("at", "decided_at", "executed_at")] + [(item.get("administrative_closure") or {}).get("at") or 0]
                + [change.get("at") or 0 for change in item.get("corrections", ())])
 
 
@@ -270,7 +270,7 @@ class ProtectionConsole:
     async def buttons(self, bot, uid, data):
         rows = []
         if not data.get("public") and "pending" in data:
-            rows = [[("اعتماد المخالفات المؤكدة", "protect:cases:r:0:0")],
+            rows = [[("اعتماد المخالفات ومراجعة المشتبه بها", "protect:cases:r:0:0")],
                     [(f"مراجعة الحالات المعلقة ({data['pending']})", "protect:cases:p:0:0")],
                     [("سجل إجراءات الحماية", "protect:cases:h:0:0")],
                     [("التقرير الأمني اليومي", "protect:live:report")]]
@@ -813,8 +813,8 @@ class ProtectionConsole:
                 rows.append([(self.p.actor_name(user), f"protect:access:user:{user}:0")])
             if page: rows.append([("السابق", f"protect:access:list:{page-1}")])
             if (page+1)*8 < len(entries): rows.append([("التالي", f"protect:access:list:{page+1}")])
-            rows.append([("رجوع إلى الأذونات", "panel:permissions")])
-            text = "مشاهدة لوحة الرصد والحماية | OK\nتفويض مستقل بنطاق مجموعات محدد."
+            rows.append([("رجوع إلى لوحة الحماية", "protect:home"), ("الأذونات", "panel:permissions")])
+            text = "🛡️ OK | مركز الرصد والحماية\nإدارة المفوضين والصلاحيات حسب المجموعة."
         else:
             grant = self.grants().get(str(target), {})
             delegate = self.h["_admin_delegates"]().get(str(target), {})
@@ -875,7 +875,7 @@ class ProtectionConsole:
         if action == "input":
             if uid not in self.h.get("sessions", {}):
                 self.inputs[uid] = (time.monotonic()+600, query)
-                await self.h["_panel_replace"](query, "أرسل معرّف حساب Telegram المطلوب تفويضه، أو إلغاء.",
+                await self.h["_panel_replace"](query, "أرسل الاسم أو @username أو رقم الحساب المعروف للبوت، أو إلغاء.",
                     reply_markup=self.p.markup([[("إلغاء", "protect:access:list:0")]]))
             return
         self.inputs.pop(uid, None)
@@ -917,12 +917,27 @@ class ProtectionConsole:
         if expires < time.monotonic() or not self.h["_is_bot_owner"](uid) or uid in self.h.get("sessions", {}):
             return False
         value = (getattr(update.effective_message, "text", "") or "").strip()
-        if not value.isascii() or not value.isdigit() or int(value) <= 0:
-            await update.effective_message.reply_text("أُلغي إدخال التفويض.")
+        if value in ("إلغاء", "الغاء", "cancel"):
+            await update.effective_message.reply_text("OK | تم إلغاء إدخال التفويض.")
             return True
-        target = int(value)
-        # No capability is granted by entering an ID; owner chooses each scope.
-        await self.access_page(query, context.bot, uid, target)
+        names = self.h.get("_permissions_user_names", lambda: {})()
+        accounts = self.h.get("_support_known_accounts", lambda: {})()
+        term = value.casefold().lstrip("@").strip()
+        matches = {}
+        for key in set(map(str, names)) | set(accounts):
+            if not key.isdigit():
+                continue
+            account = accounts.get(key, {})
+            settings = self.h.get("admin_settings", {}).get(int(key), {})
+            name = str(account.get("name") or names.get(int(key)) or names.get(key) or key)
+            username = str(account.get("username") or settings.get("username") or "")
+            if term and (term == key or term in name.casefold() or term in username.casefold().lstrip("@")):
+                matches[int(key)] = name
+        if value.isascii() and value.isdecimal() and 0 < int(value) < 2**63:
+            matches.setdefault(int(value), "حساب بالرقم؛ تحقق من الهوية")
+        rows = [[(f"{name[:35]} — {target}", f"protect:access:user:{target}:0")] for target, name in sorted(matches.items())[:20]]
+        rows.append([("بحث جديد", "protect:access:input"), ("رجوع إلى المفوضين", "protect:access:list:0")])
+        await self.h["_panel_replace"](query, "اختر الحساب لتأكيد هويته قبل منح الصلاحيات." if matches else "لم يُعثر على حساب معروف مطابق.", reply_markup=self.p.markup(rows))
         return True
 
     async def export(self, query, bot, uid, *, scope=None):

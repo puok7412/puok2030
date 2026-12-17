@@ -1662,7 +1662,7 @@ def _publishing_keyboard(markup, uid):
         buttons = []
         for button in row:
             feature = _publishing_button_feature(button.callback_data or "")
-            if feature and not _feature_visible(uid, feature): continue
+            if feature and not _feature_visible(uid, feature) and button.callback_data != "done": continue
             if feature and not _feature_allowed(uid, feature):
                 button = InlineKeyboardButton("🔒 " + button.text.lstrip("🔒 "), callback_data=button.callback_data)
             buttons.append(button)
@@ -6538,6 +6538,8 @@ def _admin_navigation_parent(route):
         return None
     if action == "home":
         return None
+    if action == "access":
+        return "protect:access:list:0" if len(parts) > 2 and parts[2] != "list" else "protect:home"
     if action in ("group",):
         return "protect:groups:0"
     if action in ("settings", "accounts", "log", "metrics", "help", "review", "models") and len(parts) > 2:
@@ -6627,6 +6629,15 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
         text = plain_brand + "\n━━━━━━━━━━━━\n" + text
     reply_markup = _admin_navigation_markup(getattr(query, "data", ""), reply_markup, uid)
     try:
+        if getattr(query, "data", "").startswith("protect:") and getattr(query, "edit_message_text", None):
+            try:
+                await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
+                if uid is not None:
+                    _ACTIVE_ADMIN_UI[uid] = current
+                return True
+            except Exception as exc:
+                if "message is not modified" in str(exc).lower():
+                    return True
         sent = await query.message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
     except Exception as exc:
         logger.warning("admin_panel_send_failed error=%s", type(exc).__name__)

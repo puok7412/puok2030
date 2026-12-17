@@ -442,25 +442,41 @@ def free_moderation_overlay(flags, text, profile, reference_enabled):
     return None
 
 
-def free_visual_overlay(flags, text, profile, reference_enabled):
-    """Evaluate fresh images without requiring a known image hash or caption.
-
-    Only an actual provider sexual flag at a very high score can confirm a
-    standalone image. Weaker signals remain review-only, and corrections,
-    protected discussion, minor-safety holds and category opt-outs are retained.
-    """
-    if (not flags or not reference_enabled.get("sexual", True)
-            or "sexual" not in flags or free_visual_child_hold(text)):
+def local_policy_category(text, profile, enabled):
+    """Independent group-policy decision; require a combination of cues."""
+    if profile.get("protected") or set(profile.get("signals", ())) & {"warning", "question"}:
         return None
-    if (flags.get("_provider_flagged") is True and flags.get("_sexual_flagged") is True
-            and not profile.get("protected")):
-        # Treat the provider's own flagged classification as required evidence;
-        # never turn a near-threshold numeric score into a punitive decision.
-        # Standalone visual scores are review evidence, not punishment.
-        if flags["sexual"] >= .95:
-            context = free_moderation_overlay(flags, text, profile, reference_enabled)
-            if context and context[0] == "confirmed":
-                return ("confirmed", "sexual", "free_ai_visual_sexual_corroborated")
+    import adaptive_protection as adaptive
+    body = adaptive.normalized(text)
+    dense = adaptive.dense(text)
+    def has(*terms):
+        return any(adaptive.dense(t) in dense for t in terms)
+    if has("تحذير", "احذر", "لا تصدق", "بلاغ عن", "توعية", "استفسار") or re.match(r"^(هل|كيف|وش|ايش|وين)\s", body):
+        return None
+    contact = has("خاص", "راسلني", "كلمني", "للحجز", "للطلب", "واتساب", "تواصل", "t.me/") or bool(re.search(r"@\w{3,}|\d{9,15}", body))
+    offer = has("متوفر", "نوفر", "للبيع", "للطلب", "للحجز", "مين يبي", "اللي يبي", "عندي", "اصدار", "استخراج")
+    if enabled.get("medical", True) and has("سكليف", "اجازة مرضية", "عذر طبي", "تقرير طبي") and (offer or has("بدون حضور", "بدون كشف")) and (contact or has("بدون حضور", "بدون كشف", "مقابل مبلغ")):
+        return "medical"
+    if enabled.get("financial", True) and has("ربح", "ارباح", "دخل يومي", "عائد") and has("مضمون", "بدون مخاطرة", "بدون شغل", "ضاعف", "يوميا", "كل يوم") and (contact or offer):
+        return "financial"
+    if enabled.get("sexual", True) and "cars" not in profile.get("signals", ()):
+        if has("بنات للتدليك", "بنات مساج", "مساج بنات", "مسقة حفلات", "مساج خاص", "لقاء حميم", "سهرات خاصة") and (contact or offer or has("للكبار", "دلع", "لحس")):
+            return "sexual"
+        if has("لحس", "سكس", "دعارة", "مقاطع اباحية", "صور اباحية") and (contact or offer) and has("بنات", "بنت", "لقاء", "صور", "مقاطع", "للكبار", "حفلات"):
+            return "sexual"
+    return None
+
+
+def free_visual_overlay(flags, text, profile, reference_enabled):
+    if (not flags or not reference_enabled.get("sexual", True)
+            or "sexual" not in flags or free_visual_child_hold(text)
+            or profile.get("protected")):
+        return None
+    score = flags["sexual"]
+    # Group policy includes strong suggestive imagery, regardless of the
+    # provider's binary flag. Borderline images remain human-review only.
+    if score >= .90 or (score >= .70 and local_policy_category(text, profile, reference_enabled) == "sexual"):
+        return ("confirmed", "sexual", "free_ai_visual_group_policy")
     return ("suspect", "sexual", "free_ai_visual_conservative_review")
 
 

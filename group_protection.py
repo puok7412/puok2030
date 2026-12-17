@@ -931,6 +931,9 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
     automatic = auto_knowledge_match(sample, profile, knowledge) if not positive else None
     if automatic and automatic.level == "confirmed":
         return automatic
+    policy_category = semantic_analysis.local_policy_category(analysis_text, profile, knowledge.get("reference_enabled", {}))
+    if policy_category and not positive:
+        return Verdict("confirmed", policy_category, adaptive.context_model_key(policy_category))
     contextual = contextual_arabic_verdict(analysis_text, profile, knowledge.get("reference_enabled", {}))
     if contextual and contextual.level == "confirmed" and not positive:
         return contextual
@@ -2608,7 +2611,8 @@ class GroupProtection:
         }
 
     def _r2_exempt(self, uid):
-        return self.h["_is_bot_owner"](uid) or self.h["_admin_delegates"]().get(str(uid), {}).get("active") is True
+        return (self.h["_is_bot_owner"](uid) or self.h["_admin_delegates"]().get(str(uid), {}).get("active") is True
+                or self.h["global_settings"].get("protection_access", {}).get(str(uid), {}).get("active") is True)
 
     async def _trusted_source_status(self, bot, cid, user, sender):
         """Return trusted / ordinary / unverifiable before content enters analysis."""
@@ -3263,7 +3267,7 @@ class GroupProtection:
             incident = (self.state() or {}).get("incidents", {}).get(iid)
             if not incident or incident.get("proof") != expected_proof:
                 return False
-            if incident.get("context_resolved_by"):
+            if incident.get("context_resolved_by") or (incident.get("administrative_closure") or {}).get("remote_confirmed") is True:
                 return False
             prior_decision = incident.get("decision")
             results = incident.setdefault("results", {})
@@ -5474,7 +5478,7 @@ class GroupProtection:
                     "member_lookup",
                     (time.perf_counter() - permission_started) * 1000,
                 )
-            if member and member.status not in ("member", "restricted"):
+            if self._r2_exempt(uid) or (member and member.status not in ("member", "restricted", "administrator", "creator", "owner")):
                 self.trace("decision_skip", cid, mid, reason="protected_or_nonmember_sender")
                 return
         if not self.current_proof(cid, mid, sample, generation):
@@ -6291,6 +6295,11 @@ class GroupProtection:
         "previous_permissions_unavailable", "context_evidence_changed",
     ))
 
+    def historical_eligible(self, item, uid):
+        if item.get("corrected_decision") or item.get("cancelled") or item.get("context_resolved_by") or item.get("pending_operation") or item.get("status") in ("processing", "action_uncertain") or self._r2_exempt(item.get("user_id")):
+            return False
+        return (item.get("decision") == "violation" and item.get("decision_saved") is True) or bool(self.h["_is_bot_owner"](uid) and not item.get("decision") and item.get("review_level") in ("confirmed", "suspect") and self.incident_sample(item))
+
     async def historical_review_cases(self, bot, uid, scope=0):
         rows = []
         for row in self.records.summaries():
@@ -6299,13 +6308,13 @@ class GroupProtection:
             item = await self.records.incident(bot, row[0], activate=False)
             if not item or not incident_pending(item) or item.get("corrected_decision"):
                 continue
-            if item.get("decision") != "violation" or item.get("decision_saved") is not True:
+            if not self.historical_eligible(item, uid):
                 continue
             source = self.sources.get(f"{item['chat_id']}:{item['message_id']}")
             # A currently valid and matching source must be processed normally.
             if source and source.get("proof") == item.get("proof") and item.get("source", {}).get("generation") == self.generation:
                 continue
-            if item.get("status") not in self.HISTORICAL_UNEXECUTABLE and item.get("source", {}).get("generation") == self.generation:
+            if source and item.get("status") not in self.HISTORICAL_UNEXECUTABLE and item.get("source", {}).get("generation") == self.generation:
                 continue
             if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
                 continue
@@ -6329,14 +6338,14 @@ class GroupProtection:
             item = await self.records.incident(bot, iid)
             if not item or item.get("proof") != proof or not incident_pending(item):
                 continue
-            if item.get("decision") != "violation" or item.get("decision_saved") is not True or item.get("corrected_decision"):
+            if not self.historical_eligible(item, uid):
                 continue
             if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
                 continue
             source = self.sources.get(f"{item['chat_id']}:{item['message_id']}")
             if source and source.get("proof") == proof and item.get("source", {}).get("generation") == self.generation:
                 continue
-            if item.get("status") not in self.HISTORICAL_UNEXECUTABLE and item.get("source", {}).get("generation") == self.generation:
+            if source and item.get("status") not in self.HISTORICAL_UNEXECUTABLE and item.get("source", {}).get("generation") == self.generation:
                 continue
             # Never touch incident['results'], status, proof, decision or knowledge.
             changes.append((item, copy.deepcopy(item.get("administrative_closure"))))
@@ -6350,6 +6359,7 @@ class GroupProtection:
                 "telegram_delete_verified": item.get("results", {}).get("delete") is True,
                 "telegram_restrict_verified": item.get("results", {}).get("restrict") is True,
                 "prior_status": item.get("status"), "proof": item.get("proof"),
+                "verdict": "violation", "actor_name": self.actor_name(uid),
             }
         # Stage 1: remote copy of the audit intent. A timeout cannot close cases.
         try:
@@ -6413,7 +6423,7 @@ class GroupProtection:
             if saved and (item.get("status") in self.HISTORICAL_UNEXECUTABLE or
                           item.get("source", {}).get("generation") != self.generation):
                 continue
-            if not saved and (item.get("decision") or item.get("review_level") != "confirmed"):
+            if not saved and (item.get("decision") or item.get("review_level") not in ("confirmed", "suspect")):
                 continue
             if item.get("status") in ("protected_account_no_action", "safe_no_action"):
                 continue
@@ -6483,7 +6493,7 @@ class GroupProtection:
                                                    capability="execute" if saved else "decide"):
                         skipped += 1
                         reason = "permission_not_confirmed"
-                    elif item.get("context_resolved_by") or (not saved and item.get("review_level") != "confirmed") or item.get("decision") not in (None, "violation"):
+                    elif item.get("context_resolved_by") or (not saved and item.get("review_level") not in ("confirmed", "suspect")) or item.get("decision") not in (None, "violation"):
                         skipped += 1
                         reason = "individual_review_required"
                     elif (item.get("source") or {}).get("generation") != self.generation or not self.sources.get(f"{item['chat_id']}:{item['message_id']}") or self.sources[f"{item['chat_id']}:{item['message_id']}"].get("proof") != proof:
@@ -7221,7 +7231,7 @@ class GroupProtection:
                 if not candidates:
                     return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "لا توجد حالات مؤكدة قابلة للتنفيذ حالياً.")
                 self.pending[key] = {"items": candidates, "expires": time.monotonic()+300}
-                return await self.h["_panel_replace"](query, f"تأكيد اعتماد واستكمال {len(candidates)} حالة؟ الحالات المشتبهة وغير المثبتة ستبقى للمراجعة الفردية.\nسيظهر تقدم كل دفعة، وأي حالة غير مكتملة ستبقى للمراجعة دون ادعاء نجاحها.", reply_markup=self.markup([[ ("تأكيد التنفيذ", f"protect:casebatch_apply:{bucket}:{scope}") ], [("رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
+                return await self.h["_panel_replace"](query, f"تأكيد اعتماد واستكمال {len(candidates)} حالة؟ يشمل التأكيد الحالات المشتبهة ذات المصدر المطابق؛ الحالات غير المثبتة تبقى للمراجعة.\nسيظهر تقدم كل دفعة، وأي حالة غير مكتملة ستبقى للمراجعة دون ادعاء نجاحها.", reply_markup=self.markup([[ ("تأكيد التنفيذ", f"protect:casebatch_apply:{bucket}:{scope}") ], [("رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
             snapshot = self.pending.pop(key, None)
             if not snapshot or snapshot.get("expires", 0) < time.monotonic():
                 return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "انتهت مهلة التأكيد، افتح اعتماد الدفعة مجدداً.")
@@ -7861,8 +7871,11 @@ class GroupProtection:
                 "command": "حذف رد المشرف",
                 "restrict": "تقييد الإرسال",
             }
+            import resource
             lines = [
                 adaptive.TITLE,
+                f"ذروة ذاكرة العملية: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024:.1f} MiB (Linux)",
+                f"طوابير التحليل: {self.queue.qsize()} / {self.queue.maxsize} | الوسائط: {self.media_queue.qsize()} / {self.media_queue.maxsize} | الذكاء: {self.free_ai_queue.qsize()} / {self.free_ai_queue.maxsize}",
                 "قياسات هذه الجلسة بالمللي ثانية: الوسيط / المئين ٩٥ / الأعلى",
             ]
             for stage, values in self.measurements.report().items():
