@@ -826,7 +826,8 @@ class ProtectionConsole:
             rows.append([("رجوع إلى لوحة الحماية", "protect:home"), ("الأذونات", "panel:permissions")])
             text = "🛡️ OK | مركز الرصد والحماية\nإدارة المفوضين والصلاحيات حسب المجموعة."
         else:
-            grant = self.grants().get(str(target), {})
+            draft = getattr(self, "_grant_drafts", {}).get((uid, target))
+            grant = draft[0] if draft else self.grants().get(str(target), {})
             delegate = self.h["_admin_delegates"]().get(str(target), {})
             if delegate.get("active"):
                 rows.append([("الإدارة المركزية للحماية: "+("مفعلة" if delegate.get("protection_central", True) else "متوقفة"), f"protect:access:ct:{target}")])
@@ -842,7 +843,7 @@ class ProtectionConsole:
             if page: nav.append(("السابق", f"protect:access:user:{target}:{page-1}"))
             if (page+1)*6 < len(groups): nav.append(("التالي", f"protect:access:user:{target}:{page+1}"))
             if nav: rows.append(nav)
-            rows += [[("منح جميع صلاحيات الحماية والدعم", f"protect:access:full:{target}")], [("الدعم التقني: " + ("✓" if str(target) in self.h["global_settings"].get("ok_support_staff", []) else "○"), f"protect:access:support:{target}")], [("سحب جميع الصلاحيات", f"protect:access:revoke:{target}")], [("رجوع إلى المفوضين", "protect:access:list:0")]]
+            rows += [[("منح جميع صلاحيات الحماية والدعم", f"protect:access:full:{target}")], [("الدعم التقني: " + ("✓" if str(target) in (draft[1] if draft else self.h["global_settings"].get("ok_support_staff", [])) else "○"), f"protect:access:support:{target}")], [("سحب جميع الصلاحيات", f"protect:access:revoke:{target}")], [("حفظ واعتماد الصلاحيات", f"protect:access:save:{target}")], [("رجوع إلى المفوضين", "protect:access:list:0")]]
             memberships = []
             async def membership(cid):
                 try:
@@ -900,49 +901,67 @@ class ProtectionConsole:
                 reply_markup=self.p.markup([[("إلغاء", "protect:access:list:0")]]))
             return
         self.inputs.pop(uid, None)
-        if action in ("cap", "revoke", "full", "support"):
+        if action in ("cap", "revoke", "full", "support", "save"):
             target = int(data[3])
             if target <= 0 or self.h["_is_bot_owner"](target):
                 return
-            grant = self.grants().setdefault(str(target), {"active": True, "groups": {}})
             import copy
-            old_grant = copy.deepcopy(grant)
+            drafts = self.__dict__.setdefault("_grant_drafts", {})
+            key = (uid, target)
             settings = self.h["global_settings"]
+            old_grant = copy.deepcopy(self.grants().get(str(target), {}))
             old_staff = list(settings.get("ok_support_staff", []))
-            staff = set(old_staff)
-            if action == "revoke":
-                grant["active"] = False
-                staff.discard(str(target))
-                delegate = self.h["_admin_delegates"]().get(str(target), {})
-                if delegate.get("active"):
-                    delegate["protection_central"] = False
-            elif action == "full":
-                grant.update(active=True, groups={str(cid): sorted(CAPABILITIES) for cid in self.groups()})
-                staff.add(str(target))
-            elif action == "support":
-                staff.symmetric_difference_update({str(target)})
+            grant, staff = copy.deepcopy(drafts.get(key, (old_grant or {"active": True, "groups": {}}, set(old_staff))))
+            if action != "save":
+                if action == "revoke":
+                    grant.update(active=False, groups={})
+                    staff.discard(str(target))
+                elif action == "full":
+                    grant.update(active=True, groups={str(cid): sorted(CAPABILITIES) for cid in self.groups()})
+                    staff.add(str(target))
+                elif action == "support":
+                    staff.symmetric_difference_update({str(target)})
+                else:
+                    cid, cap = int(data[4]), data[5]
+                    if cid not in self.groups() or cap not in CAPABILITIES:
+                        return
+                    caps = set(grant.setdefault("groups", {}).get(str(cid), []))
+                    caps.symmetric_difference_update({cap})
+                    grant["groups"][str(cid)] = sorted(caps)
+                    grant["active"] = True
+                drafts[key] = (grant, staff)
+                await self.access_page(query, bot, uid, target, int(data[6]) if action == "cap" else 0)
+                return
+            if key not in drafts:
+                await query.message.reply_text("OK | لا توجد تغييرات جديدة للحفظ.")
+                return
+            # Preserve unrelated support changes made since the draft was opened.
+            current_staff = set(old_staff)
+            if str(target) in staff:
+                current_staff.add(str(target))
             else:
-                cid, cap = int(data[4]), data[5]
-                if cid not in self.groups() or cap not in CAPABILITIES:
-                    return
-                caps = set(grant.setdefault("groups", {}).get(str(cid), []))
-                caps.symmetric_difference_update({cap})
-                grant["groups"][str(cid)] = sorted(caps)
-                grant["active"] = True
-            settings["ok_support_staff"] = sorted(staff)
+                current_staff.discard(str(target))
+            delegate = self.h["_admin_delegates"]().get(str(target), {})
+            old_central = delegate.get("protection_central", True)
+            if not grant.get("active") and delegate.get("active"):
+                delegate["protection_central"] = False
             grant.update(revision=secrets.token_hex(8), actor_id=uid, at=time.time())
+            self.grants()[str(target)] = grant
+            settings["ok_support_staff"] = sorted(current_staff)
             if not await self.p.persist(bot):
-                # A failed grant is denied; a revocation remains denied locally.
-                if action != "revoke":
-                    grant.clear(); grant.update(old_grant)
+                if grant.get("active"):
+                    self.grants()[str(target)] = old_grant
                     settings["ok_support_staff"] = old_staff
+                    if delegate.get("active"):
+                        delegate["protection_central"] = old_central
                 self.h["save_state"](sync=True)
                 self.h["_request_remote_checkpoint"]()
-                await query.message.reply_text("🛡️ OK | لم يتأكد الحفظ. " + ("تم إيقاف الصلاحيات محلياً." if action == "revoke" else "لم تُفعّل الصلاحيات؛ أعد الحفظ بعد تأكيد النسخ."))
+                await query.message.reply_text("OK | تعذر تأكيد الحفظ. بقيت اختياراتك جاهزة لإعادة الحفظ دون إعادة تحديدها.")
                 return
-            if action in ("full", "revoke", "support"):
+            drafts.pop(key, None)
+            if action == "save":
                 try:
-                    await bot.send_message(chat_id=target, text="🛡️ OK | مركز إدارة الصلاحيات\n" + ("تم سحب صلاحيات الحماية والدعم." if action == "revoke" else "تم تحديث صلاحياتك الإدارية. أرسل Ox لفتح لوحة الحماية، أو /cc للدعم التقني."))
+                    await bot.send_message(chat_id=target, text="🛡️ OK | مركز إدارة الصلاحيات\n" + ("تم سحب صلاحيات الحماية والدعم." if not grant.get("active") else "تم تحديث صلاحياتك الإدارية. أرسل Ox لفتح لوحة الحماية، أو /cc للدعم التقني."))
                 except Exception as exc:
                     self.h["logger"].warning("delegate_notice_failed type=%s", type(exc).__name__)
             await self.remove_panel(bot, target, workspace=True)
@@ -1008,6 +1027,7 @@ class ProtectionConsole:
                 if matches:
                     break
         rows = []
+        identity_lines = []
         semaphore = asyncio.Semaphore(4)
         async def identity_group(cid, target):
             async with semaphore:
@@ -1020,10 +1040,13 @@ class ProtectionConsole:
         for target, name in sorted(matches.items())[:5]:
             groups = [g for g in await asyncio.gather(*(identity_group(cid, target) for cid in sorted(self.groups())[:32])) if g]
             label = f"{name[:25]} — {target} | " + ("، ".join(groups)[:65] if groups else "لم تتأكد العضوية")
-            rows.append([(label, f"protect:access:user:{target}:0")])
+            rows.append([(f"{name[:25]} — {target}", f"protect:access:user:{target}:0")])
+            identity_lines.append(f"{name} ({target}): " + ("، ".join(groups) if groups else "لم تتأكد العضوية"))
         rows.append([("بحث جديد", "protect:access:input"), ("رجوع إلى المفوضين", "protect:access:list:0")])
         # A user message is not a callback: never reuse the obsolete query.
         text = "اختر الحساب لتأكيد هويته قبل منح الصلاحيات." if matches else "لم يُعثر على حساب معروف مطابق. أرسل الرقم أو حوّل رسالة بهوية ظاهرة، أو اطلب من العضو فتح البوت."
+        if identity_lines:
+            text += "\n\n" + "\n".join(identity_lines)[:2800]
         sent = await update.effective_message.reply_text("🛡️ OK | مركز الرصد والحماية\n" + text, reply_markup=self.p.markup(rows))
         old = self.h.setdefault("_ACTIVE_ADMIN_UI", {}).get(uid)
         self.h["_ACTIVE_ADMIN_UI"][uid] = (sent.chat_id, sent.message_id)

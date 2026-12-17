@@ -6352,10 +6352,10 @@ class GroupProtection:
                 continue
             if not self.historical_eligible(item, uid):
                 continue
-            if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute" if item.get("decision") else "decide"):
+            if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide"):
                 continue
             source = self.sources.get(f"{item['chat_id']}:{item['message_id']}")
-            if source and source.get("proof") == proof and (item.get("source") or {}).get("generation") == self.generation and not (item.get("target_is_admin") and item.get("results", {}).get("delete") is True):
+            if source and source.get("proof") == proof and (item.get("source") or {}).get("generation") == self.generation and not item.get("target_is_admin"):
                 continue
             # Never touch incident['results'], status, proof, decision or knowledge.
             changes.append((item, copy.deepcopy(item.get("administrative_closure"))))
@@ -6371,19 +6371,10 @@ class GroupProtection:
                 "prior_status": item.get("status"), "proof": item.get("proof"),
                 "verdict": verdict, "actor_name": self.actor_name(uid),
             }
-        # Stage 1: remote copy of the audit intent. A timeout cannot close cases.
-        try:
-            first_saved = await self.persist(bot, wait_remote=True)
-        except Exception as exc:
-            self.h["logger"].warning("security_disposition_checkpoint_failed stage=intent error=%s", type(exc).__name__)
-            first_saved = False
-        if not first_saved:
-            # Keep the pending intent locally for diagnosis; never call it a closure.
-            return 0, "remote_checkpoint_unconfirmed"
         for item, _ in changes:
             item["administrative_closure"].update(phase="committed", closed=True, remote_confirmed=True,
                                                    committed_at=time.time())
-        # Stage 2: remote backup must contain the *committed* state.
+        # One remote checkpoint contains the complete administrative verdict.
         try:
             final_saved = await self.persist(bot, wait_remote=True)
         except Exception as exc:
@@ -6399,7 +6390,9 @@ class GroupProtection:
             self.h["_request_remote_checkpoint"]()
             return 0, "remote_commit_unconfirmed"
         for item, _ in changes:
+            self.learn_context(item, verdict, uid)
             self.queue_review_refresh(bot, item)
+        await self.persist(bot, wait_remote=False)
         self.h["logger"].info("security_disposition_committed actor=%s count=%s remote_confirmed=true", uid, len(changes))
         return len(changes), "remote_committed"
 
@@ -6655,7 +6648,7 @@ class GroupProtection:
             if isinstance(key, tuple) and record.get("expires", 0) < time.monotonic():
                 self.pending.pop(key, None)
         if can_act and incident_pending(item) and (self.mode(item["chat_id"]) != "OFF" or self.historical_source_missing(item)):
-            if not item.get("decision"):
+            if not item.get("decision") or item.get("target_is_admin") or self.historical_source_missing(item):
                 rows.append([("محتوى مخالف", f"protect:ca:{iid}:v:{token}"), ("محتوى سليم", f"protect:ca:{iid}:s:{token}")])
         if incident_pending(item) and self.mode(item["chat_id"]) != "OFF" and await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
             if item.get("corrected_decision") == "safe":
@@ -6708,6 +6701,10 @@ class GroupProtection:
             if op not in ("v", "s"):
                 return
             decision = "violation" if op == "v" else "safe"
+            if item.get("target_is_admin") or self.historical_source_missing(item):
+                count, reason = await self.close_historical_batch(bot, uid, [(iid, item["proof"])], verdict=decision)
+                await self.cases_page(query, bot, uid, origin["bucket"], origin["page"], origin["scope"], "تم الاعتماد الإداري." if count else "لم يتأكد الحفظ؛ الحالة محفوظة للمراجعة.")
+                return
             if not item.get("decision") and not item.get("corrected_decision"):
                 await self.decide(bot, item, decision, uid)
             await self.case_page(query, bot, uid, iid, origin["bucket"], origin["page"], origin["scope"])

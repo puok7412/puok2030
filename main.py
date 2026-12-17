@@ -6628,7 +6628,7 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
     elif not text.startswith(plain_brand) and not re.match(r"^(?:<b>)?[🛡️🚨]+\s*OK\s*\|", text):
         text = plain_brand + "\n━━━━━━━━━━━━\n" + text
     reply_markup = _admin_navigation_markup(getattr(query, "data", ""), reply_markup, uid)
-    if getattr(query, "data", "").startswith(("protect:access:cap:", "protect:access:full:", "protect:access:support:")):
+    if getattr(query, "data", "").startswith(("protect:access:cap:", "protect:access:full:", "protect:access:support:", "protect:access:revoke:", "protect:access:save:")):
         try:
             await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
             return True
@@ -8720,7 +8720,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 # Every explicit request captures a fresh checkpoint, even without votes.
                 meta["captured_at"] = datetime.now(timezone.utc).isoformat()
             stage = "get_backup_chat"
-            chat = await bot.get_chat(TG_BACKUP_CHAT_ID)
+            chat = await bot.get_chat(TG_BACKUP_CHAT_ID, read_timeout=45, connect_timeout=15, pool_timeout=15)
             pending = copy.deepcopy(tracker.get("pending_upload", {}))
             intents = [tracker.get("upload_intent", {})] + tracker.get(
                 "uncertain_uploads", []
@@ -8838,7 +8838,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             try:
                 pinned = bool(
                     await bot.pin_chat_message(
-                        TG_BACKUP_CHAT_ID, sent["message_id"], disable_notification=True
+                        TG_BACKUP_CHAT_ID, sent["message_id"], disable_notification=True, read_timeout=45, connect_timeout=15, pool_timeout=15
                     )
                 )
             except TelegramError:
@@ -8852,7 +8852,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             if description is not None:
                 try:
                     described = bool(
-                        await bot.set_chat_description(TG_BACKUP_CHAT_ID, description)
+                        await bot.set_chat_description(TG_BACKUP_CHAT_ID, description, read_timeout=45, connect_timeout=15, pool_timeout=15)
                     )
                 except TelegramError:
                     logger.warning(
@@ -8939,6 +8939,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             )
             _LAST_BACKUP_RESULT["ok"] = False
             _LAST_BACKUP_RESULT.update(reason="backup_exception", stage=stage, error_type=type(exc).__name__)
+            logger.warning("backup_failure_stage stage=%s error=%s", stage, type(exc).__name__)
             if reason != "automatic" and _STARTED:
                 try:
                     _schedule_backup_failure(application)
