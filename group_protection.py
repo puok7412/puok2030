@@ -445,7 +445,7 @@ def contextual_arabic_verdict(text, profile, enabled):
         return None
     phone = bool(re.search(r"(?<!\d)(?:\+?\d[\s().-]*){9,15}(?!\d)", text))
     account = bool(re.search(r"[@＠]\s*[a-zA-Z0-9_]{3,}", text))
-    invite = has("كلمني", "يكلمني", "راسلني", "يدخل خاص", "ادخل خاص", "تواصل", "للطلب", "اطلب", "للاستفسار", "واتساب", "للحجز")
+    invite = has("كلمني", "يكلمني", "راسلني", "يدخل خاص", "ادخل خاص", "تواصل", "للطلب", "اطلب", "للاستفسار", "واتساب", "للحجز", "تبغاني اعلمك", "تبغاني اعلمك كيف", "يكلمه خاص", "كلمني خاص", "يكلمني خاص")
     contact = phone or account or invite or has("تعال وانا اوريك", "تعال اوريك", "تعال اعلمك")
     if not contact:
         return None
@@ -482,6 +482,20 @@ def contextual_arabic_verdict(text, profile, enabled):
         if medical and mixed_catalog and phone and invite:
             return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
     if enabled.get("financial", True):
+        # Financial recruitment: independent offer, earnings claim and private
+        # solicitation. No guarantee keyword or exact spelling is required.
+        earnings = has("اكسب", "تكسب", "كسبت", "ربح", "ارباح", "مكسب", "دخل يومي", "عائد")
+        recruitment = has("من حاب", "الي حاب", "اللي حاب", "تقدر تدخل", "دخلت في مجال",
+                          "دخلت في هذا المشروع", "تبغاني اعلمك", "من يريد", "فرصة ربح", "تعال اوريك")
+        exceptional = (has("دخل يومي", "ربح يومي", "كل يوم", "يوميا", "اول يوم", "من جوالي",
+                           "من الجوال", "تركت وظيفتي", "بدون شغل", "بلا شغل")
+                       or bool(re.search(r"\d+\s*(?:ريال|ر س)", cleaned)))
+        private_pitch = has("خاص", "بالخاص", "الخاص", "راسلني", "تواصل معي", "تعال اوريك", "تعال وانا اوريك")
+        protective = has("احذر", "تحذير", "نصب", "احتيال", "لا تحول", "لا تصدق", "وصلتني", "رسل لي", "مثال على")
+        if (earnings and recruitment and exceptional and private_pitch and not protective
+                and not profile.get("protected") and "cars" not in profile.get("signals", ())
+                and not re.match(r"^(?:هل|كيف|وين|ايش|وش|كم)(?!\w)", cleaned)):
+            return Verdict("confirmed", "financial", adaptive.context_model_key("financial"))
         invested = has("استثمار", "استثمر", "استشمار", "استثمرت", "تداول")
         profit = has("ارباح", "ربح", "عائد", "مكسب")
         guarantee = has("مضمون", "مضمونة", "بدون مخاطرة", "مكسب مضمون", "اضمن", "نضمن")
@@ -3221,7 +3235,10 @@ class GroupProtection:
             if decision == "violation" and not sample:
                 incident["status"] = "source_capture_required"
                 return False
-            if decision == "violation" and incident.get("user_id"):
+            if decision == "violation" and incident.get("user_id") and self.h["_is_bot_owner"](incident["user_id"]):
+                incident["status"] = "protected_account_no_action"
+                return False
+            if decision == "violation" and incident.get("user_id") and actor:
                 try:
                     target = await bot.get_chat_member(cid, incident["user_id"])
                 except Exception as exc:
@@ -4953,6 +4970,7 @@ class GroupProtection:
 
     async def process(self, bot, cid, uid, mid, sample, generation, received):
         started = time.perf_counter()
+        self.trace("analysis_start", cid, mid, queue_ms=round(max(0, time.monotonic()-received)*1000, 1))
         if (
             generation != self.generation
             or self.mode(cid) == "OFF"
@@ -5441,6 +5459,7 @@ class GroupProtection:
                 incident["status"] = "protected_account_no_action"
                 return
 
+            preparation_started = time.perf_counter()
             state = self.state()
             key = f"{cid}:{uid}" if uid else None
             stored_record = state["restrictions"].get(key) if key else None
@@ -5491,8 +5510,7 @@ class GroupProtection:
                         chat = None
                         bot_rights = None
                         try:
-                            chat = await bot.get_chat(cid)
-                            me = await bot.get_me()
+                            chat, me = await asyncio.gather(bot.get_chat(cid), bot.get_me())
                             bot_rights = await bot.get_chat_member(cid, me.id)
                         except Exception as exc:
                             restriction_reason = "restricted_member_guard_failed: " + api_failure(exc)
@@ -5680,8 +5698,7 @@ class GroupProtection:
                 if not restriction_ready or not record or existing_restriction:
                     return False
                 try:
-                    fresh = await bot.get_chat_member(cid, uid)
-                    me = await bot.get_me()
+                    fresh, me = await asyncio.gather(bot.get_chat_member(cid, uid), bot.get_me())
                     bot_rights = await bot.get_chat_member(cid, me.id)
                 except Exception as exc:
                     incident["restriction_failure"] = "restriction_guard_failed"
@@ -5705,6 +5722,7 @@ class GroupProtection:
                     and self.execution_enabled(incident, generation)
                 )
 
+            self.trace("action_preparation", cid, mid, duration_ms=round((time.perf_counter()-preparation_started)*1000, 1))
             ChatPermissions = self.h["ChatPermissions"]
 
             operations = (
