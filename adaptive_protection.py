@@ -723,6 +723,12 @@ def features(text):
             "\u0645\u062a\u0648\u0641\u0631 \u0633\u0643\u0644\u064a\u0641",
         )
     )
+    # Definite article and punctuation-split variants of the same service pitch.
+    medical_service_intent = medical_service_intent or any(
+        dense(phrase) in compacted for phrase in (
+            "تطلع السكليف", "تطلع الاجازة المرضية", "تطلع العذر الطبي",
+        )
+    )
     explicit_seller_offer = any(
         dense(phrase) in compacted
         for phrase in (
@@ -946,6 +952,16 @@ def features(text):
         signals.update(("sexual", "sexual_solicitation", "request", "body", "contact"))
     if sum(symbol in text for symbol in ("🍆", "🍑", "💦", "🔞")) >= 2:
         signals.add("sexual_symbols")
+    # Adult-marked invitation spam: require a private Telegram invite, an
+    # explicit adult marker, person/body context and additional suggestive cues.
+    # The existing protective-discussion guard below still takes precedence.
+    if (
+        re.search(r"(?:https?://)?t\.me/(?:\+|joinchat/)[A-Za-z0-9_-]+", text, re.I)
+        and "🔞" in text
+        and "body" in signals
+        and sum(symbol in text for symbol in ("👅", "💋", "🥵", "🍆", "🍑", "💦")) >= 2
+    ):
+        signals.update(("sexual", "sexual_solicitation", "contact"))
     protective = any(
         dense(term) in compacted
         for term in (

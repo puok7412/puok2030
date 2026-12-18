@@ -5900,7 +5900,7 @@ class GroupProtection:
                 incident["restriction_failure"] = restriction_reason or "previous_permissions_unavailable"
                 self.trace(
                     "permissions_unavailable", cid, mid,
-                    source="prior_permission_snapshot", reason=incident["restriction_failure"],
+                    source="restriction_preparation", reason=incident["restriction_failure"],
                     action="delete_allowed_restriction_skipped",
                 )
             if not await self.persist(bot, wait_remote=False):
