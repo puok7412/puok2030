@@ -305,16 +305,16 @@ class ProtectionConsole:
     async def buttons(self, bot, uid, data):
         rows = []
         if not data.get("public") and "pending" in data:
-            rows = [[("اعتماد المخالفات ومراجعة المشتبه بها", "protect:cases:r:0:0")],
-                    [(f"مراجعة الحالات المعلقة ({data['pending']})", "protect:cases:p:0:0")],
-                    [("سجل إجراءات الحماية", "protect:cases:h:0:0")],
-                    [("التقرير الأمني اليومي", "protect:live:report")]]
+            rows = [[("🛡️ اعتماد المخالفات ومراجعة المشتبه بها", "protect:cases:r:0:0")],
+                    [(f"🟠 مراجعة الحالات المعلقة ({data['pending']})", "protect:cases:p:0:0")],
+                    [("📚 سجل إجراءات الحماية", "protect:cases:h:0:0")],
+                    [("📊 التقرير الأمني اليومي", "protect:live:report")]]
             if self.h["_is_bot_owner"](uid):
-                rows.append([("إدارة المفوضين والصلاحيات", "protect:live:delegates")])
+                rows.append([("👥 إدارة المفوضين والصلاحيات", "protect:live:delegates")])
             else:
-                rows = [[("مراجعة واعتماد المخالفات", "protect:cases:r:0:0")], [(f"الحالات المعلقة ({data['pending']})", "protect:cases:p:0:0")], [("التقرير الأمني PDF", "protect:live:report")]]
+                rows = [[("🛡️ مراجعة واعتماد المخالفات", "protect:cases:r:0:0")], [(f"🟠 الحالات المعلقة ({data['pending']})", "protect:cases:p:0:0")], [("📊 التقرير الأمني PDF", "protect:live:report")]]
         elif not data.get("public") and await self.allowed(bot, uid, "details"):
-            rows = [[("المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
+            rows = [[("📚 المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
         if self.h.get("_support_allowed", lambda _: False)(uid):
             rows.append([("📨 إدارة طلبات الدعم التقني والاعتراض", "oks:staff")])
         # A persisted nonce identifies this bot's panel after an uncertain send.
@@ -323,9 +323,9 @@ class ProtectionConsole:
         token = record.setdefault("panel_key", secrets.token_hex(12))
         if not data.get("public"):
             rows.append([("🎨 خيارات اللوحة", "protect:live:theme")])
-        rows.append([("تحديث بيانات الحماية", f"protect:live:open:{token}")])
+        rows.append([("🔄 تحديث بيانات الحماية", f"protect:live:open:{token}")])
         if not data.get("public"):
-            rows.append([("✖️ إغلاق اللوحة", "protect:live:close")])
+            rows.append([("❌ إغلاق اللوحة", "protect:live:close")])
         return self.p.markup(rows)
 
     def panels(self):
@@ -738,7 +738,7 @@ class ProtectionConsole:
         """One reusable text workspace; photo/PDF messages cannot become text."""
         from types import SimpleNamespace
         panel = self.panels().setdefault(str(uid), {"disabled": True})
-        if panel.get("delivery_blocked") or panel.get("retry_at", 0) > time.time():
+        if panel.get("delivery_blocked") or panel.get("rate_limit_until", 0) > time.time():
             return None
         old_mid = panel.get("workspace_id")
         mid = None

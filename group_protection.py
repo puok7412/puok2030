@@ -7103,6 +7103,7 @@ class GroupProtection:
                 pass
             return
         inflight.add(key)
+        self.h["logger"].info("security_callback uid=%s action=%s", query.from_user.id, query.data.split(":")[:3])
         try:
             try:
                 await query.answer()
@@ -7143,6 +7144,9 @@ class GroupProtection:
                 active.pop(uid, None)
             return
         if data[1] == "live":
+            if len(data) < 3 or not await self.console.allowed(context.bot, uid, "live"):
+                await answer("لا تملك صلاحية اللوحة.")
+                return
             await answer()
             if data[2] == "close":
                 if str(query.message.message_id) == str(panel.get("message_id")):
@@ -7157,7 +7161,15 @@ class GroupProtection:
                     await answer("لا تملك صلاحية عرض لوحة الحماية.")
                     return
                 if data[2] == "theme":
-                    await query.message.reply_text("🎨 OK | خيارات اللوحة", reply_markup=self.markup([[ ("كلاسيكي", "protect:live:layout:classic"), ("مطور", "protect:live:layout:modern") ]] + [[(label, "protect:live:style:" + key)] for key, label in (("original", "المظهر الأصلي"), ("night", "الأمني الليلي"), ("blue", "الأزرق التقني"), ("emerald", "الزمردي"))] + [[("✖️ إغلاق القائمة", "protect:close_ui")]]))
+                    workspace = await self.console.workspace(query, context.bot, uid)
+                    if not workspace:
+                        await answer("تعذر فتح الخيارات الآن؛ حاول بعد قليل.")
+                        return
+                    try:
+                        await workspace.edit_message_text(text="🎨 OK | خيارات اللوحة", reply_markup=self.markup([[ ("⚪ كلاسيكي", "protect:live:layout:classic"), ("🟣 مطور", "protect:live:layout:modern") ]] + [[(label, "protect:live:style:" + key)] for key, label in (("original", "🟠 المظهر الأصلي"), ("night", "🌙 الأمني الليلي"), ("blue", "🔵 الأزرق التقني"), ("emerald", "🟢 الزمردي"))] + [[("❌ إغلاق القائمة", "protect:close_ui")]]))
+                    except Exception as exc:
+                        if "not modified" not in str(exc).lower():
+                            raise
                 elif data[2] == "style" and len(data) == 4 and data[3] in ("original", "night", "blue", "emerald"):
                     panel["theme"] = data[3]
                     if await self.persist(context.bot, wait_remote=False):
@@ -7171,6 +7183,7 @@ class GroupProtection:
                 elif data[2] == "report":
                     try:
                         await self.console.export(query, context.bot, uid)
+                        self.h["logger"].info("security_panel_report_finished uid=%s", uid)
                     except Exception:
                         self.h["logger"].exception("security_panel_report_failed")
                         await answer("تعذر إعداد أو إرسال التقرير الأمني؛ تم تسجيل الخطأ.")
@@ -7191,7 +7204,7 @@ class GroupProtection:
                 else:
                     await query.message.reply_text(OK_IDENTITY + "\nلاستدعاء لوحة الرصد والحماية أرسل OX في الخاص.")
             return
-        if data[1] == "cases" and str(query.message.message_id) == str(panel.get("message_id")):
+        if data[1] == "cases" and len(data) >= 5 and str(query.message.message_id) == str(panel.get("message_id")):
             allowed = (await self.pending_scope(context.bot, uid, "decide") | await self.pending_scope(context.bot, uid, "execute")) if data[2] == "p" else await self.pending_scope(context.bot, uid, "execute") if data[2] == "r" else await self.console.allowed(context.bot, uid, "details")
             if not allowed:
                 await answer("انتهت صلاحية الوصول", show_alert=True)
@@ -7201,7 +7214,7 @@ class GroupProtection:
             try:
                 workspace = await self.console.workspace(query, context.bot, uid)
                 if workspace:
-                    await self._callback(workspace, context, uid, data)
+                    await self.cases_page(workspace, context.bot, uid, data[2], int(data[3]), int(data[4]))
                 else:
                     await query.message.reply_text("تعذر فتح القائمة الآن. حاول مجدداً.")
             except Exception:
