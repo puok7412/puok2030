@@ -6164,7 +6164,9 @@ def _permissions_user_names(known_user=None):
 
 
 def _permissions_user_label(uid, names):
-    name = re.sub(r"\s+", " ", names.get(uid, "مستخدم غير معروف"))[:40]
+    name = re.sub(r"\s+", " ", _OWNER_IDENTITIES.get(uid, ("", ""))[0] or names.get(uid, "مستخدم غير معروف"))[:40]
+    if _is_bot_owner(uid):
+        return f"{name} — {_owner_display_role(uid)}"
     return f"{name} — {uid}"
 
 
@@ -6244,6 +6246,8 @@ def _permissions_category(category, page, known_user=None):
         if category == "grants":
             cid = temp_grants[uid].get("chat_id")
             label += f" • {str(known_chats.get(cid, {}).get('title', cid))[:20]}"
+        if category == "owners":
+            return [InlineKeyboardButton(label, url=f"tg://user?id={uid}")]
         return [InlineKeyboardButton(label, callback_data=f"perm:user:{uid}")]
 
     keyboard, caption = _permissions_page(
@@ -6479,6 +6483,7 @@ async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         return
+    await _refresh_owner_identities(context.bot)
     panel_state[chat.id] = PANEL_MAIN
     try:
         old = _ACTIVE_ADMIN_UI.get(update.effective_user.id)
@@ -6652,6 +6657,9 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
 async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = "panel:backup" if query.data == "panel:backup_now" else query.data
+    if not _is_bot_owner(query.from_user.id) or query.message.chat_id != query.from_user.id:
+        await query.answer(_ADMIN_DENIED, show_alert=True)
+        return
     active = _ACTIVE_ADMIN_UI.get(query.from_user.id)
     if active and active != (query.message.chat_id, query.message.message_id):
         try:
@@ -6662,7 +6670,6 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         return
     if (
         query.message.chat_id != query.from_user.id
-        and not _is_bot_owner(query.from_user.id)
     ) or not await _can_use_admin_panel(context.bot, query.from_user.id):
         await query.answer(_ADMIN_DENIED, show_alert=True)
         return
@@ -7946,6 +7953,41 @@ def _is_bot_owner(user_id):
         return int(user_id) in BOT_OWNER_IDS
     except (TypeError, ValueError):
         return False
+
+
+_OWNER_IDENTITIES = {}
+
+async def _refresh_owner_identities(bot):
+    # Only query already trusted numeric IDs; names never authorize access.
+    for uid in BOT_OWNER_IDS:
+        try:
+            chat = await bot.get_chat(uid)
+            if int(chat.id) != uid:
+                continue
+            name = getattr(chat, "full_name", None) or getattr(chat, "first_name", None) or ""
+            _OWNER_IDENTITIES[uid] = (str(name), str(getattr(chat, "username", "") or ""))
+        except Exception:
+            continue
+
+
+def _owner_display_role(uid):
+    if not _is_bot_owner(uid):
+        return ""
+    uid = int(uid)
+    director = os.getenv("OK_ADMIN_DIRECTOR_ID", "").strip()
+    technical = os.getenv("OK_TECHNICAL_DIRECTOR_ID", "").strip()
+    if director != technical:
+        if str(uid) == director:
+            return "مدير الإدارة"
+        if str(uid) == technical:
+            return "المدير التقني"
+    directors = [i for i, (_, username) in _OWNER_IDENTITIES.items() if username.casefold() == "abu_thamer_altayeb"]
+    technicians = [i for i, (name, _) in _OWNER_IDENTITIES.items() if re.sub(r"\s+", "", name).casefold() == "eng.bader"]
+    if len(directors) == 1 and uid == directors[0] and uid not in technicians:
+        return "مدير الإدارة"
+    if len(technicians) == 1 and uid == technicians[0] and uid not in directors:
+        return "المدير التقني"
+    return "الإدارة العليا"
 
 
 def _admin_delegates():

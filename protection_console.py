@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import secrets
 import time
+import math
 
 CAPABILITIES = {
     "live": "مشاهدة لوحة الرصد والحماية | OK",
@@ -76,6 +77,33 @@ def render_card(values, *, central=False, protection="", logo=None):
         metrics.append(("مجموعات تحت الحماية", values["network_groups"], cyan))
     if central:
         metrics.append(("بانتظار المراجعة", values["pending"], orange if values["pending"] else green))
+    if values.get("layout") == "modern":
+        detected, processed = values["detected"], values["processed"]
+        ratio = min(1, max(0, processed / detected)) if detected else 0
+        cx, cy, radius = 235, 298, 100
+        for r, shade in ((116, "153B40"), (110, "20534E"), (104, "306A61")):
+            page.draw_circle((cx, cy), r, color=rgb(shade), width=2)
+        page.draw_circle((cx, cy), radius, color=rgb("53616E"), width=13)
+        if ratio:
+            pts = [(cx+radius*math.cos(-math.pi/2+2*math.pi*ratio*i/180), cy+radius*math.sin(-math.pi/2+2*math.pi*ratio*i/180)) for i in range(181)]
+            page.draw_polyline(pts, color=rgb(green), width=13, lineCap=1)
+        label((130, 250, 340, 315), f"{ratio*100:.1f}%" if detected else "—", 43, green, True, "center")
+        label((130, 316, 340, 355), "نسبة المعالجة", 19, "DFEDF8", False, "center")
+        rows = [("إجمالي المرصود", detected, cyan), ("المعالج", processed, green)]
+        if central:
+            rows += [("بانتظار المراجعة", values["pending"], orange), ("خارج المعالجة والمراجعة", values.get("unaccounted", 0), "9FBAD0")]
+        elif values.get("public"):
+            rows.append(("مجموعات تحت الحماية", values["network_groups"], cyan))
+        for i, (title, count, color) in enumerate(rows):
+            y = 180+i*53
+            box((405,y,955,y+47), panel)
+            page.draw_circle((930,y+23), 6, color=rgb(color), fill=rgb(color))
+            label((575,y+5,910,y+43), title, 21, color, True)
+            label((420,y+3,570,y+44), f"{count:,}", 27, color, True, "center")
+        label((45, 430, 955, 474), "نسبة المعالجة لا تقيس كفاءة الرصد", 19, "9FBAD0", False, "center")
+        raw = page.get_pixmap(matrix=fitz.Matrix(1.28, 1.28), alpha=False).tobytes("png")
+        doc.close()
+        return raw
     width = (916 - 18*(len(metrics)-1))/len(metrics)
     for index, (title, count, color) in enumerate(metrics):
         x = 958-width-index*(width+18)
@@ -86,7 +114,12 @@ def render_card(values, *, central=False, protection="", logo=None):
         page.draw_polyline(points, color=rgb(color), width=1.4)
         label((x+48, 194, x+width-18, 235), title, 20, color, True)
         label((x+18, 243, x+width-18, 345), f"{count:,}", 76, color, True, "center")
-        label((x+18, 348, x+width-18, 377), "حالة مؤكدة التنفيذ" if index == 1 else "حماية مفعلة" if values.get("public") and index == 2 else "ضمن النطاق المصرح", 15, "9FBAD0", False, "center")
+        label((x+18, 348, x+width-18, 377), "تنفيذ مؤكد أو اعتماد إداري" if index == 1 else "حماية مفعلة" if values.get("public") and index == 2 else "ضمن النطاق المصرح", 15, "9FBAD0", False, "center")
+    if values.get("detected"):
+        ratio = min(1, max(0, values["processed"] / values["detected"]))
+        box((45, 470, 955, 482), panel)
+        if ratio:
+            box((45, 470, 45+910*ratio, 482), green)
     footer = ("لا تدخل إداري مطلوب" if not values.get("pending") else "حالات بانتظار المراجعة") if central else "الرصد والحماية" if values.get("public") else "إحصائيات مجموعاتك المصرح بها"
     label((45, 416, 705, 464), footer, 22, green if not values.get("pending") else orange, True)
     if "recent24" in values:
@@ -206,7 +239,8 @@ class ProtectionConsole:
                 latest[key] = row
         for row in latest.values():
             iid, cid, _, _, detected, processed, pending = row
-            target = counts.setdefault(int(cid), [0, 0, 0])
+            target = counts.setdefault(int(cid), [0, 0, 0, 0])
+            target[3] += int(bool(detected) and not processed and not pending)
             for i, value in enumerate((detected, processed, pending)):
                 target[i] += value
         return counts
@@ -233,6 +267,7 @@ class ProtectionConsole:
         detected = sum(counts.get(cid, [0, 0, 0])[0] for cid in scope)
         processed = sum(counts.get(cid, [0, 0, 0])[1] for cid in scope)
         data = {"detected": detected, "processed": processed, "groups": sorted(scope)}
+        data["unaccounted"] = sum(counts.get(cid, [0, 0, 0, 0])[3] for cid in scope if len(counts.get(cid, [])) > 3)
         if central_scope:
             data["pending"] = sum(counts.get(cid, [0, 0, 0])[2] for cid in central_scope)
             data["central_groups"] = sorted(central_scope)
@@ -240,8 +275,8 @@ class ProtectionConsole:
             data["protection"] = "حماية فعلية" if len(enforcing) == len(central_scope) else "حماية جزئية" if enforcing else "مراقبة" if any(self.p.mode(cid) == "MONITOR" for cid in central_scope) else "متوقفة"
         if central_scope:
             names = self.h.get("known_chats_admins", {})
-            data["delegate_name"] = next((str(v.get(uid) or v.get(str(uid))) for v in names.values() if v.get(uid) or v.get(str(uid))), str(uid))[:45]
-            data["delegate_role"] = "مالك النظام" if self.h["_is_bot_owner"](uid) else "مشرف الحماية المركزي"
+            data["delegate_name"] = next((str(v.get(uid) or v.get(str(uid))) for v in names.values() if v.get(uid) or v.get(str(uid))), "حساب الإدارة")[:45]
+            data["delegate_role"] = self.h.get("_owner_display_role", lambda _: "الإدارة العليا")(uid) if self.h["_is_bot_owner"](uid) else "مشرف الحماية المركزي"
         cutoff = time.time() - 86400
         recent = {}
         for row in self.p.records.summaries():
@@ -251,14 +286,20 @@ class ProtectionConsole:
                     recent[key] = row
         data["recent24"] = sum(row[4] for row in recent.values())
         data["theme"] = self.panels().get(str(uid), {}).get("theme", "original")
+        data["layout"] = self.panels().get(str(uid), {}).get("layout", "classic")
         return data
 
     def caption(self, data):
         value = "🛡️ <b>OK | لوحة الرصد والحماية</b>"
+        if data.get("detected"):
+            ratio = data["processed"] / data["detected"] * 100
+            value += f"\n\n📈 <b>نسبة المعالجة: {ratio:.1f}%</b>\nالمرصود: {data['detected']:,} | المعالج: {data['processed']:,}"
         if "recent24" in data:
             value += f"\n📊 آخر 24 ساعة | {data['recent24']:,} حالة رصد"
         if "pending" in data:
             value += f"\n🟠 تتطلب تدخلاً: {data['pending']:,}" if data["pending"] else "\n✅ لا تدخل إداري مطلوب"
+        if data.get("unaccounted"):
+            value += f"\n📁 مرصودة خارج المعالجة والمراجعة: {data['unaccounted']:,} (تحتاج مطابقة السجل)"
         return value
 
     async def buttons(self, bot, uid, data):
@@ -281,7 +322,7 @@ class ProtectionConsole:
         record = self.panels().setdefault(str(uid), {})
         token = record.setdefault("panel_key", secrets.token_hex(12))
         if not data.get("public"):
-            rows.append([("🎨 تخصيص مظهر اللوحة", "protect:live:theme")])
+            rows.append([("🎨 خيارات اللوحة", "protect:live:theme")])
         rows.append([("تحديث بيانات الحماية", f"protect:live:open:{token}")])
         if not data.get("public"):
             rows.append([("✖️ إغلاق اللوحة", "protect:live:close")])
@@ -335,8 +376,8 @@ class ProtectionConsole:
         return await self.save_panel(bot, uid)
 
     async def image(self, data):
-        visual = {key: data[key] for key in ("detected", "processed", "pending", "protection", "public", "network_groups", "theme", "delegate_name", "delegate_role") if key in data}
-        visual["identity"] = "monitoring_protection_ok_v1"
+        visual = {key: data[key] for key in ("detected", "processed", "pending", "protection", "public", "network_groups", "theme", "layout", "unaccounted", "recent24", "delegate_name", "delegate_role") if key in data}
+        visual["identity"] = "monitoring_protection_ok_v2"
         key = hashlib.sha256(json.dumps(visual, sort_keys=True).encode()).hexdigest()
         if key not in self.image_cache:
             self.image_cache[key] = await asyncio.to_thread(render_card, data, central="pending" in data, protection=data.get("protection", ""))
@@ -509,7 +550,7 @@ class ProtectionConsole:
         if record.get("send_uncertain") and not record.get("message_id"):
             if not await self.recover_panel(bot, uid):
                 return False
-        fingerprint = hashlib.sha256(json.dumps({"identity": "monitoring_protection_ok_v1", "data": data}, sort_keys=True).encode()).hexdigest()
+        fingerprint = hashlib.sha256(json.dumps({"identity": "monitoring_protection_ok_v2", "data": data}, sort_keys=True).encode()).hexdigest()
         unchanged = bool(record and record.get("message_id") and record.get("fingerprint") == fingerprint and not record.get("disabled"))
         if unchanged:
             if not explicit and time.monotonic() - self.panel_checks.get(uid, float("-inf")) < 60:
@@ -1100,7 +1141,7 @@ class ProtectionConsole:
         stream = io.BytesIO(raw)
         stream.name = "OK_security_report.pdf"
         await bot.send_document(chat_id=uid, document=stream, filename=stream.name,
-                                caption="التقرير الأمني الإحصائي — خاص بالنطاق المصرح")
+                                caption="🛡️ OK | التقرير الأمني الإحصائي\nسري — غير مخصص للنشر\nخاص بالنطاق المصرح")
 
     def eligible_retry(self, item):
         return not self.exclusion_reasons(item, "resume")

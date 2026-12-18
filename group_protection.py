@@ -5900,7 +5900,7 @@ class GroupProtection:
                 incident["restriction_failure"] = restriction_reason or "previous_permissions_unavailable"
                 self.trace(
                     "permissions_unavailable", cid, mid,
-                    source="restriction_preparation", reason=incident["restriction_failure"],
+                    source="prior_permission_snapshot", reason=incident["restriction_failure"],
                     action="delete_allowed_restriction_skipped",
                 )
             if not await self.persist(bot, wait_remote=False):
@@ -6280,8 +6280,7 @@ class GroupProtection:
     async def navigation(self, bot, uid):
         if await self.central(bot, uid):
             return self.root_keyboard(await self.scoped_groups(bot, uid), owner=True,
-                                      settings_owner=self.h["_is_bot_owner"](uid) or
-                                      await self.console.central_scope(bot, uid) == self.console.groups())
+                                      settings_owner=self.h["_is_bot_owner"](uid))
         rows = []
         if await self.console.allowed(bot, uid, "execute"):
             rows += [[("إدارة حماية المجموعات", "protect:groups:0")], [("الحسابات المقيدة ورفع القيود", "protect:restricted:0")]]
@@ -6465,6 +6464,15 @@ class GroupProtection:
         A processing indicator is sent as a fresh message, never an old pinned card.
         """
         total = len(snapshot)
+        def progress_text(done, confirmed, failed, skipped, queued=0):
+            percent = min(100, done * 100 // max(total, 1))
+            filled = percent // 10
+            return ("🛡️ <b>OK | مركز الرصد والحماية</b>\n\n"
+                    "<b>جاري فحص وتوثيق المخالفات</b>\n"
+                    f"<b>{percent}%</b>  " + "🟩" * filled + "⬜" * (10-filled) + "\n\n"
+                    f"📋 تم فحصها: {done}/{total}\n🟠 متبقية للفحص: {max(0,total-done)}\n"
+                    f"🟢 تنفيذ مؤكد: {confirmed}\n📁 بانتظار الأرشفة: {queued}\n"
+                    f"⚠️ غير مكتملة: {failed} | متجاوزة: {skipped}")
         completed = skipped = failed = 0
         reasons = {}
         last_report = time.monotonic()
@@ -6472,7 +6480,7 @@ class GroupProtection:
         historical = []
         try:
             try:
-                progress = await bot.send_message(chat_id, f"⏳ اعتماد المخالفات: 0/{total}\nجارٍ التحقق والتنفيذ؛ لم يتم اعتماد أي حالة بعد.")
+                progress = await bot.send_message(chat_id, progress_text(0, 0, 0, 0), parse_mode="HTML")
                 # The result card is now the only live navigation surface.
                 self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (chat_id, progress.message_id)
             except Exception as exc:
@@ -6537,7 +6545,7 @@ class GroupProtection:
                     try:
                         await bot.edit_message_text(
                             chat_id=chat_id, message_id=progress.message_id,
-                            text=f"⏳ اعتماد المخالفات: {index}/{total}\n✅ مؤكدة التنفيذ: {completed} | ⚠️ غير مكتملة: {failed} | ⏭️ متجاوزة: {skipped}",
+                            text=progress_text(index, completed, failed, skipped, len(historical)), parse_mode="HTML",
                         )
                     except Exception:
                         pass
@@ -6550,13 +6558,14 @@ class GroupProtection:
                 if archived != len(historical):
                     reasons[archive_result] = len(historical) - archived
             final = (f"📋 نتيجة اعتماد المخالفات ({total})\n"
-                     f"🗃️ اعتماد إداري موثق دون ادعاء عقوبة: {archived}\n"
-                     f"✅ نُفذت وتأكدت: {completed}\n"
+                     f"🟢 إجمالي الحالات المعتمدة في الدفعة: {archived + completed}\n"
+                     f"🗃️ اعتماد إداري دون عقوبة جديدة مؤكدة: {archived}\n"
+                     f"⚖️ حالات مكتملة التنفيذ المؤكد: {completed}\n"
                      f"⚠️ لم يكتمل تنفيذها: {failed}\n"
                      f"⏭️ تغيرت/لم تتأكد صلاحيتها: {skipped}\n"
-                     "الحالات غير المكتملة بقيت في المراجعة؛ لم تُعتبر معالجة.")
+                     + ("الحالات غير المكتملة تحتاج مراجعة." if failed else "لا توجد حالات فشل تنفيذ في هذه الدفعة؛ راجع المتبقي إن وجد."))
             labels = {"release_locked": "النظام مقفل؛ استأنف بعد فتحه", "changed_or_already_closed": "تغيرت الحالة أو حسمت سابقاً", "source_or_mode_unavailable": "الأصل غير متاح أو الحماية متوقفة", "permission_not_confirmed": "تحقق من الصلاحيات", "individual_review_required": "اشتباه يحتاج قراراً فردياً", "source_unverified": "تعذر إثبات الأصل؛ راجع القرائن", "manual_verification_required": "تحقق يدوياً من الإجراء السابق"}
-            final = "🛡️ OK | مركز الرصد والحماية\n" + final + "\n" + "\n".join(f"• {labels.get(reason, human(reason))}: {count}" for reason, count in reasons.items())
+            final = "🛡️ <b>OK | مركز الرصد والحماية</b>\n\n" + html.escape(final).replace("📋 نتيجة اعتماد المخالفات", "📋 <b>نتيجة اعتماد المخالفات</b>") + "\n\n" + "\n".join(html.escape(f"• {labels.get(reason, human(reason))}: {count}") for reason, count in reasons.items())
             try:
                 await self.console.update_panel(bot, uid)
             except Exception as exc:
@@ -6565,9 +6574,9 @@ class GroupProtection:
             try:
                 if progress:
                     await bot.edit_message_text(chat_id=chat_id, message_id=progress.message_id,
-                                                text=final, reply_markup=keyboard)
+                                                text=final, reply_markup=keyboard, parse_mode="HTML")
                 else:
-                    final_message = await bot.send_message(chat_id, final, reply_markup=keyboard)
+                    final_message = await bot.send_message(chat_id, final, reply_markup=keyboard, parse_mode="HTML")
                     self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (chat_id, final_message.message_id)
             except Exception as exc:
                 self.h["logger"].warning("security_casebatch_result_delivery_failed type=%s", type(exc).__name__)
@@ -6727,7 +6736,7 @@ class GroupProtection:
                 rows = []
                 if await self.console.allowed(bot, uid, "details"):
                     rows.append([("تقرير الحماية لليوم السابق PDF", "protect:export")])
-                if await self.central(bot, uid):
+                if self.h["_is_bot_owner"](uid):
                     rows.append([("تشغيل وإيقاف التقرير اليومي", "protect:daily_settings")])
                 text = "تقارير الحماية"
             elif action == "settingshub":
@@ -7107,13 +7116,19 @@ class GroupProtection:
             elif data[2] == "hide":
                 if not self.console.always_visible(uid):
                     await self.console.remove_panel(context.bot, uid)
-            elif data[2] in ("theme", "style", "report", "delegates"):
+            elif data[2] in ("theme", "style", "layout", "report", "delegates"):
                 if not await self.console.allowed(context.bot, uid, "live"):
                     return
                 if data[2] == "theme":
-                    await query.message.reply_text("🎨 OK | تخصيص مظهر اللوحة", reply_markup=self.markup([[(label, "protect:live:style:" + key)] for key, label in (("original", "المظهر الأصلي"), ("night", "الأمني الليلي"), ("blue", "الأزرق التقني"), ("emerald", "الزمردي"))] + [[("✖️ إغلاق القائمة", "protect:close_ui")]]))
+                    await query.message.reply_text("🎨 OK | خيارات اللوحة", reply_markup=self.markup([[ ("كلاسيكي", "protect:live:layout:classic"), ("مطور", "protect:live:layout:modern") ]] + [[(label, "protect:live:style:" + key)] for key, label in (("original", "المظهر الأصلي"), ("night", "الأمني الليلي"), ("blue", "الأزرق التقني"), ("emerald", "الزمردي"))] + [[("✖️ إغلاق القائمة", "protect:close_ui")]]))
                 elif data[2] == "style" and len(data) == 4 and data[3] in ("original", "night", "blue", "emerald"):
                     panel["theme"] = data[3]
+                    if await self.persist(context.bot, wait_remote=False):
+                        await self.console.update_panel(context.bot, uid, explicit=True)
+                elif data[2] == "layout" and len(data) == 4 and data[3] in ("classic", "modern"):
+                    if not panel or not panel.get("message_id"):
+                        return
+                    panel["layout"] = data[3]
                     if await self.persist(context.bot, wait_remote=False):
                         await self.console.update_panel(context.bot, uid, explicit=True)
                 elif data[2] == "report":
@@ -7190,6 +7205,9 @@ class GroupProtection:
     async def _callback(self, query, context, uid, data, *, notice=""):
         action = data[1]
         central = await self.central(context.bot, uid)
+        owner_only = {"access", "settingshub", "knowledge", "entry", "rules", "rule", "batch", "public", "managers", "central", "central_groups", "central_status", "bulk_prompt", "bulk_apply", "central_off", "central_off_confirm", "central_exclude", "central_default", "central_cross_confirm", "central_cross_apply", "stop", "cross_master", "targets", "daily_settings", "daily_toggle", "dv", "dd"}
+        if action in owner_only and not self.h["_is_bot_owner"](uid):
+            return await self.h["_panel_replace"](query, "🛡️ OK | هذه الوظيفة مخصصة للإدارة العليا.", reply_markup=await self.navigation(context.bot, uid))
         if action in ("public", "managers"):
             if self.h["_is_bot_owner"](uid):
                 state = self.initialized()
