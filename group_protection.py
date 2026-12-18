@@ -3412,7 +3412,7 @@ class GroupProtection:
                     incident.update(status="action_uncertain", failure_reason=api_failure(exc))
                 verified = self.moderator_actions_verified(incident)
                 incident["review_escalation_required"] = not verified
-                if verified and results.get("knowledge") is not True:
+                if (verified or incident.get("explicit_x") is True) and results.get("knowledge") is not True:
                     # Save verified action results before enabling any new rule.
                     try:
                         if await self.persist(bot, wait_remote=False):
@@ -3968,7 +3968,7 @@ class GroupProtection:
             or chat.type not in ("group", "supergroup")
         ):
             return
-        if chat.id not in await self.console.central_scope(context.bot, actor.id):
+        if not (await self.console.may(context.bot, actor.id, chat.id, "execute") and await self.console.may(context.bot, actor.id, chat.id, "decide")):
             self.trace("security_denied", chat.id, actor=actor.id, action="x")
             notice = await message.reply_text("🛡️ OK | مركز الرصد والحماية\n🚨 تنبيه أمني | وصول غير مصرح به\nالسيد " + str(actor.full_name) + "\n🔐 حالة الصلاحية: غير مصرح\n🛑 الإجراء: تم رفض التنفيذ\n📋 المحاولة: تم توثيقها\nيرجى التواصل مع الإدارة للحصول على التفويض الأمني.")
             async def cleanup():
@@ -3979,18 +3979,18 @@ class GroupProtection:
             context.application.create_task(cleanup())
             return
 
-        async def report_failure(reason):
+        async def private_result(text):
             try:
-                await context.bot.send_message(
-                    chat_id=actor.id,
-                    text="⚠️ OK | تعذر إكمال المعالجة\nالسبب: "
-                    + html.escape(str(reason)[:240]),
-                )
+                await context.bot.send_message(chat_id=actor.id, text=(
+                    "<b>🛡️ OK | مركز الرصد والحماية</b>\n\n" + text
+                    + "\n\n👤 صاحب القرار: " + html.escape(str(actor.full_name))
+                    + "\n🕒 " + self.saudi_time(time.time())), parse_mode="HTML")
             except Exception as exc:
-                self.trace(
-                    "x_private_result", chat.id, result="undelivered",
-                    reason=api_failure(exc),
-                )
+                self.trace("x_receipt", chat.id, result="failed", reason=api_diagnostic(exc))
+
+        async def report_failure(reason):
+            self.trace("x_execution", chat.id, result="not_completed", reason=str(reason)[:240])
+            await private_result("<b>🟠 لم يكتمل التنفيذ</b>\n" + html.escape(str(reason)))
 
         if self.mode(chat.id) == "OFF" or self.h["_release_locked"]():
             await report_failure(
@@ -4016,7 +4016,8 @@ class GroupProtection:
         self.remember_actor(actor, chat.id)
         sample = content(target)
         indexed = self.security_index.get(f"{chat.id}:{target.message_id}")
-        if indexed and indexed.get("sample", {}).get("visual_hashes"):
+        if (indexed and indexed.get("sample", {}).get("visual_hashes")
+                and indexed["sample"].get("source_fingerprint") == sample.get("source_fingerprint")):
             # Reuse the already inspected, bounded sample for explicit /x reports.
             # The temporary media bytes and Telegram file identifier are absent.
             sample = copy.deepcopy(indexed["sample"])
@@ -4033,6 +4034,22 @@ class GroupProtection:
             kind="manual",
             source=source,
         )
+        # A direct reply supplies fresh Telegram evidence even for an incident
+        # restored from backup. Rebind only the identical source and identity.
+        if (incident.get("proof") != source.get("proof")
+                or incident.get("user_id") != source.get("user_id")):
+            await report_failure("تعذر مطابقة مصدر المخالفة.")
+            return
+        active_lock = self.decision_locks.get(incident["id"])
+        if active_lock and active_lock.locked():
+            self.trace("x_execution", chat.id, target.message_id, result="already_processing")
+            return
+        incident["source"] = copy.deepcopy(source)
+        incident["sample"] = copy.deepcopy(sample)
+        # Explicit authorized moderation must enforce before learning, not
+        # depend on classifier/model capacity or historical archival.
+        incident["moderator_review"] = True
+        incident["explicit_x"] = True
         # A completed incident is never punished twice. Failed/uncertain
         # operations remain retryable for this exact source and retain their
         # per-operation completion markers.
@@ -4076,6 +4093,7 @@ class GroupProtection:
                         )
                     except Exception:
                         pass
+                await private_result("<b>🟢 تمت المعالجة سابقاً</b>\n" + html.escape(self.outcome(incident, False)))
                 return
             if incident.get("decision") != "violation":
                 await report_failure("سبق إغلاق البلاغ دون اعتماد مخالفة؛ لم يكرر البوت الإجراء.")
@@ -4119,14 +4137,24 @@ class GroupProtection:
             incident.get("results", {}).get(key) is True
             for key in ("delete", "restrict", "command", "knowledge")
         ):
-            return  # Deliberately no group/private success message, button or timer.
+            pass  # Report the actual result privately below.
         # This is a partial outcome, not a reason string. Keep the actual
         # operation status and diagnostic instead of nesting/truncating headers.
-        try:
-            await context.bot.send_message(chat_id=actor.id, text=self.moderator_outcome(incident, fresh=fresh)
-                + "\nلا تكرر إجراء مجهول النتيجة؛ راجع الحالة أولاً.")
-        except Exception as exc:
-            self.trace("x_private_result", chat.id, result="undelivered", reason=api_failure(exc))
+        self.trace("x_execution", chat.id, target.message_id,
+                   result="partial_or_unconfirmed", status=incident.get("status"),
+                   delete=incident.get("results", {}).get("delete"),
+                   restrict=incident.get("results", {}).get("restrict"),
+                   command=incident.get("results", {}).get("command"),
+                   knowledge=incident.get("results", {}).get("knowledge"),
+                   reason=incident.get("restriction_failure") or incident.get("failure_reason"))
+        result = incident.get("results", {})
+        complete = bool(fresh and self.review_complete(incident))
+        await private_result(
+            ("<b>🟢 تم التنفيذ</b>" if complete else "<b>🟠 نتيجة التنفيذ</b>")
+            + "\n\n👤 الحساب: " + html.escape(str(incident.get("sender_name") or "غير متاح"))
+            + "\n" + html.escape(self.outcome(incident, bool(fresh)))
+            + "\n🧠 المعرفة: " + ("تم تعزيزها" if result.get("knowledge") is True else "لم يتأكد حفظها")
+        )
 
     def appeal_authorized(self, actor, parent, ticket):
         return bool(ticket and ticket.get("status") == "processing"
