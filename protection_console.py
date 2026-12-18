@@ -312,7 +312,7 @@ class ProtectionConsole:
             if self.h["_is_bot_owner"](uid):
                 rows.append([("إدارة المفوضين والصلاحيات", "protect:live:delegates")])
             else:
-                rows = [[("مراجعة واعتماد المخالفات", "protect:cases:p:0:0")], [("التقرير الأمني PDF", "protect:live:report")]]
+                rows = [[("مراجعة واعتماد المخالفات", "protect:cases:r:0:0")], [(f"الحالات المعلقة ({data['pending']})", "protect:cases:p:0:0")], [("التقرير الأمني PDF", "protect:live:report")]]
         elif not data.get("public") and await self.allowed(bot, uid, "details"):
             rows = [[("المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
         if self.h.get("_support_allowed", lambda _: False)(uid):
@@ -321,7 +321,7 @@ class ProtectionConsole:
         # The existing live:open callback still checks the viewer's permissions.
         record = self.panels().setdefault(str(uid), {})
         token = record.setdefault("panel_key", secrets.token_hex(12))
-        if not data.get("public") and self.h["_is_bot_owner"](uid):
+        if not data.get("public"):
             rows.append([("🎨 خيارات اللوحة", "protect:live:theme")])
         rows.append([("تحديث بيانات الحماية", f"protect:live:open:{token}")])
         if not data.get("public"):
@@ -756,6 +756,7 @@ class ProtectionConsole:
             panel.pop("workspace_uncertain", None)
             await self.p.persist(bot, wait_remote=False)
             return mid
+        mid = old_mid
         if not mid and not await create():
             return None
         if old_mid and old_mid != mid:
@@ -1129,6 +1130,7 @@ class ProtectionConsole:
         allowed = await self.allowed(bot, uid, "details")
         allowed = allowed if scope is None else allowed & set(scope)
         if not allowed:
+            await query.message.reply_text("🛡️ OK | لا توجد صلاحية تقرير ضمن نطاقك الحالي.")
             return
         state = await self.p.records.report_state(bot, allowed)
         central = await self.central_scope(bot, uid)

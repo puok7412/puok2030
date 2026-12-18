@@ -7145,7 +7145,7 @@ class GroupProtection:
         if data[1] == "live":
             await answer()
             if data[2] == "close":
-                if query.message.message_id == panel.get("message_id") and await self.console.allowed(context.bot, uid, "live"):
+                if str(query.message.message_id) == str(panel.get("message_id")):
                     async with self.console.lock:
                         await self.console.remove_panel(context.bot, uid, workspace=True)
                     self.h.get("_ACTIVE_ADMIN_UI", {}).pop(uid, None)
@@ -7154,6 +7154,7 @@ class GroupProtection:
                     await self.console.remove_panel(context.bot, uid)
             elif data[2] in ("theme", "style", "layout", "report", "delegates"):
                 if not await self.console.allowed(context.bot, uid, "live"):
+                    await answer("لا تملك صلاحية عرض لوحة الحماية.")
                     return
                 if data[2] == "theme":
                     await query.message.reply_text("🎨 OK | خيارات اللوحة", reply_markup=self.markup([[ ("كلاسيكي", "protect:live:layout:classic"), ("مطور", "protect:live:layout:modern") ]] + [[(label, "protect:live:style:" + key)] for key, label in (("original", "المظهر الأصلي"), ("night", "الأمني الليلي"), ("blue", "الأزرق التقني"), ("emerald", "الزمردي"))] + [[("✖️ إغلاق القائمة", "protect:close_ui")]]))
@@ -7168,7 +7169,11 @@ class GroupProtection:
                     if await self.persist(context.bot, wait_remote=False):
                         await self.console.update_panel(context.bot, uid, explicit=True)
                 elif data[2] == "report":
-                    await self.console.export(query, context.bot, uid)
+                    try:
+                        await self.console.export(query, context.bot, uid)
+                    except Exception:
+                        self.h["logger"].exception("security_panel_report_failed")
+                        await answer("تعذر إعداد أو إرسال التقرير الأمني؛ تم تسجيل الخطأ.")
                 elif data[2] == "delegates" and self.h["_is_bot_owner"](uid):
                     workspace = await self.console.workspace(query, context.bot, uid)
                     if workspace:
@@ -7181,12 +7186,12 @@ class GroupProtection:
                     return
                 await self.console.open(update, context)
             elif data[2] == "open":
-                if query.message.message_id == panel.get("message_id") or panel.get("send_uncertain"):
+                if str(query.message.message_id) == str(panel.get("message_id")) or panel.get("send_uncertain"):
                     await self.console.open(update, context)
                 else:
                     await query.message.reply_text(OK_IDENTITY + "\nلاستدعاء لوحة الرصد والحماية أرسل OX في الخاص.")
             return
-        if data[1] == "cases" and query.message.message_id == panel.get("message_id"):
+        if data[1] == "cases" and str(query.message.message_id) == str(panel.get("message_id")):
             allowed = (await self.pending_scope(context.bot, uid, "decide") | await self.pending_scope(context.bot, uid, "execute")) if data[2] == "p" else await self.pending_scope(context.bot, uid, "execute") if data[2] == "r" else await self.console.allowed(context.bot, uid, "details")
             if not allowed:
                 await answer("انتهت صلاحية الوصول", show_alert=True)
