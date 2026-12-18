@@ -3398,6 +3398,9 @@ class GroupProtection:
                         self.learn_context(incident, "safe", actor) if sample else False
                     )
                 incident["status"] = "safe_no_action"
+            elif incident.get("automatic_forward") is True and not actor and verdict and verdict.level == "confirmed":
+                # Machine verdict is not human training evidence.
+                await self.enforce_incident(bot, incident, verdict, incident["claim_generation"])
             elif incident.get("moderator_review") is True and incident.get("actor_id"):
                 # A persisted explicit moderator decision is authority to act;
                 # it must not first create a punitive learning rule.
@@ -3653,7 +3656,7 @@ class GroupProtection:
             title = "تعذّر التحقق"
         results = incident.get("results", {})
         absent = incident.get("delete_confirmed_absent")
-        content_state = ("غير موجود مسبقاً؛ لا يُعرف من حذفه" if absent else
+        content_state = ("المحتوى الأصلي غير موجود في المجموعة؛ منفذ الحذف غير معلوم" if absent else
                          "تمت إزالته" if results.get("delete") is True else
                          "لم تتم إزالته" if results.get("delete") is False else "تعذّر التحقق")
         account_state = ("مقيّد مسبقاً" if results.get("restrict") is True and incident.get("existing_restriction") else
@@ -3968,7 +3971,7 @@ class GroupProtection:
             or chat.type not in ("group", "supergroup")
         ):
             return
-        if not (await self.console.may(context.bot, actor.id, chat.id, "execute") and await self.console.may(context.bot, actor.id, chat.id, "decide")):
+        if not (self.h["_is_bot_owner"](actor.id) or (await self.console.may(context.bot, actor.id, chat.id, "execute") and await self.console.may(context.bot, actor.id, chat.id, "decide"))):
             self.trace("security_denied", chat.id, actor=actor.id, action="x")
             notice = await message.reply_text("🛡️ OK | مركز الرصد والحماية\n🚨 تنبيه أمني | وصول غير مصرح به\nالسيد " + str(actor.full_name) + "\n🔐 حالة الصلاحية: غير مصرح\n🛑 الإجراء: تم رفض التنفيذ\n📋 المحاولة: تم توثيقها\nيرجى التواصل مع الإدارة للحصول على التفويض الأمني.")
             async def cleanup():
@@ -3983,8 +3986,10 @@ class GroupProtection:
             try:
                 await context.bot.send_message(chat_id=actor.id, text=(
                     "<b>🛡️ OK | مركز الرصد والحماية</b>\n\n" + text
-                    + "\n\n👤 صاحب القرار: " + html.escape(str(actor.full_name))
-                    + "\n🕒 " + self.saudi_time(time.time())), parse_mode="HTML")
+                    + "\n\n📍 المجموعة: " + html.escape(str(chat.title or self.group_title(chat.id)))
+                    + f"\n👤 صاحب القرار: <a href=\"tg://user?id={actor.id}\">" + html.escape(str(actor.full_name)) + "</a>"
+                    + "\n" + html.escape(self.h.get("_owner_display_role", lambda _: "")(actor.id) or "مفوض الرصد والحماية")
+                    + "\n📅 " + self.saudi_time(time.time())), parse_mode="HTML")
             except Exception as exc:
                 self.trace("x_receipt", chat.id, result="failed", reason=api_diagnostic(exc))
 
@@ -4042,7 +4047,7 @@ class GroupProtection:
             return
         active_lock = self.decision_locks.get(incident["id"])
         if active_lock and active_lock.locked():
-            self.trace("x_execution", chat.id, target.message_id, result="already_processing")
+            await report_failure("المعالجة جارية لهذا المحتوى؛ لم يبدأ إجراء مكرر.")
             return
         incident["source"] = copy.deepcopy(source)
         incident["sample"] = copy.deepcopy(sample)
@@ -4141,7 +4146,7 @@ class GroupProtection:
         # This is a partial outcome, not a reason string. Keep the actual
         # operation status and diagnostic instead of nesting/truncating headers.
         self.trace("x_execution", chat.id, target.message_id,
-                   result="partial_or_unconfirmed", status=incident.get("status"),
+                   result="completed" if self.review_complete(incident) else "partial_or_unconfirmed", status=incident.get("status"),
                    delete=incident.get("results", {}).get("delete"),
                    restrict=incident.get("results", {}).get("restrict"),
                    command=incident.get("results", {}).get("command"),
@@ -4664,6 +4669,9 @@ class GroupProtection:
                         ):
                             return None
                         text, keyboard = self.review_message([iid])
+                        if incident.get("forward_reported_at"):
+                            text = ("<b>🛡️ OK | مركز الرصد والحماية</b>\n\n<b>🟠 بلاغ إشرافي يتطلب مراجعة</b>\n👤 المبلغ: " + html.escape(str(incident.get("forward_reporter_name") or "غير متاح")) + "\n📍 المجموعة: " + html.escape(self.group_title(cid)) + "\n📅 " + self.saudi_time(time.time()))
+                            keyboard = self.markup([[ ("فتح اللوحة الأمنية", "protect:live:invite") ]])
                         started = time.perf_counter()
                         if (self.incident_sample(incident) or {}).get("attachments"):
                             attached = await self.send_review_photo(context.bot, uid, incident)
@@ -6306,16 +6314,16 @@ class GroupProtection:
         return scope
 
     async def navigation(self, bot, uid):
-        if await self.central(bot, uid):
+        if self.h["_is_bot_owner"](uid):
             return self.root_keyboard(await self.scoped_groups(bot, uid), owner=True,
                                       settings_owner=self.h["_is_bot_owner"](uid))
         rows = []
-        if await self.console.allowed(bot, uid, "execute"):
-            rows += [[("إدارة حماية المجموعات", "protect:groups:0")], [("الحسابات المقيدة ورفع القيود", "protect:restricted:0")]]
         if await self.pending_scope(bot, uid, "decide") or await self.pending_scope(bot, uid, "execute"):
-            rows.append([("مراجعة المحتوى", "protect:cases:p:0:0")])
+            rows.append([("مراجعة واعتماد المخالفات", "protect:cases:p:0:0")])
         if await self.console.allowed(bot, uid, "details"):
-            rows += [[("المخالفات المعالجة", "protect:cases:h:0:0")], [("تقارير الحماية", "protect:reporthub")]]
+            rows.append([("التقرير الأمني PDF", "protect:export")])
+        if self.h.get("_support_allowed", lambda _: False)(uid):
+            rows.append([("الدعم التقني", "oks:staff")])
         return self.markup(rows + [[("✖️ إغلاق القائمة", "protect:close_ui")]])
 
     # Historical incidents have persisted moderator verdicts, but their original
@@ -7233,6 +7241,10 @@ class GroupProtection:
     async def _callback(self, query, context, uid, data, *, notice=""):
         action = data[1]
         central = await self.central(context.bot, uid)
+        if not self.h["_is_bot_owner"](uid):
+            review_actions = {"home", "cases", "case", "ca", "casebatch", "casebatch_apply", "histbatch", "histbatch_apply", "export", "open", "ack", "decision", "resume"}
+            if action not in review_actions or (action == "cases" and (len(data) < 3 or data[2] not in ("p", "r"))) or (action == "case" and (len(data) < 4 or data[3] not in ("p", "r"))):
+                return
         owner_only = {"access", "settingshub", "knowledge", "entry", "rules", "rule", "batch", "public", "managers", "central", "central_groups", "central_status", "bulk_prompt", "bulk_apply", "central_off", "central_off_confirm", "central_exclude", "central_default", "central_cross_confirm", "central_cross_apply", "stop", "cross_master", "targets", "daily_settings", "daily_toggle", "dv", "dd"}
         if action in owner_only and not self.h["_is_bot_owner"](uid):
             return await self.h["_panel_replace"](query, "🛡️ OK | هذه الوظيفة مخصصة للإدارة العليا.", reply_markup=await self.navigation(context.bot, uid))
@@ -8787,24 +8799,21 @@ class GroupProtection:
                   if uid in members or str(uid) in members]
         if not owner and not grant.get("active") and not cached:
             return True
-        central = await self.console.central_scope(context.bot, uid)
-        managed = set()
-        if not central:
-            for cid in cached:
-                try:
-                    if (await context.bot.get_chat_member(cid, uid)).status in ("administrator", "creator"):
-                        managed.add(cid)
-                except Exception:
-                    pass
-            if not managed:
-                return True
         if uid in self.h["sessions"]:
             return False
         if self.h["_release_locked"]():
             return True
         sample = content(message)
         source = self.resolve_forward(message, sample)
-        if source and source["chat_id"] not in central | managed:
+        central = await self.console.central_scope(context.bot, uid)
+        if source and source["chat_id"] not in central:
+            try:
+                member = await asyncio.wait_for(context.bot.get_chat_member(source["chat_id"], uid), timeout=4)
+                if member.status not in ("administrator", "creator"):
+                    return True
+            except Exception:
+                return True
+        elif not source and not (owner or central or cached):
             return True
         knowledge = self.knowledge()
         state = self.state() or {}
@@ -8834,41 +8843,35 @@ class GroupProtection:
                                 verdict = Verdict(overlay[0], overlay[2])
                 except Exception as exc:
                     self.trace("forward_media", 0, result="failed", error=type(exc).__name__)
-        label = {"confirmed": "مخالفة مؤكدة", "suspect": "تحتاج مراجعة", "safe": "لم تثبت مخالفة"}.get(verdict.level, "غير محسوم")
-        header = "🛡️ OK | مركز الرصد والحماية\n"
+        header = "🛡️ OK | مركز الرصد والحماية"
         if not source:
-            await message.reply_text(header + "نتيجة التحليل: " + label + media_note + "\nتعذر إثبات المصدر؛ لم ينفذ حذف أو تقييد أو تعلم.")
+            await message.reply_text(header + "\n\n🟠 تعذر إثبات مصدر البلاغ؛ لم يُنفذ حذف أو تقييد.\n👤 المبلغ: " + str(update.effective_user.full_name) + "\n📅 " + self.saudi_time(time.time()))
             return True
         cid, mid = source["chat_id"], source["message_id"]
-        if self.mode(cid) == "OFF":
+        if self.mode(cid) == "OFF" or verdict.level == "safe":
             return True
         incident = self.incident(cid, source["user_id"], mid, sample, kind="manual", source=source)
-        async with self.decision_locks.setdefault(incident["id"], asyncio.Lock()):
-            if incident.get("decision"):
-                await message.reply_text(header + self.outcome(incident, False))
-                return True
-            incident.update(review_level=verdict.level if verdict.level != "safe" else "suspect", review_reason=verdict.reason or "manual report", moderator_review=True)
+        lock = self.decision_locks.setdefault(incident["id"], asyncio.Lock())
+        if lock.locked() or incident.get("decision") or incident.get("forward_reported_at"):
+            return True
+        incident.update(forward_reported_at=time.time(), forward_reporter_id=uid,
+                        forward_reporter_name=str(update.effective_user.full_name),
+                        review_level=verdict.level, review_reason=verdict.reason or "manual report")
+        if not await self.persist(context.bot, wait_remote=False):
+            incident.pop("forward_reported_at", None)
+            return True
+        if verdict.level == "confirmed" and self.mode(cid) == "ENFORCE" and self.current_proof(cid, mid, sample, self.generation) and not self._r2_exempt(source.get("user_id")):
+            incident["automatic_forward"] = True
+            await self.decide(context.bot, incident, "violation", 0, verdict=verdict)
+        if not self.review_complete(incident):
             self.event(cid, source["user_id"], mid, Verdict("suspect", incident["review_reason"]), "review_only", notify=True, persist=False)
-            if not await self.persist(context.bot, wait_remote=False):
-                await message.reply_text(header + "تعذر حفظ البلاغ؛ لم ينفذ حذف أو تقييد.")
-                return True
-            removed = incident.setdefault("results", {}).get("delete") is True
-            if verdict.level == "confirmed" and not removed and source.get("user_id") and not self.h["_is_bot_owner"](source["user_id"]):
-                try:
-                    target = await context.bot.get_chat_member(cid, source["user_id"])
-                    if target.status in ("member", "restricted") and self.current_proof(cid, mid, sample, self.generation):
-                        incident["pending_operation"] = "delete"
-                        if await self.persist(context.bot, wait_remote=False):
-                            async def guard():
-                                return self.current_proof(cid, mid, sample, self.generation)
-                            removed = await self.api(context.bot.delete_message, guard, chat_id=cid, message_id=mid)
-                            incident["results"]["delete"] = removed
-                            incident.pop("pending_operation", None)
-                            await self.persist(context.bot, wait_remote=False)
-                except Exception as exc:
-                    self.trace("forward_delete", cid, mid, result="unconfirmed", error=type(exc).__name__)
+            await self.persist(context.bot, wait_remote=False)
             self.arm_notice(cid)
-        await message.reply_text(header + "📨 تم استلام البلاغ\nعزيزي " + str(update.effective_user.full_name) + "، نشكر حرصك على سلامة المحتوى.\nنتيجة التحليل: " + label + media_note + "\nالمحتوى: " + ("تمت إزالته" if removed else "لم يتأكد الحذف") + "\nالبلاغ: أحيل للمراجعة الأمنية\nالإجراء بحق الحساب: بانتظار الاعتماد")
+        results = incident.get("results", {})
+        name = html.escape(str(incident.get("sender_name") or "غير متاح"))
+        if source.get("user_id"):
+            name = f'<a href="tg://user?id={int(source["user_id"])}">{name}</a>'
+        await message.reply_text("<b>" + header + "</b>\n━━━━━━━━━━━━\n<b>" + ("🟢 تمت المعالجة" if self.review_complete(incident) else "🟠 أحيل للمراجعة الأمنية") + "</b>\n👤 المبلغ: " + f'<a href="tg://user?id={uid}">' + html.escape(str(update.effective_user.full_name)) + "</a>\n👥 الحساب: " + name + "\n📍 المجموعة: " + html.escape(self.group_title(cid)) + "\n🔎 نوع الرصد: بلاغ إشرافي محول\nالمحتوى: " + ("الأصل غير موجود" if incident.get("delete_confirmed_absent") else "تم الحذف" if results.get("delete") is True else "لم يتأكد الحذف") + "\nالحساب: " + ("تم التقييد" if results.get("restrict") is True else "لم يتأكد التقييد") + "\n📅 " + self.saudi_time(time.time()), parse_mode="HTML")
         return True
 
     async def training_targets(self, message, bot, uid, pending, page=0):

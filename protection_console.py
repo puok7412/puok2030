@@ -276,7 +276,7 @@ class ProtectionConsole:
         if central_scope:
             names = self.h.get("known_chats_admins", {})
             data["delegate_name"] = next((str(v.get(uid) or v.get(str(uid))) for v in names.values() if v.get(uid) or v.get(str(uid))), "حساب الإدارة")[:45]
-            data["delegate_role"] = self.h.get("_owner_display_role", lambda _: "الإدارة العليا")(uid) if self.h["_is_bot_owner"](uid) else "مشرف الحماية المركزي"
+            data["delegate_role"] = self.h.get("_owner_display_role", lambda _: "الإدارة العليا")(uid) if self.h["_is_bot_owner"](uid) else "مفوض الرصد والحماية"
         cutoff = time.time() - 86400
         recent = {}
         for row in self.p.records.summaries():
@@ -311,17 +311,17 @@ class ProtectionConsole:
                     [("التقرير الأمني اليومي", "protect:live:report")]]
             if self.h["_is_bot_owner"](uid):
                 rows.append([("إدارة المفوضين والصلاحيات", "protect:live:delegates")])
+            else:
+                rows = [[("مراجعة واعتماد المخالفات", "protect:cases:p:0:0")], [("التقرير الأمني PDF", "protect:live:report")]]
         elif not data.get("public") and await self.allowed(bot, uid, "details"):
             rows = [[("المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
         if self.h.get("_support_allowed", lambda _: False)(uid):
             rows.append([("📨 إدارة طلبات الدعم التقني والاعتراض", "oks:staff")])
-        if not data.get("public") and not self.always_visible(uid):
-            rows.append([("إيقاف لوحتي", "protect:live:hide")])
         # A persisted nonce identifies this bot's panel after an uncertain send.
         # The existing live:open callback still checks the viewer's permissions.
         record = self.panels().setdefault(str(uid), {})
         token = record.setdefault("panel_key", secrets.token_hex(12))
-        if not data.get("public"):
+        if not data.get("public") and self.h["_is_bot_owner"](uid):
             rows.append([("🎨 خيارات اللوحة", "protect:live:theme")])
         rows.append([("تحديث بيانات الحماية", f"protect:live:open:{token}")])
         if not data.get("public"):

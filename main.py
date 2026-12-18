@@ -7978,15 +7978,15 @@ def _owner_display_role(uid):
     technical = os.getenv("OK_TECHNICAL_DIRECTOR_ID", "").strip()
     if director != technical:
         if str(uid) == director:
-            return "مدير الإدارة"
+            return "الإدارة العليا"
         if str(uid) == technical:
-            return "المدير التقني"
+            return "المدير التنفيذي"
     directors = [i for i, (_, username) in _OWNER_IDENTITIES.items() if username.casefold() == "abu_thamer_altayeb"]
     technicians = [i for i, (name, _) in _OWNER_IDENTITIES.items() if re.sub(r"\s+", "", name).casefold() == "eng.bader"]
     if len(directors) == 1 and uid == directors[0] and uid not in technicians:
-        return "مدير الإدارة"
+        return "الإدارة العليا"
     if len(technicians) == 1 and uid == technicians[0] and uid not in directors:
-        return "المدير التقني"
+        return "المدير التنفيذي"
     return "الإدارة العليا"
 
 
