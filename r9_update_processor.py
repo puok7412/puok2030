@@ -36,6 +36,8 @@ class ChatSerialUpdateProcessor(SimpleUpdateProcessor):
         return ("user", int(uid)) if uid is not None else ("global", 0)
 
     def admit(self, update, received_at):
+        if id(update) in self._admitted:
+            return True
         if len(self._admitted) >= self.capacity:
             return False
         self._admitted[id(update)] = received_at
@@ -116,8 +118,9 @@ class ChatSerialUpdateProcessor(SimpleUpdateProcessor):
             update, coroutine, received, ack, claim = self._chats[key].popleft()
             started = time.perf_counter()
             try:
-                if ack:
-                    await ack
+                if ack and not ack.done():
+                    ack.cancel()
+                    await asyncio.gather(ack, return_exceptions=True)
                 await coroutine
             except asyncio.CancelledError:
                 coroutine.close()
@@ -157,3 +160,6 @@ class ChatSerialUpdateProcessor(SimpleUpdateProcessor):
             worker.cancel()
         await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
+        self._acked.clear()
+        self._claims.clear()
+        self._recent_claims.clear()
