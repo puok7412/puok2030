@@ -793,6 +793,9 @@ def daily_protection_pdf(data):
         spare,scale=page.insert_htmlbox(pymupdf.Rect(*box),
              f'<div dir="rtl" style="text-align:{align};font-family:sans-serif;font-size:{size}px;color:#{color};line-height:1.3">{text}</div>', scale_low=0.7)
         if spare < 0:
+            spare, scale = page.insert_htmlbox(pymupdf.Rect(*box),
+                f'<div dir="rtl" style="text-align:{align};font-family:sans-serif;font-size:{size}px;color:#{color};line-height:1.15">{text}</div>', scale_low=0.45)
+        if spare < 0:
             raise ValueError("daily PDF content overflow")
     def new(title, height=842):
         nonlocal logo_xref
@@ -907,6 +910,10 @@ def daily_protection_pdf(data):
                 spare,scale=page.insert_htmlbox(
                     pymupdf.Rect(28,y,567,y+height),markup,scale_low=0.7
                 )
+                if spare<0:
+                    spare, scale = page.insert_htmlbox(
+                        pymupdf.Rect(28,y,567,y+height),markup,scale_low=0.45
+                    )
                 if spare<0:
                     raise ValueError(f"daily PDF table row overflow: {spare:.2f}px at scale {scale:.3f}")
                 y+=height
@@ -1088,7 +1095,10 @@ class DailyProtectionReports:
                 async with console.report_lock:
                     payload = await console.report_payload(bot, uid, scope, day=day, kind="daily")
                     result = await render(payload)
-                raw = result["pdfs"][0]
+                pdfs = result.get("pdfs", [])
+                if len(pdfs) != 1 or not isinstance(pdfs[0], bytes) or not pdfs[0].startswith(b"%PDF-") or result.get("pages", 0) < 1:
+                    raise ValueError("invalid daily report response")
+                raw = pdfs[0]
                 self.h["logger"].info("daily_protection_report stage=pdf recipient=%s groups=%s bytes=%s pages=%s data_ms=%.1f pdf_ms=%.1f duration_ms=%.1f",
                     uid, len(scope), len(raw), result["pages"], result["data_ms"], result["pdf_ms"], (time.perf_counter()-pdf_started)*1000)
             except Exception as exc:
@@ -1111,7 +1121,7 @@ class DailyProtectionReports:
                   [("🔕 إيقاف تقاريري اليومية","protect:daily_mute")]]
             try:
                 sent=await asyncio.wait_for(bot.send_document(chat_id=uid,document=stream,filename=stream.name,
-                   caption=OK_IDENTITY + f"\nتقرير الحماية ليوم {date}\nبتوقيت السعودية | خاص بالإدارة",
+                   caption=OK_IDENTITY + f"\nتقرير الحماية ليوم {date}\nبتوقيت السعودية | سري — ليس للنشر",
                   reply_markup=self.protection.markup(rows), protect_content=True), timeout=45)
                 delivery[str(uid)]={"state":"sent","at":time.time(),"message_id":sent.message_id}
                 self.h["logger"].info("daily_protection_delivery_confirmed recipient=%s date=%s", uid, date)
