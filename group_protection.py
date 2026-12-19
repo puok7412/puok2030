@@ -1424,14 +1424,25 @@ class GroupProtection:
     def mode(self, cid):
         state = self.state()
         if (state is None or not state["enabled"] or state.get("emergency_stop") is True
-                or self.h["_release_locked"]()
-                or str(cid) in set(state.get("central_excluded", ()))
+                or self.h["_release_locked"]()):
+            self.armed.clear()
+            self.permission_verified_at.clear()
+            self.permission_retry.clear()
+            return "OFF"
+        if (str(cid) in set(state.get("central_excluded", ()))
                 or str(cid) in set(state.get("cross_group_excluded", ()))):
+            self.armed.discard(cid)
+            self.permission_verified_at.pop(cid, None)
+            self.permission_retry.pop(cid, None)
             return "OFF"
         group = state["groups"].get(str(cid))
         mode = group.get("mode", "OFF") if isinstance(group, dict) else "OFF"
         if mode not in ("MONITOR", "ENFORCE"):
-            return "OFF"
+            mode = "OFF"
+        if mode != "ENFORCE":
+            self.armed.discard(cid)
+            self.permission_verified_at.pop(cid, None)
+            self.permission_retry.pop(cid, None)
         if mode == "ENFORCE":
             verified = self.permission_verified_at.get(cid)
             if verified is None or time.monotonic() - verified >= PROTECTION_PERMISSION_TTL:
@@ -1579,15 +1590,12 @@ class GroupProtection:
         state = self.state() or {}
         if (not state.get("enabled") or state.get("emergency_stop")
                 or self.h["_release_locked"]()):
+            self.armed.clear()
+            self.permission_verified_at.clear()
+            self.permission_retry.clear()
             return set()
-        excluded = set(map(str, state.get("central_excluded", ())))
-        excluded.update(map(str, state.get("cross_group_excluded", ())))
-        return {
-            cid for cid in self.armed
-            if str(cid) not in excluded
-            and state.get("groups", {}).get(str(cid), {}).get("mode") == "ENFORCE"
-            and time.monotonic() - self.permission_verified_at.get(cid, float("-inf")) < PROTECTION_PERMISSION_TTL
-        }
+        return {cid for cid in tuple(self.armed)
+                if self.mode(cid) == "ENFORCE"}
 
     def mode_label(self, cid):
         return MODE_LABELS[self.mode(cid)]
@@ -7405,7 +7413,7 @@ class GroupProtection:
                 await query.message.reply_text("تعذر فتح قائمة المخالفات. تم تسجيل الخطأ.")
             return
         if data[1] in ("daily_open", "daily_mute"):
-            if not await self.h["daily_reports"].eligible(context.bot, uid) or not await self.h["_can_use_admin_panel"](context.bot, uid):
+            if not await self.h["daily_reports"].eligible(context.bot, uid):
                 await answer("غير مصرح لك", show_alert=True)
                 return
             await answer()

@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -98,10 +98,37 @@ class ProtectionChecks(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(-1, self.p.armed)
         self.assertEqual(self.p.mode(-1), "MONITOR")
 
+    async def test_non_network_failure_never_retains_permission(self):
+        await self.p.restore_configured_protection(self.bot)
+        self.bot.fail[-1] = ValueError("inaccessible")
+        clock.value += 120
+        await self.p.restore_configured_protection(self.bot)
+        self.assertNotIn(-1, self.p.active_group_ids())
+
+    async def test_overlapping_restore_and_stop_during_check(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = self.bot.get_chat
+        async def delayed(cid):
+            entered.set()
+            await release.wait()
+            return await original(cid)
+        self.bot.get_chat = delayed
+        first = asyncio.create_task(self.p.restore_configured_protection(self.bot))
+        await entered.wait()
+        await self.p.restore_configured_protection(self.bot)
+        self.state["emergency_stop"] = True
+        self.p.generation += 1
+        release.set()
+        await first
+        self.assertFalse(self.p.armed)
+
     async def test_stop_exclusion_and_lock(self):
         await self.p.restore_configured_protection(self.bot)
         self.state["central_excluded"] = ["-1"]
         self.assertEqual(self.p.mode(-1), "OFF")
+        self.state["central_excluded"] = []
+        self.assertEqual(self.p.mode(-1), "MONITOR")
         self.state["emergency_stop"] = True
         self.assertFalse(self.p.active_group_ids())
         await self.p.restore_configured_protection(self.bot)
@@ -165,6 +192,28 @@ class QueueChecks(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*tasks)
         self.assertEqual(order[2:], ["a2", "a3", "a4", "a5", "a6"])
         self.assertFalse(processor._chat_locks)
+
+
+class DailyButtonChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_delegate_may_mute_only_with_current_eligibility(self):
+        callback_class = extracted_class("group_protection.py", "GroupProtection", {"_callback_once"}, {})
+        instance = callback_class()
+        eligible = AsyncMock(return_value=True)
+        instance.h = {"_release_locked": lambda: False,
+                      "daily_reports": types.SimpleNamespace(eligible=eligible)}
+        instance.console = types.SimpleNamespace(panels=lambda: {})
+        instance.daily_toggle = AsyncMock(return_value=True)
+        message = types.SimpleNamespace(chat_id=12, reply_text=AsyncMock())
+        query = types.SimpleNamespace(from_user=types.SimpleNamespace(id=12),
+                                      data="protect:daily_mute", message=message)
+        update = types.SimpleNamespace(callback_query=query)
+        context = types.SimpleNamespace(bot=object())
+        await instance._callback_once(update, context)
+        instance.daily_toggle.assert_awaited_once_with(context.bot, 12, "personal_off")
+        instance.daily_toggle.reset_mock()
+        eligible.return_value = False
+        await instance._callback_once(update, context)
+        instance.daily_toggle.assert_not_awaited()
 
 
 class IdentityChecks(unittest.TestCase):
