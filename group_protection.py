@@ -4133,6 +4133,23 @@ class GroupProtection:
             context.application.create_task(cleanup())
             return
 
+        # The authorized command itself is disposable, unlike its evidence target.
+        # Remove it before archival, learning or restriction preparation.
+        command_started = time.perf_counter()
+        command_removed = False
+        try:
+            command_removed = await context.bot.delete_message(
+                chat_id=chat.id, message_id=message.message_id
+            ) is True
+        except Exception as exc:
+            command_removed = (exc.__class__.__name__ == "BadRequest"
+                               and "message to delete not found" in str(exc).lower())
+            if not command_removed:
+                self.trace("x_command_cleanup", chat.id, result="not_confirmed",
+                           reason=api_diagnostic(exc))
+        self.trace("x_command_cleanup", chat.id, result="confirmed" if command_removed else "not_confirmed",
+                   duration_ms=round((time.perf_counter()-command_started)*1000, 1))
+
         async def private_result(text):
             try:
                 await context.bot.send_message(chat_id=actor.id, text=(
@@ -4240,7 +4257,7 @@ class GroupProtection:
                     done["restrict"] = None
                     incident["status"] = "action_incomplete"
             if all(done.get(key) is True for key in required):
-                if message.message_id not in set(
+                if not command_removed and message.message_id not in set(
                     incident.get("command_deleted_ids", [])
                 ):
                     try:
@@ -4273,6 +4290,10 @@ class GroupProtection:
         if active_lock and active_lock.locked():
             await report_failure("المعالجة جارية لهذا البلاغ؛ لم يبدأ إجراء مكرر.")
             return
+        if command_removed:
+            deleted_ids = set(incident.get("command_deleted_ids", []))
+            deleted_ids.add(message.message_id)
+            incident["command_deleted_ids"] = sorted(deleted_ids)
         try:
             fresh = await self.decide(
                 context.bot,
@@ -5886,11 +5907,17 @@ class GroupProtection:
 
             # Automatic confirmed messages: journal deletion before fetching
             # restriction defaults. Keep the existing guard and uncertainty rules.
-            if (not incident.get("actor_id") and not incident.get("execution_actor_id")
-                    and verdict.level == "confirmed" and member is not None
-                    and member.status in ("member", "restricted")
-                    and not incident.get("command_message_id")
-                    and not incident.get("command_message_ids")
+            explicit_manual_delete = (moderator_review and incident.get("explicit_x") is True
+                                      and incident.get("decision") == "violation"
+                                      and incident.get("decision_saved") is True
+                                      and incident.get("manual_authorized") is True)
+            automatic_early_delete = (not incident.get("actor_id") and not incident.get("execution_actor_id")
+                                      and verdict.level == "confirmed" and member is not None
+                                      and member.status in ("member", "restricted")
+                                      and not incident.get("command_message_id")
+                                      and not incident.get("command_message_ids"))
+            if ((automatic_early_delete or explicit_manual_delete)
+                    and incident.get("bot_can_delete_messages") is not False
                     and results.get("delete") is not True and not uncertain.get("delete")):
                 incident["pending_operation"] = "delete"
                 if not await self.persist(bot, wait_remote=False):
