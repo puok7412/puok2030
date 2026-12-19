@@ -945,6 +945,7 @@ def apply_persist_snapshot(data: Dict[str, Any], *, verify_metadata=False) -> No
             if isinstance(old_protection, dict):
                 old_protection["enabled"] = False
     _ADMIN_PANEL_SESSIONS.clear()
+    _ACTIVE_ADMIN_UI.clear()
     _ADMIN_ACCESS_PENDING.clear()
     for bucket, value in staged.items():
         if bucket != "global_settings":
@@ -964,6 +965,7 @@ def apply_persist_snapshot(data: Dict[str, Any], *, verify_metadata=False) -> No
                 "Legacy backup lacks state buckets: %s; existing/default values retained",
                 ", ".join(missing),
             )
+    panel_state.clear()
     _STATE_WRITES_ALLOWED = True
 
 
@@ -6401,7 +6403,8 @@ async def _permissions_search_input(update, context):
         return False
     if update.effective_chat.type != ChatType.PRIVATE:
         return False
-    if not await _can_use_admin_panel(context.bot, update.effective_user.id):
+    if (not await _can_use_admin_panel(context.bot, update.effective_user.id)
+            or update.effective_user.id not in _ACTIVE_ADMIN_UI):
         context.user_data.pop("permission_search_pending", None)
         await update.effective_message.reply_text("🔒 البحث الإداري متاح للملاك فقط.")
         return True
@@ -6567,7 +6570,9 @@ async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as _r9_exc:
             log_suppressed_exception('main.py.cmd_panel:6553', _r9_exc)
         return
-    await _refresh_owner_identities(context.bot)
+    _ADMIN_ACCESS_PENDING.discard(update.effective_user.id)
+    context.user_data.pop("permission_search_pending", None)
+    context.user_data.pop("publishing_feature_search", None)
     panel_state[chat.id] = PANEL_MAIN
     try:
         old = _ACTIVE_ADMIN_UI.get(update.effective_user.id)
@@ -6662,6 +6667,9 @@ def _admin_navigation_markup(route, markup, uid):
     if not route.startswith(("panel:", "protect:", "report:", "perm:")) or route in ("panel:back", "panel:exit"):
         return markup
     parent = _admin_navigation_parent(route)
+    security_route = route.startswith("protect:") or (route.startswith("report:") and not _is_bot_owner(uid))
+    if security_route and parent and parent.startswith(("panel:", "perm:")):
+        parent = "protect:home"
     rows, seen_navigation = [], set()
     for row in markup.inline_keyboard:
         buttons = []
@@ -6670,7 +6678,7 @@ def _admin_navigation_markup(route, markup, uid):
                     and button.callback_data == "panel:back"
                     and any(word in button.text for word in ("رجوع", "عودة"))):
                 button = InlineKeyboardButton(button.text, callback_data=parent)
-            if not _is_bot_owner(uid) and (button.callback_data or "").startswith(("panel:", "perm:")):
+            if (security_route or not _is_bot_owner(uid)) and (button.callback_data or "").startswith(("panel:", "perm:")):
                 continue
             navigation = any(word in button.text for word in ("رجوع", "عودة", "الرئيسية"))
             if navigation and button.callback_data in seen_navigation:
@@ -6689,7 +6697,7 @@ def _admin_navigation_markup(route, markup, uid):
         rows.append([InlineKeyboardButton("◀️ رجوع", callback_data=parent)])
     # The main admin panel is access-controlled; group moderators must never
     # receive a misleading navigation shortcut to a panel they cannot enter.
-    if uid is not None and _is_bot_owner(uid) and not has_home and "panel:back" not in destinations and route != "panel:back":
+    if not security_route and uid is not None and _is_bot_owner(uid) and not has_home and "panel:back" not in destinations and route != "panel:back":
         rows.append([InlineKeyboardButton("🏠 الرئيسية", callback_data="panel:back")])
     close_route = "protect:close_ui" if route.startswith("protect:") or (route.startswith("report:") and not _is_bot_owner(uid)) else "panel:exit"
     if not any(b.callback_data == close_route for row in rows for b in row):
@@ -6700,9 +6708,12 @@ def _admin_navigation_markup(route, markup, uid):
 async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None):
     """Send navigation to the end of the private chat."""
     uid = getattr(getattr(query, "from_user", None), "id", None)
+    route = str(getattr(query, "data", "") or "")
+    if route.startswith(("panel:", "perm:")) and (not _is_bot_owner(uid) or query.message.chat_id != uid):
+        return False
     current = (query.message.chat_id, query.message.message_id)
     active = _ACTIVE_ADMIN_UI.get(uid) if uid is not None else None
-    if active and active != current:
+    if not route.startswith(("protect:", "report:")) and active and active != current:
         try:
             await query.edit_message_reply_markup(reply_markup=None)
         except Exception as _r9_exc:
@@ -6729,7 +6740,7 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
     except Exception as exc:
         logger.warning("admin_panel_send_failed error=%s", type(exc).__name__)
         return False
-    if uid is not None:
+    if uid is not None and sent.chat_id == uid:
         _ACTIVE_ADMIN_UI[uid] = (sent.chat_id, sent.message_id)
     try:
         await query.edit_message_reply_markup(reply_markup=None)
@@ -6745,7 +6756,7 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         await query.answer(_ADMIN_DENIED, show_alert=True)
         return
     active = _ACTIVE_ADMIN_UI.get(query.from_user.id)
-    if active and active != (query.message.chat_id, query.message.message_id):
+    if active != (query.message.chat_id, query.message.message_id):
         try:
             await query.answer("هذه الواجهة قديمة؛ استخدم أحدث قائمة.", show_alert=True)
             await query.edit_message_reply_markup(reply_markup=None)
@@ -7910,6 +7921,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
     if data == "panel:exit":
         _ADMIN_PANEL_SESSIONS.pop(user_id, None)
         _ACTIVE_ADMIN_UI.pop(user_id, None)
+        context.user_data.pop("permission_search_pending", None)
+        context.user_data.pop("publishing_feature_search", None)
         _ADMIN_ACCESS_PENDING.discard(user_id)
         try:
             panel_state.pop(user_id, None)
@@ -8043,6 +8056,8 @@ async def _can_use_admin_panel(bot, uid):
     if _is_bot_owner(uid):
         return True
     _ADMIN_PANEL_SESSIONS.pop(uid, None)
+    _ADMIN_ACCESS_PENDING.discard(uid)
+    panel_state.pop(uid, None)
     return False
 
 
@@ -8090,7 +8105,7 @@ async def _admin_access_input(update, context):
         or update.effective_chat.type != ChatType.PRIVATE
     ):
         return False
-    if not _is_bot_owner(uid):
+    if not _is_bot_owner(uid) or uid not in _ACTIVE_ADMIN_UI:
         _ADMIN_ACCESS_PENDING.discard(uid)
         return True
     # A publishing session always owns its own input.
@@ -8176,7 +8191,8 @@ async def _handle_admin_access(query, context, data):
         updated[str(target)]["revoked_at"] = time.time()
         # Invalidate old callbacks/input immediately, before checkpoint waits.
         _ADMIN_PANEL_SESSIONS.pop(target, None)
-        await protection.console.remove_panel(context.bot, target, workspace=True)
+        _ACTIVE_ADMIN_UI.pop(target, None)
+        _ADMIN_ACCESS_PENDING.discard(target)
         panel_state.pop(target, None)
         if not await _commit_admin_change(
             context,
@@ -8379,7 +8395,7 @@ async def _confirm_remote_state(bot):
     tracker = _backup_tracking()
     if (
         int(tracker.get("attempts", 0)) > len(_BACKUP_RETRY_DELAYS)
-        or tracker.get("retry_at", 0) > time.time()
+        or (tracker.get("retry_at") or 0) > time.time()
     ):
         return False
     ok = await backup_to_tg(bot, reason="automatic")
@@ -8987,7 +9003,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                     "Backup reference did not advance; dirty state and pending upload retained"
                 )
                 await save_state_async()
-                if reason != "automatic" and _STARTED:
+                if reason not in ("automatic", "protection") and _STARTED:
                     await _schedule_backup_failure(application)
                 return False
             tracker = _backup_tracking()
@@ -9018,7 +9034,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 tracker.update(previous)
                 _LAST_BACKUP_RESULT["ok"] = False
                 _LAST_BACKUP_RESULT.update(reason="final_commit_failed", stage="persist_confirmation")
-                if reason != "automatic" and _STARTED:
+                if reason not in ("automatic", "protection") and _STARTED:
                     await _schedule_backup_failure(application)
                 return False
             _LAST_BACKUP_RESULT["dirty_after"] = _backup_tracking()["dirty"]
@@ -9034,7 +9050,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                     protection.checkpoint_ack(bot, sent["lineage"], sent["revision"])
                 except Exception as exc:
                     logger.warning(
-                        "???? ????? ???? ??? ??????? (%s)",
+                        "تعذر تأكيد نقطة حفظ الحماية (%s)",
                         type(exc).__name__,
                     )
             if _STARTED:
@@ -9049,11 +9065,11 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             _LAST_BACKUP_RESULT["ok"] = False
             _LAST_BACKUP_RESULT.update(reason="backup_exception", stage=stage, error_type=type(exc).__name__)
             logger.warning("backup_failure_stage stage=%s error=%s", stage, type(exc).__name__)
-            if reason != "automatic" and _STARTED:
+            if reason not in ("automatic", "protection") and _STARTED:
                 try:
                     await _schedule_backup_failure(application)
                 except Exception:
-                    logger.error("???? ????? ????? ?????? ????? ?????????")
+                    logger.error("تعذر جدولة إعادة محاولة النسخ الاحتياطي")
             return False
 
 
