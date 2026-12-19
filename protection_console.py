@@ -17,6 +17,7 @@ import math
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from r9_security_log import log_suppressed_exception
+from pdf_guard import run as run_pdf_work
 
 CAPABILITIES = {
     "live": "مشاهدة لوحة الرصد والحماية | OK",
@@ -258,7 +259,8 @@ class ProtectionConsole:
         return True
 
     def groups(self):
-        return {int(cid) for cid, chat in self.h["known_chats"].items() if chat.get("type") in ("group", "supergroup")}
+        return {int(cid) for cid, chat in self.h["known_chats"].items()
+                if chat.get("type") in ("group", "supergroup") and not chat.get("migrated_to")}
 
     def network_groups(self):
         # Count groups with protection actually armed and in ENFORCE mode;
@@ -450,7 +452,7 @@ class ProtectionConsole:
         visual["identity"] = "monitoring_protection_ok_v2"
         key = hashlib.sha256(json.dumps(visual, sort_keys=True).encode()).hexdigest()
         if key not in self.image_cache:
-            self.image_cache[key] = await asyncio.to_thread(render_card, data, central="pending" in data, protection=data.get("protection", ""))
+            self.image_cache[key] = await run_pdf_work(render_card, data, central="pending" in data, protection=data.get("protection", ""))
             while len(self.image_cache) > 4:
                 self.image_cache.popitem(last=False)
         self.image_cache.move_to_end(key)
@@ -860,7 +862,8 @@ class ProtectionConsole:
 
     def install(self, app):
         if app.job_queue and not app.job_queue.get_jobs_by_name("ok_security_console"):
-            app.job_queue.run_repeating(self.tick, interval=30, first=15, name="ok_security_console", job_kwargs={"misfire_grace_time": 15, "coalesce": True})
+            app.job_queue.run_repeating(self.tick, interval=30, first=15, name="ok_security_console",
+                job_kwargs={"misfire_grace_time": 90, "coalesce": True, "max_instances": 2})
 
     async def tick(self, context):
         if self.lock.locked() or self.h["_release_locked"]():
@@ -1106,18 +1109,20 @@ class ProtectionConsole:
             if support:
                 rows.append([("📨 مركز الدعم التقني", "oks:staff")])
             title = delegation_notice_title(security_enabled, support)
-            body = (f"🛡️ OK | {title}\n━━━━━━━━━━━━\nأهلاً بك، {name} 🌷\n\n"
+            name_link = f'<a href="tg://user?id={int(target)}">{html.escape(str(name))}</a>'
+            body = (f"🛡️ OK | {title}\n━━━━━━━━━━━━\nأهلاً بك، {name_link} 🌷\n"
+                    + ("الصفة: المفوض — مسؤول الرصد والحماية\n" if security_enabled else "") + "\n"
                     + ("النطاقات المعتمدة في هذا المركز:\n" + "\n".join(lines) if enabled else "لا توجد صلاحيات رصد أو حماية أو دعم تقني مفعلة في هذا المركز. لم تتغير تفويضات الخدمات الأخرى.")
                     + "\n\nإدارة النشر وحماية المحتوى | OK")
             delivered = False
             try:
-                await bot.send_message(chat_id=target, text=body, reply_markup=self.p.markup(rows) if rows else None)
+                await bot.send_message(chat_id=target, text=body, reply_markup=self.p.markup(rows) if rows else None, parse_mode="HTML")
                 delivered = True
             except Exception as exc:
                 self.h["logger"].warning("delegate_notice_failed type=%s", type(exc).__name__)
             await bot.send_message(chat_id=uid, text=("🛡️ OK | تأكيد تحديث التفويض\n━━━━━━━━━━━━\n"
-                + f"✅ {title}\nالمفوض: {name}\nالحفظ: مؤكد\n"
-                + ("إشعار المفوض: تم الإرسال" if delivered else "إشعار المفوض: تعذر الإرسال؛ اطلب منه فتح البوت.")))
+                + f"✅ {title}\nالمفوض: {name_link}\nالحفظ: مؤكد\n"
+                + ("إشعار المفوض: تم الإرسال" if delivered else "إشعار المفوض: تعذر الإرسال؛ اطلب منه فتح البوت.")), parse_mode="HTML")
             await self.remove_panel(bot, target, workspace=True)
             self.dirty = True
             if action != "revoke":
@@ -1398,9 +1403,16 @@ class ProtectionConsole:
             for actor, name in members.items():
                 if isinstance(name, str): actors[str(actor)] = name[:80]
         name, role = self.report_identity(uid)
+        official = {}
+        for owner in self.h.get("BOT_OWNER_IDS", ()):
+            owner_name = self.h.get("_owner_display_name", lambda _: "")(owner)
+            owner_role = self.h.get("_owner_display_role", lambda _: "")(owner)
+            if owner_name and owner_role:
+                official[str(owner)] = f"{owner_name} — {owner_role}"
         return {"state": state, "scope": list(scope), "central": list(central & scope),
                 "armed": list(self.p.active_group_ids() & scope), "backup_id": self.h.get("TG_BACKUP_CHAT_ID"),
                 "titles": {str(cid): self.p.group_title(cid) for cid in scope}, "actors": actors,
+                "official_names": {key: value for key, value in official.items() if value},
                 "day": day.isoformat() if day else None, "start": start, "end": end,
                 "kind": kind, "preview": preview,
                 "identity": {"report_recipient": name, "report_recipient_role": role,

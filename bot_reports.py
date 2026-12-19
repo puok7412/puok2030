@@ -8,6 +8,7 @@ import time
 
 import poll_options
 from r9_security_log import log_suppressed_exception
+from pdf_guard import run as run_pdf_work
 
 OK_IDENTITY = "OK | مركز إدارة النشر وحماية المحتوى"
 
@@ -311,7 +312,7 @@ class BotReports:
             return
         if action == "pdf":
             async with self.pdf_lock:
-                raw = await asyncio.to_thread(pdf_bytes, preview["lines"])
+                raw = await run_pdf_work(pdf_bytes, preview["lines"])
             file = io.BytesIO(raw)
             file.name = "poll-report.pdf"
             await bot.send_document(
@@ -362,7 +363,7 @@ class BotReports:
             raw = None
             if parts[3] == "pdf":
                 async with self.pdf_lock:
-                    raw = await asyncio.to_thread(pdf_bytes, preview["lines"])
+                    raw = await run_pdf_work(pdf_bytes, preview["lines"])
             succeeded = failed = 0
             async with self.send_lock:
                 for cid in selected:
@@ -417,6 +418,11 @@ def _report_disposition(item):
             and closure.get("verdict") in ("safe", "violation")):
         return closure["verdict"], closure
     return item.get("corrected_decision") or item.get("decision"), None
+
+
+def _report_actor(protection, uid, stored=None):
+    return (getattr(protection, "official_name", lambda _: "")(uid)
+            or stored or protection.actor_name(uid))
 
 
 def _daily_protection_day_data(protection, day, *, state=None, scope=None):
@@ -503,7 +509,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None):
             if type(actor) is int and actor > 0:
                 review_dated |= stamp(record.get("decided_at")) is not None
                 if within(record.get("decided_at")):
-                    reviewers.add((actor, record.get("actor_name") or protection.actor_name(actor)))
+                    reviewers.add((actor, _report_actor(protection, actor, record.get("actor_name"))))
             for change in record.get("corrections", ()):
                 if isinstance(change, dict) and type(change.get("actor_id")) is int and change["actor_id"] > 0:
                     review_signal = True
@@ -517,7 +523,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None):
                 review_signal = True
                 review_dated |= stamp(closure_at) is not None
                 if within(closure_at):
-                    reviewers.add((closure_actor, record_closure.get("actor_name") or protection.actor_name(closure_actor)))
+                    reviewers.add((closure_actor, _report_actor(protection, closure_actor, record_closure.get("actor_name"))))
             review_signal |= bool(actor or record.get("notices") or not record.get("decision")
                                   or "sent" in events.get(iid, {}).get("notice_attempts", {}).values())
         # executed_at records the last attempt, not necessarily completion.
@@ -574,10 +580,12 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None):
         else:
             status = ('محتوى سليم' if decision == "safe" else 'حذف وتقييد مؤكدان' if complete else
                       'إجراء غير مكتمل' if incomplete else 'بانتظار المراجعة' if pending else 'تم الرصد')
+        displayed_actor_id = (closure.get("actor_id") if closure else None) or item.get("execution_actor_id") or item.get("actor_id")
+        displayed_actor_name = (closure.get("actor_name") if closure else None) or item.get("execution_actor_name") or item.get("actor_name")
         row = {"at": at, "cid": cid, "group": protection.group_title(cid), "message_id": mid,
                "user_id": item.get("user_id"), "sender": item.get("sender_name") or "غير متاح",
                "status": status, "decision": decision_label, "category": category,
-               "actor": (closure.get("actor_name") if closure else None) or item.get("execution_actor_name") or item.get("actor_name") or "غير متاح",
+               "actor": _report_actor(protection, displayed_actor_id, displayed_actor_name) if displayed_actor_id else "غير متاح",
                "notice": "إحالة مؤرخة مؤكدة" if notices else "توقيت الإحالة غير متاح",
                "text": (text[:120] + " [نص مختصر]" if len(text) > 120 else text) or "النص الأصلي غير متاح في السجل",
                "reason": decision_explanation(item.get("review_reason") or ""),
@@ -670,16 +678,16 @@ def daily_protection_data(protection, day, *, state=None, scope=None, start=None
         notified = within(sent_at)
         reviewers = set()
         if item.get("actor_id") and item.get("decision") and within(decided):
-            reviewers.add((item["actor_id"], item.get("actor_name") or protection.actor_name(item["actor_id"])))
+            reviewers.add((item["actor_id"], _report_actor(protection, item["actor_id"], item.get("actor_name"))))
         if item.get("execution_actor_id") and within(executed):
-            reviewers.add((item["execution_actor_id"], item.get("execution_actor_name") or protection.actor_name(item["execution_actor_id"])))
+            reviewers.add((item["execution_actor_id"], _report_actor(protection, item["execution_actor_id"], item.get("execution_actor_name"))))
         for correction in item.get("corrections", ()):
             if correction.get("actor_id") and within(correction.get("at")):
                 actor = correction["actor_id"]
                 reviewers.add((actor, protection.actor_name(actor)))
         closure_actor = closure.get("actor_id") if closure else None
         if type(closure_actor) is int and closure_actor > 0 and within(closure.get("at")):
-            reviewers.add((closure_actor, closure.get("actor_name") or protection.actor_name(closure_actor)))
+            reviewers.add((closure_actor, _report_actor(protection, closure_actor, closure.get("actor_name"))))
         reviewed = bool(reviewers)
         deleted = result.get("delete") is True and not item.get("delete_confirmed_absent") and within(action_at.get("delete", executed))
         existing = item.get("existing_restriction") is True or item.get("status") == "deleted_existing_restriction"
@@ -738,9 +746,11 @@ def daily_protection_data(protection, day, *, state=None, scope=None, start=None
                       'حذف وقيد مؤكدان' if paired else 'حذف مؤكد' if deleted else
                       'إجراء غير مكتمل' if incomplete else 'قرار مشرف' if reviewed else
                       'بانتظار المراجعة' if pending else 'تم الرصد')
+        displayed_actor_id = (closure.get("actor_id") if closure else None) or item.get("execution_actor_id") or item.get("actor_id")
+        displayed_actor_name = (closure.get("actor_name") if closure else None) or item.get("execution_actor_name") or item.get("actor_name")
         details.append({"at": at, "cid": cid, "group": protection.group_title(cid),
                         "message_id": mid, "user_id": uid, "sender": item.get("sender_name") or source.get("sender_name") or "غير متاح",
-                        "status": status, "category":category, "actor": (closure.get("actor_name") if closure else None) or item.get("execution_actor_name") or item.get("actor_name") or (protection.actor_name(item["actor_id"]) if item.get("actor_id") else "النظام" if item.get("decision") else "لم يراجع"),
+                        "status": status, "category":category, "actor": _report_actor(protection, displayed_actor_id, displayed_actor_name) if displayed_actor_id else "النظام" if item.get("decision") else "لم يراجع",
                         "notice": "مؤكد" if notified else "غير مؤكد خلال اليوم",
                         "text": text if text else "النص الأصلي غير متاح في السجل",
                         "reason": decision_explanation(item.get("review_reason") or item.get("free_ai_review", {}).get("reason")),
@@ -996,10 +1006,11 @@ class DailyProtectionReports:
             await self.h["save_state_async"]()
         jq = app.job_queue
         if not jq.get_jobs_by_name("ok_protection_daily_midnight"):
-            jq.run_daily(self.run, time=clock_time(0,0,tzinfo=RIYADH), name="ok_protection_daily_midnight")
+            jq.run_daily(self.run, time=clock_time(0,0,tzinfo=RIYADH), name="ok_protection_daily_midnight",
+                         job_kwargs={"coalesce": True, "max_instances": 2, "misfire_grace_time": 300})
         if not jq.get_jobs_by_name("ok_protection_daily_catchup"):
             jq.run_repeating(self.run, interval=300, first=10, name="ok_protection_daily_catchup",
-                             job_kwargs={"coalesce": True, "max_instances": 1, "misfire_grace_time": 120})
+                             job_kwargs={"coalesce": True, "max_instances": 2, "misfire_grace_time": 300})
 
     async def eligible(self, bot, uid):
         if self.h["_is_bot_owner"](uid):

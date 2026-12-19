@@ -125,7 +125,9 @@ def _worker():
         def group_title(self, cid):
             return payload.get("titles", {}).get(str(cid), "المجموعة المعنية")
         def actor_name(self, uid):
-            return payload.get("actors", {}).get(str(uid), "المشرف المخول")
+            return payload.get("official_names", {}).get(str(uid)) or payload.get("actors", {}).get(str(uid), "المشرف المخول")
+        def official_name(self, uid):
+            return payload.get("official_names", {}).get(str(uid), "")
         def incident_sample(self, incident):
             return incident.get("sample") or state.get("models", {}).get(incident.get("sample_ref"))
         @staticmethod

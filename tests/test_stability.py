@@ -154,6 +154,7 @@ class ProtectionChecks(unittest.IsolatedAsyncioTestCase):
 class FakeBase:
     def __init__(self, limit):
         self.sem = asyncio.Semaphore(limit)
+        self.max_concurrent_updates = limit
     async def process_update(self, update, coroutine):
         async with self.sem:
             await self.do_process_update(update, coroutine)
@@ -170,6 +171,7 @@ class QueueChecks(unittest.IsolatedAsyncioTestCase):
             namespace = {"__name__": "test_processor"}
             exec(compile((ROOT / "r9_update_processor.py").read_text(encoding="utf-8"), "r9_update_processor.py", "exec"), namespace)
         processor = namespace["ChatSerialUpdateProcessor"](2)
+        await processor.initialize()
         gate = asyncio.Event()
         second_chat_started = asyncio.Event()
         order = []
@@ -190,8 +192,10 @@ class QueueChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order, ["a1", "b"])
         gate.set()
         await asyncio.gather(*tasks)
+        await processor.drain()
+        await processor.shutdown()
         self.assertEqual(order[2:], ["a2", "a3", "a4", "a5", "a6"])
-        self.assertFalse(processor._chat_locks)
+        self.assertFalse(processor._chats)
 
 
 class DailyButtonChecks(unittest.IsolatedAsyncioTestCase):

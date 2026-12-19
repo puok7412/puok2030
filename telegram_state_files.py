@@ -144,7 +144,7 @@ def document(domain, state, meta, previous=None, previous_state=None, full=False
     return result
 
 
-async def read_domain(reference, domain, lineage, download, *, seen=None, cache=None):
+async def read_domain(reference, domain, lineage, download, *, seen=None, cache=None, cpu=None):
     seen = set() if seen is None else seen
     cache = {} if cache is None else cache
     fid = reference["file_id"]
@@ -152,12 +152,12 @@ async def read_domain(reference, domain, lineage, download, *, seen=None, cache=
         raise ValueError("Invalid/cyclic checkpoint chain")
     key = (fid, reference["sha256"])
     if key in cache:
-        return copy.deepcopy(cache[key])
+        return await cpu(copy.deepcopy, cache[key]) if cpu is not None else copy.deepcopy(cache[key])
     seen.add(fid)
     raw = await download(fid)
     if len(raw) > MAX_BYTES or hashlib.sha256(raw).hexdigest() != reference["sha256"]:
         raise ValueError("Checkpoint document checksum mismatch")
-    doc = json.loads(raw.decode("utf-8"))
+    doc = await cpu(json.loads, raw) if cpu is not None else json.loads(raw)
     if (
         doc.get("format") != DOMAIN_FORMAT
         or doc.get("domain") != domain
@@ -170,20 +170,23 @@ async def read_domain(reference, domain, lineage, download, *, seen=None, cache=
         state = doc["state"]
     elif doc["kind"] == "delta" and doc["base"]["depth"] + 1 == doc["depth"]:
         state = await read_domain(
-            doc["base"], domain, lineage, download, seen=seen, cache=cache
+            doc["base"], domain, lineage, download, seen=seen, cache=cache, cpu=cpu
         )
-        state = patch(state, doc["put"], doc["delete"])
+        state = await cpu(patch, state, doc["put"], doc["delete"]) if cpu is not None else patch(state, doc["put"], doc["delete"])
     else:
         raise ValueError("Invalid checkpoint document kind/depth")
-    if not isinstance(state, dict) or digest(state) != reference["state_sha256"]:
+    if not isinstance(state, dict):
+        raise ValueError("Reconstructed domain checksum mismatch")
+    actual = await cpu(digest, state) if cpu is not None else digest(state)
+    if actual != reference["state_sha256"]:
         raise ValueError("Reconstructed domain checksum mismatch")
     if len(cache) >= 4:
         cache.clear()
-    cache[key] = copy.deepcopy(state)
+    cache[key] = await cpu(copy.deepcopy, state) if cpu is not None else copy.deepcopy(state)
     return state
 
 
-async def hydrate(data, download, cache=None):
+async def hydrate(data, download, cache=None, *, cpu=None):
     if data.get("format") != FORMAT:
         return data  # Original flat JSON backups remain first-class recovery inputs.
     if set(data["domains"]) != {"publishing", "administration"}:
@@ -191,9 +194,9 @@ async def hydrate(data, download, cache=None):
     domains = {}
     for domain, ref in data["domains"].items():
         domains[domain] = await read_domain(
-            ref, domain, data["_state_meta"]["lineage"], download, cache=cache
+            ref, domain, data["_state_meta"]["lineage"], download, cache=cache, cpu=cpu
         )
-    result = combine(domains, data["_state_meta"])
+    result = await cpu(combine, domains, data["_state_meta"]) if cpu is not None else combine(domains, data["_state_meta"])
     result["_state_meta"].setdefault("backup", {})["domain_heads"] = copy.deepcopy(
         data["domains"]
     )

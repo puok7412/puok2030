@@ -13,6 +13,7 @@ except ModuleNotFoundError:
 class RealPTBChecks(unittest.IsolatedAsyncioTestCase):
     async def test_chat_waiters_do_not_consume_ptb_semaphore(self):
         processor = ChatSerialUpdateProcessor(2)
+        await processor.initialize()
         gate, other = asyncio.Event(), asyncio.Event()
         order = []
         def update(chat):
@@ -34,5 +35,7 @@ class RealPTBChecks(unittest.IsolatedAsyncioTestCase):
         finally:
             gate.set()
             await asyncio.gather(*tasks)
+            await processor.drain()
+            await processor.shutdown()
         self.assertEqual(order[2:], [str(i) for i in range(5)])
-        self.assertFalse(processor._chat_locks)
+        self.assertFalse(processor._chats)

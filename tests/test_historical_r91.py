@@ -9,6 +9,37 @@ from group_protection import GroupProtection, incident_pending
 
 
 class HistoricalApproval(unittest.IsolatedAsyncioTestCase):
+    async def test_two_admins_cannot_start_overlapping_batches(self):
+        p = object.__new__(GroupProtection)
+        p.casebatch_jobs = {}
+        p.pending = {}
+        p.markup = lambda rows: rows
+        entered, allow_ui, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def panel(query, text, **kwargs):
+            if text.startswith("بدأ"):
+                entered.set()
+                await allow_ui.wait()
+            return True
+        launched = []
+        async def runner(*args):
+            launched.append(args[1])
+            await finish.wait()
+        p.run_casebatch = runner
+        p.h = {"_panel_replace": panel, "_background_task": lambda coro, **kw: asyncio.create_task(coro),
+               "logger": logging.getLogger("test")}
+        query = SimpleNamespace(message=SimpleNamespace(chat_id=7))
+        snapshot = {"items": [("x", "p", False)]}
+        first = asyncio.create_task(p.launch_casebatch(query, None, 7, ("a", 7), snapshot, 0, "p"))
+        await entered.wait()
+        await p.launch_casebatch(query, None, 8, ("b", 8), snapshot, 0, "p")
+        self.assertIn(("b", 8), p.pending)
+        allow_ui.set()
+        await first
+        await asyncio.sleep(0)
+        self.assertEqual(launched, [7])
+        finish.set()
+        await asyncio.gather(*tuple(p.casebatch_jobs.values()))
+
     async def test_batch_waits_for_individual_decision_and_cancellation_releases(self):
         p = object.__new__(GroupProtection)
         p.decision_locks = {"a": asyncio.Lock(), "b": asyncio.Lock()}

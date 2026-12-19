@@ -29,6 +29,7 @@ class ProtectionRecords:
         self.p, self.h = protection, protection.h
         self.cache = OrderedDict()
         self.lock = asyncio.Lock()
+        self.decode_lock = asyncio.Lock()
         self.retry_at = 0
         self.worker = None
 
@@ -76,22 +77,73 @@ class ProtectionRecords:
             for row in ref["cases"]:
                 if row[0] not in seen and excluded.get(row[0]) != ref["sha256"]:
                     seen.add(row[0])
-                    yield row
+                    yield [row[0], self._canonical(row[1]), *row[2:]]
         for iid, item in hot.items():
-            yield [iid, item["chat_id"], case_stamp(item), item.get("message_id", 0), *case_facts(item)]
+            yield [iid, self._canonical(item["chat_id"]), case_stamp(item), item.get("message_id", 0), *case_facts(item)]
+
+    def _canonical(self, cid):
+        state = self.h.get("global_settings", {}).get("group_protection", {})
+        aliases = state.get("migration_aliases", {}) if isinstance(state, dict) else {}
+        seen = set()
+        while str(cid) in aliases:
+            if cid in seen:
+                raise ValueError("cyclic group migration")
+            seen.add(cid)
+            cid = aliases[str(cid)]
+            if type(cid) is not int or cid >= 0:
+                raise ValueError("invalid group migration")
+        return cid
+
+    def _remap_view(self, item):
+        if not isinstance(item, dict) or type(item.get("chat_id")) is not int:
+            return item
+        old = item["chat_id"]
+        new = self._canonical(old)
+        if new != old:
+            item.setdefault("original_chat_id", old)
+            item["chat_id"] = new
+            if isinstance(item.get("source"), dict):
+                item["source"]["generation"] = -1
+        return item
 
     def cached(self, kind, key):
         override = (self.p.state() or {}).get("record_overrides", {}).get(f"{kind}:{key}")
         for page in reversed(tuple(self.cache.values())):
             value = page.get(kind, {}).get(key)
             if value:
-                return {**copy.deepcopy(value), **(override or {})}
+                return self._remap_view({**copy.deepcopy(value), **(override or {})})
         return None
 
     def view(self, data):
         overrides = (self.p.state() or {}).get("record_overrides", {})
         return {**data, **{kind: {key: {**copy.deepcopy(value), **overrides.get(f"{kind}:{key}", {})}
                                 for key, value in data[kind].items()} for kind in ("models", "entries")}}
+
+    async def _bounded_cpu(self, fn, *args):
+        # A cancelled caller waits for the bounded work to finish before the
+        # slot is released: cancelled to_thread jobs cannot pile up unseen.
+        async with self.decode_lock:
+            task = asyncio.create_task(asyncio.to_thread(fn, *args))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+
+    async def _view_async(self, data):
+        result = await self._bounded_cpu(copy.deepcopy, data)
+        # Re-read corrections after the thread finishes; stale corrections
+        # must never authorize a classification or overwrite a newer decision.
+        overrides = (self.p.state() or {}).get("record_overrides", {})
+        for kind in ("models", "entries"):
+            for key, value in result[kind].items():
+                value.update(overrides.get(f"{kind}:{key}", {}))
+                self._remap_view(value)
+        for value in result.get("incidents", {}).values():
+            self._remap_view(value)
+        for value in result.get("events", []):
+            self._remap_view(value)
+        return result
 
     def override(self, kind, key, **changes):
         self.p.initialized().setdefault("record_overrides", {}).setdefault(f"{kind}:{key}", {}).update(changes)
@@ -100,11 +152,11 @@ class ProtectionRecords:
         digest = ref["sha256"]
         if digest in self.cache:
             self.cache.move_to_end(digest)
-            return self.view(self.cache[digest])
+            return await self._view_async(self.cache[digest])
         raw = await self.h["_download_file_bytes"](bot, ref["file_id"])
         if len(raw) != ref["size"] or len(raw)>MAX_PAGE_BYTES or hashlib.sha256(raw).hexdigest()!=digest:
             raise ValueError("Protection records checksum mismatch")
-        data = json.loads(raw)
+        data = await self._bounded_cpu(json.loads, raw)
         if data.get("schema") != "ok-protection-records-v1" or any(not isinstance(data.get(k), dict) for k in ("incidents", "models", "entries")):
             raise ValueError("Invalid protection archive")
         if set(data["incidents"]) != {row[0] for row in ref["cases"]}:
@@ -112,7 +164,7 @@ class ProtectionRecords:
         self.cache[digest] = data
         while len(self.cache)>2:
             self.cache.popitem(last=False)
-        return self.view(data)
+        return await self._view_async(data)
 
     async def incident(self, bot, iid, *, activate=True):
         state = self.p.state() or {}
@@ -141,7 +193,7 @@ class ProtectionRecords:
                 if iid in seen:
                     continue
                 seen.add(iid)
-                if (row[1] == cid and iid not in hot and self.exclusions().get(iid) != ref["sha256"]
+                if (self._canonical(row[1]) == cid and iid not in hot and self.exclusions().get(iid) != ref["sha256"]
                         and f"|{iid}|" in ref.get("notice_ids", "")):
                     chosen.append((iid, ref))
                     if len(chosen)>=limit: break
@@ -182,22 +234,32 @@ class ProtectionRecords:
                   if scope is None or item.get("chat_id") in scope}
         models = dict(state.get("models", {}))
         entries = {} if report_only else dict(self.p.knowledge().get("entries", {}))
+        events = [event for event in state.get("events", [])
+                  if scope is None or isinstance(event, dict) and event.get("incident_id") in merged]
+        seen_events = {event.get("incident_id") for event in events if isinstance(event, dict)}
         excluded = self.exclusions()
         for ref in reversed(self.metadata()):
-            if scope is not None and not set(ref["groups"]) & set(scope):
+            if scope is not None and not {self._canonical(cid) for cid in ref["groups"]} & set(scope):
                 continue
             data = await self.load(bot, ref)
+            included = set()
             for iid, item in data["incidents"].items():
                 if iid not in merged and excluded.get(iid) != ref["sha256"] and (scope is None or item["chat_id"] in scope):
                     merged[iid] = item
+                    included.add(iid)
+            for event in data.get("events", []):
+                iid = event.get("incident_id") if isinstance(event, dict) else None
+                if iid in included and iid not in seen_events:
+                    events.append(event)
+                    seen_events.add(iid)
             for key, model in data["models"].items():
                 models.setdefault(key, model)
             if not report_only:
                 for key, entry in data["entries"].items():
                     entries.setdefault(key, entry)
         if report_only:
-            return {"incidents": merged, "models": models, "events": state.get("events", [])}
-        return {**state, "incidents": merged, "models": models, "knowledge": {**self.p.knowledge(), "entries": entries}}
+            return {"incidents": merged, "models": models, "events": events}
+        return {**state, "incidents": merged, "models": models, "events": events, "knowledge": {**self.p.knowledge(), "entries": entries}}
 
     async def archive(self, bot, *, force=False, exclude=()):
         if self.lock.locked() or time.monotonic()<self.retry_at or not self.h.get("_upload_protection_archive") or self.h["_release_locked"]():
@@ -235,9 +297,7 @@ class ProtectionRecords:
             selected_events = [copy.deepcopy(event) for event in state["events"] if event.get("incident_id") in selected]
             document = {"schema": "ok-protection-records-v1", "incidents": selected, "models": movable_models, "entries": movable_entries,
                         "events": selected_events}
-            raw, digest = await asyncio.to_thread(
-                _encode_archive_document, document
-            )
+            raw, digest = await self._bounded_cpu(_encode_archive_document, document)
             if len(raw)>MAX_PAGE_BYTES:
                 self.retry_at = time.monotonic()+60
                 return False

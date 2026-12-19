@@ -40,7 +40,7 @@ from telegram import (
     ChatPermissions as ChatPermissions,
 )
 from telegram.constants import ParseMode, ChatType
-from telegram.error import BadRequest, RetryAfter, NetworkError
+from telegram.error import BadRequest, RetryAfter, NetworkError, ChatMigrated
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -195,11 +195,12 @@ _WEBHOOK_HEADER_BOUND = False
 # FastAPI & Telegram
 # =============================
 app = FastAPI()
+_UPDATE_PROCESSOR = ChatSerialUpdateProcessor(UPDATE_CONCURRENCY, UPDATE_QUEUE_SIZE)
 application = (
     ApplicationBuilder()
     .token(TOKEN)
     .update_queue(asyncio.Queue(maxsize=UPDATE_QUEUE_SIZE))
-    .concurrent_updates(ChatSerialUpdateProcessor(UPDATE_CONCURRENCY))
+    .concurrent_updates(_UPDATE_PROCESSOR)
     .build()
 )
 
@@ -2991,7 +2992,7 @@ async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE):
             sess.chosen_chats = set(sess.allowed_chats)
         sessions[user_id] = sess
 
-    name = html.escape(user.full_name or "مرحباً بك")
+    name = _display_identity_html(user.id, user.full_name or "مرحباً بك")
     welcome = (
         "✨ <b>أهلاً وسهلاً في مركز OK</b>\n"
         f"<i>👤 {name}</i>\n\n"
@@ -3221,7 +3222,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await protection.console.public_message(update, context)
             return
 
-        name = html.escape(user.full_name or "مرحباً بك")
+        name = _display_identity_html(user.id, user.full_name or "مرحباً بك")
         msg = (
             "✨ <b>أهلاً وسهلاً بك في مركز OK</b>\n"
             f"<i>👤 {name}</i>\n\n"
@@ -6054,9 +6055,15 @@ async def webhook_handler(secret: str, request: Request):
         raise HTTPException(status_code=400, detail="Invalid update")
     # Keep webhook intake bounded. Telegram retries a non-2xx response instead
     # of allowing overload to accumulate in an unbounded in-memory queue.
+    if not _STARTED:
+        raise HTTPException(status_code=503, detail="Service is stopping")
+    if not _UPDATE_PROCESSOR.admit(update, received_at):
+        logger.warning("webhook_admission_full update_id=%s", data["update_id"])
+        raise HTTPException(status_code=503, detail="Update queue is busy")
     try:
         application.update_queue.put_nowait(update)
     except asyncio.QueueFull:
+        _UPDATE_PROCESSOR.release(update)
         logger.warning("webhook_update_queue_full update_id=%s", data["update_id"])
         raise HTTPException(status_code=503, detail="Update queue is busy")
     protection.received_update(update, received_at)
@@ -6427,10 +6434,13 @@ async def list_authorized_chats(
                 int(str(cid))
                 for cid in set(known_chats) | set(known_chats_admins)
                 if str(cid).lstrip("-").isdigit()
+                and not known_chats.get(cid, {}).get("migrated_to")
             }
         )
     admin_chats: List[int] = []
     for cid in set(known_chats) | set(known_chats_admins):
+        if known_chats.get(cid, {}).get("migrated_to"):
+            continue
         try:
             member = await context.bot.get_chat_member(cid, user_id)
             if member.status in ("administrator", "creator"):
@@ -8002,6 +8012,19 @@ def _owner_display_name(uid):
     return {"الإدارة العليا": "أبو ثامر الطيب", "المدير التنفيذي": "المهندس بدر"}.get(role, "")
 
 
+def _display_identity_html(uid, fallback):
+    name = _owner_display_name(uid) or str(fallback)
+    role = _owner_display_role(uid)
+    if not role:
+        grant = global_settings.get("protection_access", {}).get(str(uid), {})
+        delegate = _admin_delegates().get(str(uid), {})
+        if (isinstance(grant, dict) and grant.get("active") is True or
+                isinstance(delegate, dict) and delegate.get("active") is True and delegate.get("protection_central") is True):
+            role = "المفوض — مسؤول الرصد والحماية"
+    label = html.escape(name + (" — " + role if role else ""))
+    return f'<a href="tg://user?id={int(uid)}">{label}</a>'
+
+
 def _admin_delegates():
     value = global_settings.get("admin_access_delegates", {})
     return value if isinstance(value, dict) else {}
@@ -8520,9 +8543,9 @@ async def _verify_legacy_release_buckets(bot):
     for fid in refs:
         try:
             raw = await _download_file_bytes(bot, fid)
-            data = json.loads(raw.decode("utf-8"))
+            data = await protection.records._bounded_cpu(json.loads, raw)
             data = await state_files.hydrate(
-                data, lambda f: _download_file_bytes(bot, f), _DOMAIN_CACHE
+                data, lambda f: _download_file_bytes(bot, f), _DOMAIN_CACHE, cpu=protection.records._bounded_cpu
             )
             # Verify full backup digest and EVERY declared persisted bucket;
             # do not accept an incomplete or self-generated empty placeholder.
@@ -8686,12 +8709,12 @@ async def _find_referenced_upload(bot, chat, intent):
     for file_id, message_id in references:
         try:
             raw = await _download_file_bytes(bot, file_id)
-            data = json.loads(raw.decode("utf-8"))
+            data = await protection.records._bounded_cpu(json.loads, raw)
             full_checkpoint = data.get("format") != state_files.FORMAT or all(
                 ref.get("depth") == 0 for ref in data.get("domains", {}).values()
             )
             data = await state_files.hydrate(
-                data, lambda fid: _download_file_bytes(bot, fid), _DOMAIN_CACHE
+                data, lambda fid: _download_file_bytes(bot, fid), _DOMAIN_CACHE, cpu=protection.records._bounded_cpu
             )
             meta = _snapshot_metadata(data, verify=True)
             if (
@@ -9374,11 +9397,9 @@ async def restore_state_from_tg(bot) -> bool:
     candidates, failures = [], []
     for file_id, advertised in references:
         try:
-            data = json.loads(
-                (await _download_file_bytes(bot, file_id)).decode("utf-8")
-            )
+            data = await protection.records._bounded_cpu(json.loads, await _download_file_bytes(bot, file_id))
             data = await state_files.hydrate(
-                data, lambda fid: _download_file_bytes(bot, fid), _DOMAIN_CACHE
+                data, lambda fid: _download_file_bytes(bot, fid), _DOMAIN_CACHE, cpu=protection.records._bounded_cpu
             )
             staged, _, meta = _stage_persist_snapshot(data, verify_metadata=True)
             if (
@@ -9539,6 +9560,22 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     # يسجّل الاستثناء مع الستاك
     logger.exception("Unhandled exception", exc_info=context.error)
 
+    # A generic API error may refer to a different destination than the
+    # triggering update. Verify the old ID itself before applying a migration.
+    if isinstance(context.error, ChatMigrated):
+        chat = getattr(update, "effective_chat", None)
+        job_data = getattr(getattr(context, "job", None), "data", None)
+        old_id = chat.id if chat and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) else (
+            job_data.get("chat_id") if isinstance(job_data, dict) else None)
+        if type(old_id) is int and old_id < 0:
+            try:
+                await context.bot.get_chat(old_id)
+            except ChatMigrated as verified:
+                if verified.new_chat_id == context.error.new_chat_id:
+                    await _migrate_verified_group(context.bot, old_id, verified.new_chat_id)
+            except Exception as exc:
+                logger.warning("group_migration_verify_failed group=%s type=%s", old_id, type(exc).__name__)
+
     # (اختياري) تنبيه خفيف للمستخدم إن كان في خاص
     try:
         chat = getattr(update, "effective_chat", None)
@@ -9553,6 +9590,47 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 protection = GroupProtection(globals())
 reports = BotReports(globals())
 daily_reports = DailyProtectionReports(globals(), protection)
+_MIGRATION_RETRY_TASKS = {}
+
+
+async def _migrate_verified_group(bot, old, new):
+    from group_migration import migrate
+    try:
+        await migrate(globals(), protection, bot, int(old), int(new))
+    except Exception as exc:
+        logger.warning("group_migration_requires_review old=%s new=%s type=%s", old, new, type(exc).__name__)
+        key = (int(old), int(new))
+        if key not in _MIGRATION_RETRY_TASKS:
+            async def retry():
+                try:
+                    for delay in (15, 30, 60, 120):
+                        await asyncio.sleep(delay)
+                        try:
+                            await migrate(globals(), protection, bot, *key)
+                            return
+                        except Exception as retry_exc:
+                            logger.warning("group_migration_retry old=%s new=%s type=%s", *key, type(retry_exc).__name__)
+                finally:
+                    _MIGRATION_RETRY_TASKS.pop(key, None)
+            _MIGRATION_RETRY_TASKS[key] = _background_task(retry(), service=True)
+        for owner in BOT_OWNER_IDS:
+            try:
+                await bot.send_message(chat_id=owner, text="🛡️ OK | تعذر تأكيد نقل إعدادات مجموعة إلى معرفها الجديد. سُجلت المشكلة؛ الحماية معلقة لحين تأكيد النقل.")
+            except Exception as notice_exc:
+                logger.warning("group_migration_notice_failed type=%s", type(notice_exc).__name__)
+
+
+async def _group_migration_update(update, context):
+    message = update.effective_message
+    chat = update.effective_chat
+    if not message or not chat:
+        return
+    new = getattr(message, "migrate_to_chat_id", None)
+    old = getattr(message, "migrate_from_chat_id", None)
+    if new:
+        await _migrate_verified_group(context.bot, chat.id, new)
+    elif old:
+        await _migrate_verified_group(context.bot, old, chat.id)
 
 
 
@@ -9924,6 +10002,7 @@ def register_handlers():
     global _HANDLERS_REGISTERED
     if _HANDLERS_REGISTERED:
         return
+    application.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, _group_migration_update, block=True), group=-8)
     application.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"(?i)^\s*cc\s*$") & (filters.ChatType.PRIVATE | filters.ChatType.GROUPS), _contact_shortcut), group=-6)
     # ========= أوامر أساسية =========
     application.add_handler(CallbackQueryHandler(_support_callback, pattern=r"^oks:", block=True), group=0)
@@ -10266,7 +10345,7 @@ async def _startup():
             if not application.job_queue.get_jobs_by_name("ok_runtime_heartbeat"):
                 application.job_queue.run_repeating(
                     _log_operational_heartbeat, interval=60, first=15,
-                    name="ok_runtime_heartbeat", job_kwargs={"misfire_grace_time": 15, "coalesce": True},
+                    name="ok_runtime_heartbeat", job_kwargs={"misfire_grace_time": 90, "coalesce": True},
                 )
             if not application.job_queue.get_jobs_by_name("resource_usage_summary"):
                 application.job_queue.run_repeating(
@@ -10285,6 +10364,7 @@ async def _startup():
             application.job_queue.run_repeating(
                 _protection_rearm_tick, interval=30, first=30,
                 name="ok_protection_rearm",
+                job_kwargs={"misfire_grace_time": 90, "coalesce": True, "max_instances": 2},
             )
         _STARTED = True
         _background_task(protection.restore_configured_protection(application.bot), service=True)
@@ -10332,6 +10412,8 @@ async def _shutdown():
     global _STARTED, _BACKUP_CHECK_JOB
     _STARTED = False
     if getattr(application, "running", False):
+        await application.update_queue.join()
+        await _UPDATE_PROCESSOR.drain()
         await application.stop()
     publishing = [task for task in _BACKGROUND_TASKS if task not in _SERVICE_TASKS]
     if publishing:

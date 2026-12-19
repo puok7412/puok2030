@@ -1164,6 +1164,8 @@ class GroupProtection:
         self.generation = 0
         self.restore_cursor = 0
         self.restore_lock = asyncio.Lock()
+        self.migration_lock = asyncio.Lock()
+        self.migration_pending = set()
         self.queue = asyncio.Queue(maxsize=128)
         self.worker = None
         # Independent, bounded, event-triggered FREE moderation queue.
@@ -1287,6 +1289,11 @@ class GroupProtection:
         ):
             return None
         if "incidents" in value and not isinstance(value["incidents"], dict):
+            return None
+        aliases = value.get("migration_aliases", {})
+        if (not isinstance(aliases, dict) or any(not isinstance(key, str) or
+                not key.startswith("-") or not key[1:].isdigit() or
+                type(target) is not int or target >= 0 for key, target in aliases.items())):
             return None
         if "message_incidents" in value and (
             not isinstance(value["message_incidents"], dict)
@@ -1423,6 +1430,8 @@ class GroupProtection:
 
     def mode(self, cid):
         state = self.state()
+        if cid in getattr(self, "migration_pending", ()):
+            return "OFF"
         if (state is None or not state["enabled"] or state.get("emergency_stop") is True
                 or self.h["_release_locked"]()):
             self.armed.clear()
@@ -1475,6 +1484,7 @@ class GroupProtection:
                 int(cid) for cid, group in groups.items()
                 if isinstance(group, dict) and group.get("mode") == "ENFORCE"
                 and str(cid) not in excluded
+                and int(cid) not in getattr(self, "migration_pending", ())
             )
             desired = set(configured)
             self.armed.intersection_update(desired)
@@ -1600,6 +1610,16 @@ class GroupProtection:
     def mode_label(self, cid):
         return MODE_LABELS[self.mode(cid)]
 
+    def canonical_group_id(self, cid):
+        aliases = (self.state() or {}).get("migration_aliases", {})
+        seen = set()
+        while str(cid) in aliases:
+            if cid in seen:
+                raise ValueError("cyclic group migration")
+            seen.add(cid)
+            cid = aliases[str(cid)]
+        return cid
+
     def knowledge(self, *, create=False):
         state = self.state()
         if state is None:
@@ -1661,8 +1681,8 @@ class GroupProtection:
                 payload = await asyncio.wait_for(self.h["_download_file_bytes"](bot, ref["file_id"]), timeout=12)
                 if len(payload) != ref["size"] or hashlib.sha256(payload).hexdigest() != digest:
                     raise ValueError("archive checksum mismatch")
-                document = json.loads(payload)
-                entries = unpack_archive_entries(document)
+                document = await self.records._bounded_cpu(json.loads, payload)
+                entries = await self.records._bounded_cpu(unpack_archive_entries, document)
                 if (len(entries) != ref["count"]
                         or "|" + "|".join(sorted(entries)) + "|" != ref["keys"]):
                     raise ValueError("archive index mismatch")
@@ -1703,7 +1723,8 @@ class GroupProtection:
         self.auto_archive_touch(key)
         # No permanent rehydration, no duplicate pages. Only this one record
         # is merged into a temporary view for exact recall.
-        return {**store, "auto_entries": {**store.get("auto_entries", {}), key: entries[key]}}
+        entry = self.records._remap_view(copy.deepcopy(entries[key]))
+        return {**store, "auto_entries": {**store.get("auto_entries", {}), key: entry}}
 
     def archive_auto_override(self, key, decision, sample=None):
         store = self.knowledge()
@@ -2164,11 +2185,25 @@ class GroupProtection:
     def actor_name(self, uid):
         if not uid:
             return "النظام الآلي"
+        official = self.h.get("_owner_display_name", lambda _: "")(uid)
+        if official:
+            return official
         for members in self.h["known_chats_admins"].values():
             name = members.get(uid, members.get(str(uid)))
             if isinstance(name, str) and name.strip():
                 return name[:80]
         return "المشرف المخول"
+
+    def actor_label(self, uid, saved=None):
+        name = self.h.get("_owner_display_name", lambda _: "")(uid) or saved or self.actor_name(uid)
+        role = self.h.get("_owner_display_role", lambda _: "")(uid)
+        if not role:
+            grant = self.h.get("global_settings", {}).get("protection_access", {}).get(str(uid), {})
+            delegate = self.h.get("_admin_delegates", lambda: {})().get(str(uid), {})
+            if (isinstance(grant, dict) and grant.get("active") is True or
+                    isinstance(delegate, dict) and delegate.get("active") is True and delegate.get("protection_central") is True):
+                role = "المفوض — مسؤول الرصد والحماية"
+        return str(name) + (" — " + role if role else "")
 
     def remember_actor(self, actor, cid=None):
         name = getattr(actor, "full_name", None) or getattr(actor, "first_name", None)
@@ -3433,7 +3468,8 @@ class GroupProtection:
                             "execution_actor_id", "execution_actor_name")
             prior_claim = {key: copy.deepcopy(incident[key]) for key in claim_fields if key in incident}
             names = self.h.get("known_chats_admins", {}).get(cid, {})
-            verified_name = names.get(actor, names.get(str(actor))) if actor else None
+            verified_name = (self.h.get("_owner_display_name", lambda _: "")(actor)
+                             or names.get(actor, names.get(str(actor)))) if actor else None
             if not retryable:
                 incident.update(
                     decision=decision,
@@ -3763,7 +3799,7 @@ class GroupProtection:
                  label, "المجموعة: " + self.group_title(incident.get("chat_id")),
                  "السبب: " + decision_explanation(incident.get("review_reason") or incident.get("category")),
                  "🛡️ المحتوى: " + content_state, "🔒 الحساب: " + account_state]
-        name = incident.get("actor_name")
+        name = self.actor_label(incident.get("actor_id"), incident.get("actor_name")) if incident.get("actor_id") else incident.get("actor_name")
         if incident.get("corrected_decision"):
             lines.append("يوجد تصحيح إداري؛ راجع الحالة الموثّقة والقيود الحالية.")
         elif saved and incident.get("actor_id") and name and name not in ("مشرف مخول", "المشرف المخول"):
@@ -3839,8 +3875,8 @@ class GroupProtection:
                        "تأكد تقييده" if results.get("restrict") is True else "لم يتأكد تقييده")]
         if incident.get("corrected_decision"):
             lines.append("يوجد تصحيح إداري مسجل؛ راجع حالة القيود مع الإدارة.")
-        elif saved and incident.get("actor_id") and incident.get("actor_name"):
-            lines.append("👤 صاحب القرار: " + str(incident["actor_name"])[:128])
+        elif saved and incident.get("actor_id"):
+            lines.append("👤 صاحب القرار: " + self.actor_label(incident["actor_id"], incident.get("actor_name"))[:128])
         elif saved and incident.get("actor_id") == 0:
             lines.append("القرار: حماية تلقائية")
         if saved and not incident.get("corrected_decision") and isinstance(incident.get("decided_at"), (int, float)) and incident["decided_at"] > 0:
@@ -3976,6 +4012,10 @@ class GroupProtection:
             if item.get("status") == "protected_account_no_action":
                 lines.append("لم تنفذ عقوبة: الحساب مستثنى من الحماية.")
             lines.append("القرار: " + ("محتوى سليم" if item.get("decision") == "safe" else "محتوى مخالف"))
+        actor = item.get("actor_id")
+        if type(actor) is int and actor > 0:
+            lines.append('<b>صاحب القرار:</b> <a href="tg://user?id=%s">%s</a>' %
+                         (actor, html.escape(self.actor_label(actor, item.get("actor_name")))))
         if not self.review_complete(item):
             lines[0] = "<b>🚨 OK | مخالفات تتطلب تدخلك</b>" if not item.get("decision") else lines[0]
         if not item.get("context_resolved_by"):
@@ -6636,6 +6676,35 @@ class GroupProtection:
                 candidates.append((item["id"], item["proof"], saved))
         return candidates
 
+    async def launch_casebatch(self, query, bot, uid, key, snapshot, scope, bucket, *, historical=False):
+        # Reserve synchronously before the UI network call; different admins
+        # may otherwise both pass the busy check while that call is pending.
+        if any(not job.done() for job in self.casebatch_jobs.values()):
+            self.pending[key] = snapshot
+            return await self.h["_panel_replace"](query, "هناك دفعة قيد التنفيذ؛ لن تتداخل عمليتا حفظ أو تنفيذ.",
+                reply_markup=self.markup([[ ("رجوع", f"protect:cases:{bucket}:0:{scope}") ]]))
+        reservation = asyncio.get_running_loop().create_future()
+        self.casebatch_jobs[key] = reservation
+        started = False
+        try:
+            text = ("بدأ توثيق الحالات التاريخية. لن تُغلق أي حالة حتى يتأكد نسخ القرار إلى Telegram." if historical else
+                    f"بدأ فحص الدفعة ({len(snapshot['items'])} حالة).\nسأعرض تقدم التنفيذ والنتيجة المؤكدة هنا.")
+            if not await self.h["_panel_replace"](query, text, reply_markup=None):
+                return
+            runner = (self.run_historical_disposition(bot, uid, key, snapshot["items"], query.message.chat_id, scope)
+                      if historical else self.run_casebatch(bot, uid, key, snapshot["items"], query.message.chat_id, scope))
+            task = self.h["_background_task"](runner, service=True)
+            self.casebatch_jobs[key] = task
+            started = True
+            if not historical:
+                self.h["logger"].info("security_casebatch_start total=%s", len(snapshot["items"]))
+        finally:
+            if not started:
+                self.pending[key] = snapshot
+                if self.casebatch_jobs.get(key) is reservation:
+                    self.casebatch_jobs.pop(key, None)
+            reservation.cancel()
+
     async def run_historical_disposition(self, bot, uid, job_key, snapshot, chat_id, scope):
         try:
             count, result = await self.close_historical_batch(bot, uid, snapshot)
@@ -7281,7 +7350,9 @@ class GroupProtection:
         self.h["logger"].info("security_callback uid=%s action=%s", query.from_user.id, query.data.split(":")[:3])
         try:
             try:
-                await query.answer()
+                processor = self.h.get("_UPDATE_PROCESSOR")
+                if not processor or not processor.was_acknowledged(query.id):
+                    await query.answer()
             except Exception as _r9_exc:
                 log_suppressed_exception('group_protection.py.callback:7209', _r9_exc)
             return await self._callback_once(update, context)
@@ -7520,19 +7591,7 @@ class GroupProtection:
             snapshot = self.pending.pop(key, None)
             if not snapshot or snapshot.get("expires", 0) < time.monotonic():
                 return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "انتهت مهلة التأكيد.")
-            if any(not job.done() for job in self.casebatch_jobs.values()):
-                self.pending[key] = snapshot
-                return await self.h["_panel_replace"](query, "هناك دفعة قيد التنفيذ؛ لن تتداخل عمليتا حفظ أو تنفيذ.",
-                    reply_markup=self.markup([[ ("رجوع", f"protect:cases:{bucket}:0:{scope}") ]]))
-            accepted = await self.h["_panel_replace"](query, "بدأ توثيق الحالات التاريخية. لن تُغلق أي حالة حتى يتأكد نسخ القرار إلى Telegram.", reply_markup=None)
-            if not accepted:
-                self.pending[key] = snapshot
-                return
-            task = self.h["_background_task"](
-                self.run_historical_disposition(context.bot, uid, key, snapshot["items"], query.message.chat_id, scope),
-                service=True)
-            self.casebatch_jobs[key] = task
-            return
+            return await self.launch_casebatch(query, context.bot, uid, key, snapshot, scope, bucket, historical=True)
         if action in ("casebatch", "casebatch_apply"):
             bucket, scope = data[2], int(data[3])
             if bucket not in ("p", "r"):
@@ -7549,25 +7608,7 @@ class GroupProtection:
             snapshot = self.pending.pop(key, None)
             if not snapshot or snapshot.get("expires", 0) < time.monotonic():
                 return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "انتهت مهلة التأكيد، افتح اعتماد الدفعة مجدداً.")
-            if any(not job.done() for job in self.casebatch_jobs.values()):
-                self.pending[key] = snapshot
-                return await self.h["_panel_replace"](query, "لا يمكن تنفيذ دفعتين متداخلتين. تابع نتيجة الدفعة الحالية.", reply_markup=self.markup([[ ("رجوع للمراجعة", f"protect:cases:{bucket}:0:{scope}") ]]))
-            # Acknowledge the Telegram callback *before* any destructive work.
-            # Never run 35 network/checkpoint operations in the webhook handler.
-            accepted = await self.h["_panel_replace"](
-                query, f"بدأ فحص الدفعة ({len(snapshot['items'])} حالة).\nسأعرض تقدم التنفيذ والنتيجة المؤكدة هنا.",
-                reply_markup=None,
-            )
-            if not accepted:
-                self.pending[key] = snapshot
-                return
-            task = self.h["_background_task"](
-                self.run_casebatch(context.bot, uid, key, snapshot["items"],
-                                   query.message.chat_id, scope), service=True
-            )
-            self.casebatch_jobs[key] = task
-            self.h["logger"].info("security_casebatch_start total=%s", len(snapshot["items"]))
-            return
+            return await self.launch_casebatch(query, context.bot, uid, key, snapshot, scope, bucket)
         if action == "batch" or (action in ("knowledge", "rules") and len(data)>2 and data[2] == "approve_all"):
             await self.h["_panel_replace"](query, "مراجعة المحتوى تتم لكل حالة مرة واحدة من قائمة المراجعات.",
                                           reply_markup=await self.navigation(context.bot, uid))
