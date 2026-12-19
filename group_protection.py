@@ -7947,8 +7947,27 @@ class GroupProtection:
             self.queue_review_refresh(context.bot, incident)
             return
         if action == "correct":
-            if central and len(data) == 4:
-                await self.correct(query, context.bot, uid, data[2], data[3])
+            if central and len(data) == 4 and data[3] in ("safe", "violation"):
+                pending = self.__dict__.setdefault("_correction_tasks", set())
+                iid = data[2]
+                if iid in pending:
+                    await query.message.reply_text("التصحيح قيد التنفيذ؛ لا حاجة لتكرار الطلب.")
+                    return
+                pending.add(iid)
+                async def run_correction():
+                    try:
+                        await self.correct(query, context.bot, uid, iid, data[3])
+                    except Exception:
+                        self.h["logger"].exception("correction_failed iid=%s", iid)
+                        await query.message.reply_text("تعذر تأكيد التصحيح؛ راجع السجل.")
+                    finally:
+                        pending.discard(iid)
+                try:
+                    await query.message.reply_text("تم استلام طلب التصحيح؛ يجري التحقق والحفظ. ستصلك النتيجة بعد التأكيد.")
+                    context.application.create_task(run_correction())
+                except BaseException:
+                    pending.discard(iid)
+                    raise
             return
         if action in ("rules", "rule"):
             if not central:

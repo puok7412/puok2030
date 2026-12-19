@@ -1301,7 +1301,7 @@ class ProtectionConsole:
             rows.append([("🔎 معاينة التقرير", route("preview"))])
         else:
             rows.append([("📄 إنشاء التقرير PDF", route("confirm"))])
-        rows.extend([[("إلغاء الطلب", route("cancel"))], [("العودة إلى اللوحة الأمنية", "protect:home")]])
+        rows.extend([[("إلغاء الطلب", route("cancel"))], [("العودة إلى اللوحة الأمنية", route("home"))]])
         await message.reply_text(text, reply_markup=self.p.markup(rows))
 
     async def report_action(self, query, bot, uid, data):
@@ -1317,6 +1317,16 @@ class ProtectionConsole:
             return
         action = data[3]
         route = lambda value: f"protect:reports:{req['token']}:{value}"
+        if action == "home":
+            if not await self.allowed(bot, uid, "live") and not self.h["_is_bot_owner"](uid):
+                await query.message.reply_text("لا تملك صلاحية اللوحة الأمنية.")
+                return
+            async with self.lock:
+                self.resume_delivery(uid)
+                opened = await self.update_panel(bot, uid, explicit=True)
+                if not opened:
+                    await query.message.reply_text("تعذر تحديث اللوحة الآن؛ استخدم /ox لإعادة فتحها.")
+            return
         if action == "cancel":
             self.report_requests.pop(uid, None)
             self.report_date_input.pop(uid, None)
@@ -1334,8 +1344,26 @@ class ProtectionConsole:
             self.report_date_input[uid] = (req["token"], time.monotonic()+300)
             await query.message.reply_text("أرسل التاريخين بهذا الشكل: YYYY-MM-DD YYYY-MM-DD\nيشمل التقرير اليومين كاملين بتوقيت السعودية.")
             return
-        if action == "groups":
+        if action in ("groups", "toggle", "all", "none"):
             page = max(0, int(data[4])) if len(data) > 4 and data[4].isdigit() else 0
+            if action == "toggle":
+                if len(data) != 6 or not data[5].isdigit():
+                    return
+                try:
+                    cid = int(data[4])
+                except ValueError:
+                    return
+                if cid not in req["limit"]:
+                    return
+                req["scope"].symmetric_difference_update({cid})
+                page = int(data[5])
+            elif action == "all":
+                req["scope"] = set(req["limit"])
+            elif action == "none":
+                req["scope"].clear()
+            if action != "groups":
+                req["preview"] = None
+                req["revision"] += 1
             groups = sorted(req["limit"])
             page = min(page, max(0, (len(groups)-1)//8))
             rows = [[(("✅ " if cid in req["scope"] else "⬜ ") + self.p.group_title(cid)[:38], route(f"toggle:{cid}:{page}"))] for cid in groups[page*8:page*8+8]]
@@ -1343,8 +1371,17 @@ class ProtectionConsole:
             if page: nav.append(("السابق", route(f"groups:{page-1}")))
             if (page+1)*8 < len(groups): nav.append(("التالي", route(f"groups:{page+1}")))
             if nav: rows.append(nav)
-            rows += [[("جميع المجموعات المصرح بها", route("all"))], [("تم", route("menu"))]]
-            await query.message.reply_text("اختر مجموعة واحدة أو عدة مجموعات:", reply_markup=self.p.markup(rows))
+            rows += [[("جميع المجموعات المصرح بها", route(f"all:{page}"))], [("إلغاء تحديد الكل", route(f"none:{page}"))], [("حفظ المجموعات المختارة", route("menu"))]]
+            text = f"اختر مجموعة واحدة أو عدة مجموعات: ({len(req['scope'])} محددة)"
+            edit = getattr(query, "edit_message_text", None)
+            if edit:
+                try:
+                    await edit(text=text, reply_markup=self.p.markup(rows))
+                except Exception as exc:
+                    if "not modified" not in str(exc).lower():
+                        raise
+            else:
+                await query.message.reply_text(text, reply_markup=self.p.markup(rows))
             return
         if action == "kind":
             rows = [[("إحصائي مختصر", route("setkind:summary"))], [("تفصيلي بالمخالفات والأدلة", route("setkind:detail"))],
@@ -1356,17 +1393,6 @@ class ProtectionConsole:
             req["start"] = req["end"] - int(data[4])*86400
         elif action == "setkind" and len(data) == 5 and data[4] in ("summary", "detail", "staff"):
             req["kind"] = data[4]
-        elif action == "toggle" and len(data) == 6:
-            try:
-                cid = int(data[4])
-            except ValueError:
-                return
-            if cid not in req["limit"]:
-                return
-            if cid in req["scope"]: req["scope"].remove(cid)
-            else: req["scope"].add(cid)
-        elif action == "all":
-            req["scope"] = set(req["limit"])
         elif action == "menu":
             await self.report_menu(query.message, uid)
             return
