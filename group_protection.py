@@ -4005,13 +4005,13 @@ class GroupProtection:
                  "<b>الحساب:</b> " + html.escape(str(item.get("sender_name") or "غير متاح")),
                  "<b>السبب:</b> " + html.escape(decision_explanation(item.get("review_reason") or item.get("category"))),
                  "المحتوى: " + ("تمت إزالته" if results.get("delete") is True else "لم يتأكد الحذف"),
-                 "الحساب: " + ("مقيّد" if results.get("restrict") is True else "لم يتأكد التقييد")]
+                 "الحساب: " + ("غادر المجموعة" if item.get("correction_status") == "member_left_no_action" else "تم التحقق من رفع القيد" if item.get("correction_status") == "restriction_restored" else "مقيّد سابقاً؛ الحالة الحالية تحتاج تحققاً" if item.get("corrected_decision") == "safe" and results.get("restrict") is True else "مقيّد" if results.get("restrict") is True else "لم يتأكد التقييد")]
         if item.get("target_is_admin"):
             lines.append("⚠️ المخالفة صادرة من حساب مشرف؛ إزالة الإشراف مسؤولية الإدارة.")
         if item.get("decision"):
             if item.get("status") == "protected_account_no_action":
                 lines.append("لم تنفذ عقوبة: الحساب مستثنى من الحماية.")
-            lines.append("القرار: " + ("محتوى سليم" if item.get("decision") == "safe" else "محتوى مخالف"))
+            lines.append("القرار: " + ("محتوى سليم" if (item.get("corrected_decision") or item.get("decision")) == "safe" else "محتوى مخالف"))
         actor = item.get("actor_id")
         if type(actor) is int and actor > 0:
             lines.append('<b>صاحب القرار:</b> <a href="tg://user?id=%s">%s</a>' %
@@ -6417,6 +6417,37 @@ class GroupProtection:
                 return await self.persist(bot)
             return False
 
+    async def reconcile_safe_case(self, bot, actor, item):
+        """Verify current Telegram state without reapplying any punishment."""
+        cid, uid = item["chat_id"], item["user_id"]
+        if item.get("corrected_decision") != "safe" or self.h["_release_locked"]():
+            return False
+        if not await self.authorized(bot, actor, cid, group_only=True, capability="execute"):
+            return False
+        lock = self.decision_locks.setdefault(item["id"], asyncio.Lock())
+        async with lock:
+            if item.get("corrected_decision") != "safe":
+                return False
+            try:
+                member = await bot.get_chat_member(cid, uid)
+            except Exception as exc:
+                self.h["logger"].warning("safe_case_reconcile lookup_failed reason=%s", api_failure(exc))
+                return False
+            status = getattr(member, "status", None)
+            if status not in ("member", "administrator", "creator", "left"):
+                return False
+            old = copy.deepcopy(item)
+            item["correction_status"] = "restriction_restored" if status != "left" else "member_left_no_action"
+            item["restriction_reconciliation"] = {"status": status, "actor_id": actor, "at": time.time()}
+            item["cancelled"] = True
+            item.pop("pending_operation", None)
+            if not await self.persist(bot):
+                item.clear()
+                item.update(old)
+                return False
+            self.queue_review_refresh(bot, item)
+            return True
+
     async def restore_with_notice(self, bot, actor, cid, uid):
         """Notify the member only after a restriction restore is durably confirmed."""
         if not await self.restore(bot, actor, cid, uid):
@@ -6646,7 +6677,7 @@ class GroupProtection:
             if not row[6] or row[1] not in (decide_scope | execute_scope) or (scope and row[1] != scope):
                 continue
             item = await self.records.incident(bot, row[0], activate=False)
-            if not item or not incident_pending(item):
+            if not item or not incident_pending(item) or item.get("corrected_decision") == "safe":
                 continue
             saved = bool(item.get("decision") or item.get("corrected_decision"))
             if (saved and row[1] in execute_scope) or (not saved and bucket == "p" and row[1] in decide_scope):
@@ -6897,8 +6928,9 @@ class GroupProtection:
                 label = "تحقق من رفع القيد" if incident_pending(item) else "صُححت إلى سليمة"
             rows.append([(f"{self.group_title(item['chat_id'])[:25]} · {label}", f"protect:case:{iid}:{bucket}:{page}:{scope}")])
         if bucket in ("p", "r"):
-            if records:
-                rows.insert(0, [(f"✅ اعتماد جميع المخالفات ({len(records)})", f"protect:casebatch:{bucket}:{scope}")])
+            batch_candidates = await self.all_review_cases(bot, uid, scope, bucket)
+            if batch_candidates:
+                rows.insert(0, [(f"✅ اعتماد جميع المخالفات ({len(batch_candidates)})", f"protect:casebatch:{bucket}:{scope}")])
             historical = await self.historical_review_cases(bot, uid, scope)
             if historical:
                 rows.insert(0, [(f"إغلاق إداري للحالات التاريخية ({len(historical)})", f"protect:histbatch:{bucket}:{scope}")])
@@ -6936,7 +6968,7 @@ class GroupProtection:
         for key, record in list(self.pending.items()):
             if isinstance(key, tuple) and record.get("expires", 0) < time.monotonic():
                 self.pending.pop(key, None)
-        if can_act and incident_pending(item) and (self.mode(item["chat_id"]) != "OFF" or self.historical_source_missing(item)):
+        if can_act and not item.get("corrected_decision") and incident_pending(item) and (self.mode(item["chat_id"]) != "OFF" or self.historical_source_missing(item)):
             if not item.get("decision") or item.get("target_is_admin") or self.historical_source_missing(item):
                 rows.append([("محتوى مخالف", f"protect:ca:{iid}:v:{token}"), ("محتوى سليم", f"protect:ca:{iid}:s:{token}")])
         if incident_pending(item) and await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
@@ -6972,7 +7004,15 @@ class GroupProtection:
                 return
             self.remember_actor(query.from_user, item["chat_id"])
             if op == "u":
-                ok = await self.restore_with_notice(bot, uid, item["chat_id"], item["user_id"])
+                if item.get("corrected_decision") != "safe":
+                    return
+                ok = await self.reconcile_safe_case(bot, uid, item)
+                if not ok:
+                    record = (self.state() or {}).get("restrictions", {}).get(f"{item['chat_id']}:{item['user_id']}", {})
+                    others = any(r.get("id") != iid and r.get("chat_id") == item["chat_id"] and r.get("user_id") == item["user_id"] and r.get("decision") == "violation" and r.get("corrected_decision") != "safe" for r in (self.state() or {}).get("incidents", {}).values())
+                    if record.get("incident_id") == iid and not others:
+                        if await self.restore_with_notice(bot, uid, item["chat_id"], item["user_id"]):
+                            ok = await self.reconcile_safe_case(bot, uid, item)
                 await self.cases_page(query, bot, uid, origin["bucket"], origin["page"], origin["scope"],
                                       "تأكد رفع القيد." if ok else "لم يتأكد رفع القيد؛ راجع صلاحيات المجموعة.")
                 return
@@ -6988,7 +7028,7 @@ class GroupProtection:
                     self.queue_review_refresh(bot, item)
                 await self.case_page(query, bot, uid, iid, origin["bucket"], origin["page"], origin["scope"])
                 return
-            if op not in ("v", "s"):
+            if op not in ("v", "s") or item.get("corrected_decision") == "safe":
                 return
             decision = "violation" if op == "v" else "safe"
             if item.get("target_is_admin") or self.historical_source_missing(item) or item.get("status") == "action_uncertain":
