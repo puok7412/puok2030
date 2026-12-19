@@ -93,7 +93,7 @@ async def render(payload, *, timeout=TIMEOUT):
             await proc.wait()
 
 
-def _worker():
+def _worker(protocol=None):
     # Keep model/runtime caches out of the report process and cap address space
     # on Linux. The parent also caps IPC and kills the worker on timeout.
     if sys.platform.startswith("linux"):
@@ -164,11 +164,16 @@ def _worker():
         result["bytes"] = sum(len(value) * 3 // 4 for value in pdfs)
         result["pages"] = pages
         result["pdfs"] = pdfs
-    print(json.dumps(result, separators=(",", ":")))
+    print(json.dumps(result, separators=(",", ":")), file=protocol or sys.stdout, flush=True)
 
 
 if __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1] == "--worker":
+    # Reserve stdout for the IPC response, including native library output.
+    protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     try:
-        _worker()
+        _worker(protocol)
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": type(exc).__name__}))
+        print(json.dumps({"ok": False, "error": type(exc).__name__}), file=protocol, flush=True)
+    finally:
+        protocol.close()

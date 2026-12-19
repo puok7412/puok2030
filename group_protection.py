@@ -6946,6 +6946,9 @@ class GroupProtection:
                 rows.append([("استكمال المعالجة", f"protect:ca:{iid}:r:{token}")])
         if incident_pending(item) and item.get("corrected_decision") == "safe":
             text += "\nالرسالة سليمة؛ تحقق من القيود المتبقية وقرارات المجموعة قبل رفعها."
+        if (self.h["_is_bot_owner"](uid) and can_act
+                and (item.get("corrected_decision") or item.get("decision")) == "violation"):
+            rows.append([("تصحيح المخالفة إلى سليمة", f"protect:correct:{iid}:safe")])
         rows.append([("رجوع إلى نفس الصفحة", f"protect:cases:{bucket}:{page}:{scope}")])
         if (self.incident_sample(item) or item.get("review_evidence") or {}).get("attachments") or item.get("review_photo_id"):
             attached = await self.send_review_photo(bot, uid, item)
