@@ -176,11 +176,12 @@ class ProtectionRecords:
                         destination[key] = {**value, **override}
         return extended, {**knowledge, "entries": entries}
 
-    async def report_state(self, bot, scope=None):
+    async def report_state(self, bot, scope=None, *, report_only=False):
         state = self.p.state() or {}
-        merged = dict(state.get("incidents", {}))
+        merged = {iid: item for iid, item in state.get("incidents", {}).items()
+                  if scope is None or item.get("chat_id") in scope}
         models = dict(state.get("models", {}))
-        entries = dict(self.p.knowledge().get("entries", {}))
+        entries = {} if report_only else dict(self.p.knowledge().get("entries", {}))
         excluded = self.exclusions()
         for ref in reversed(self.metadata()):
             if scope is not None and not set(ref["groups"]) & set(scope):
@@ -191,8 +192,11 @@ class ProtectionRecords:
                     merged[iid] = item
             for key, model in data["models"].items():
                 models.setdefault(key, model)
-            for key, entry in data["entries"].items():
-                entries.setdefault(key, entry)
+            if not report_only:
+                for key, entry in data["entries"].items():
+                    entries.setdefault(key, entry)
+        if report_only:
+            return {"incidents": merged, "models": models, "events": state.get("events", [])}
         return {**state, "incidents": merged, "models": models, "knowledge": {**self.p.knowledge(), "entries": entries}}
 
     async def archive(self, bot, *, force=False, exclude=()):

@@ -627,13 +627,13 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None):
             "data_notes": notes}
 
 
-def daily_protection_data(protection, day, *, state=None, scope=None):
+def daily_protection_data(protection, day, *, state=None, scope=None, start=None, end=None, include_details=True):
     if day is not None:
         return _daily_protection_day_data(protection, day, state=state, scope=scope)
     from collections import defaultdict
     from group_protection import incident_pending, decision_explanation
-    start = datetime.combine(day, clock_time.min, RIYADH).timestamp() if day else float("-inf")
-    end = start + 86400 if day else time.time()+1
+    start = float("-inf") if start is None else start
+    end = time.time()+1 if end is None else end
     within = lambda stamp: isinstance(stamp, (int, float)) and start <= stamp < end
     state = state if state is not None else protection.state() or {}
     events = {e.get("incident_id"): e for e in state.get("events", []) if e.get("incident_id")}
@@ -642,6 +642,7 @@ def daily_protection_data(protection, day, *, state=None, scope=None):
     staff = defaultdict(int)
     staff_execution = defaultdict(lambda: [0, 0, 0])
     details = []
+    matching_cases = 0
     restricted_accounts = set()
     deleted_messages = set()
     paired_messages = set()
@@ -656,6 +657,8 @@ def daily_protection_data(protection, day, *, state=None, scope=None):
         event = events.get(iid, {})
         result = item.get("results", {})
         at, decided, executed = item.get("at"), item.get("decided_at"), item.get("executed_at")
+        if within(at):
+            matching_cases += 1
         action_at = item.get("confirmed_action_at", {})
         disposition, closure = _report_disposition(item)
         detected = within(at) and disposition != "safe"
@@ -687,7 +690,7 @@ def daily_protection_data(protection, day, *, state=None, scope=None):
         incomplete = not closure and item.get("decision") == "violation" and item.get("corrected_decision") != "safe" and (within(decided) or within(executed)) and (
             result.get("delete") is not True or result.get("restrict") is not True
             or item.get("status") in ("action_incomplete", "action_uncertain"))
-        if not any((detected, notified, reviewed, deleted, restricted, incomplete, pending)) and not any(within(t) for t in item.get("related_deletion_at", {}).values()):
+        if not within(at) and not any((detected, notified, reviewed, deleted, restricted, incomplete, pending)) and not any(within(t) for t in item.get("related_deletion_at", {}).values()):
             continue
         group = rows[cid]
         for key, value in (("detected", detected), ("notified", notified), ("reviewed", reviewed),
@@ -712,6 +715,8 @@ def daily_protection_data(protection, day, *, state=None, scope=None):
             action_counts = staff_execution[(cid, actor, name)]
             for index, flag in enumerate((deleted, restricted, incomplete)):
                 action_counts[index] += int(bool(flag))
+        if not include_details or not within(at):
+            continue
         sample = protection.incident_sample(item) or {}
         text = sample.get("text") or sample.get("analysis_text") or sample.get("ocr_text") or ""
         # If the actual incident content has been compacted, do not substitute
@@ -744,12 +749,12 @@ def daily_protection_data(protection, day, *, state=None, scope=None):
                         "truncated": False})
     totals = {key: sum(r[key] for r in rows.values()) for key in metrics}
     details.sort(key=lambda r: r["at"] or 0, reverse=True)
-    return {"date": day.isoformat() if day else "ملخص شامل", "totals": totals,
-            "period": "يوم كامل من 00:00 إلى 23:59 بتوقيت السعودية" if day else "من بداية السجل المحفوظ حتى وقت إعداد التقرير",
+    return {"date": datetime.fromtimestamp(end - 1, RIYADH).strftime("%Y-%m-%d"), "totals": totals,
+            "period": (datetime.fromtimestamp(start, RIYADH).strftime("%Y-%m-%d %H:%M") if start != float("-inf") else "بداية السجل") + " — " + datetime.fromtimestamp(end, RIYADH).strftime("%Y-%m-%d %H:%M") + " بتوقيت السعودية",
             "groups": [(cid, protection.group_title(cid), counts) for cid, counts in sorted(rows.items(), key=lambda x: str(x[0]))],
             "staff": [(protection.group_title(cid), uid, name, count) for (cid, uid, name), count in sorted(staff.items(), key=lambda x:-x[1])],
             "staff_execution": [(protection.group_title(cid), uid, name, count, *staff_execution[(cid, uid, name)]) for (cid, uid, name), count in sorted(staff.items(), key=lambda x:-x[1])],
-            "details": details, "detail_count": len(details)}
+            "details": details, "detail_count": matching_cases}
 
 
 def daily_protection_pdf(data):
@@ -791,18 +796,18 @@ def daily_protection_pdf(data):
                 while pix.width>260 or pix.height>260: pix.shrink(1)
                 logo_xref=page.insert_image(pymupdf.Rect(27,16,91,80),pixmap=pix)
         label(page,(104,19,567,51),OK_IDENTITY,20,"FFFFFF",True)
-        label(page,(104,53,567,83),f"التقرير الأمني الإحصائي  ·  {date}  ·  توقيت السعودية",12,"C9E5F4")
+        label(page,(104,53,567,83),f"{data.get('report_type_label', 'التقرير الأمني الإحصائي')}  ·  {date}  ·  توقيت السعودية",12,"C9E5F4")
         label(page,(28,112,567,144),title,18,blue,True)
         page.draw_line(pymupdf.Point(28,height-36),pymupdf.Point(567,height-36),color=rgb("C2D5E1"))
         recipient = data.get("report_recipient")
         if recipient:
             footer = (f"المستلم: {recipient} · الصفة: {data.get('report_recipient_role', 'غير محددة')} · "
                       f"وقت الإعداد: {data.get('report_generated_at', 'غير متاح')}\n")
-            footer += f"أرشيف رسمي · {archive_ref} · سري للاستخدام الإداري فقط · صفحة {len(doc)}"
+            footer += f"أرشيف رسمي · {archive_ref} · سري — للاستخدام الإداري فقط · صفحة {len(doc)}"
             label(page,(28,height-31,567,height-7),footer,8,"597488")
         else:
             label(page,(28,height-31,567,height-7),
-                  f"أرشيف رسمي · {archive_ref} · سري · صفحة {len(doc)}",10,"597488")
+                  f"أرشيف رسمي · {archive_ref} · سري — للاستخدام الإداري فقط · صفحة {len(doc)}",10,"597488")
         return page
     m=data["totals"]
     daily = data.get("report_scope") == "day"
@@ -985,12 +990,16 @@ class DailyProtectionReports:
         if not self.h["_release_locked"]():
             self.settings().setdefault("first_day", (datetime.now(RIYADH).date()-timedelta(days=1)).isoformat())
             self.settings().setdefault("next_day", self.settings()["first_day"])
+            # Older releases retained only seven delivery days, so absence of
+            # an older claim cannot prove that a report was never sent.
+            self.settings().setdefault("recovery_safe_from", (datetime.now(RIYADH).date()-timedelta(days=1)).isoformat())
             await self.h["save_state_async"]()
         jq = app.job_queue
         if not jq.get_jobs_by_name("ok_protection_daily_midnight"):
             jq.run_daily(self.run, time=clock_time(0,0,tzinfo=RIYADH), name="ok_protection_daily_midnight")
         if not jq.get_jobs_by_name("ok_protection_daily_catchup"):
-            jq.run_repeating(self.run, interval=120, first=10, name="ok_protection_daily_catchup")
+            jq.run_repeating(self.run, interval=300, first=10, name="ok_protection_daily_catchup",
+                             job_kwargs={"coalesce": True, "max_instances": 1, "misfire_grace_time": 120})
 
     async def eligible(self, bot, uid):
         if self.h["_is_bot_owner"](uid):
@@ -1011,11 +1020,27 @@ class DailyProtectionReports:
 
     async def deliver(self, bot, now=None):
         now = now or datetime.now(RIYADH)
-        day = now.astimezone(RIYADH).date() - timedelta(days=1)
+        yesterday = now.astimezone(RIYADH).date() - timedelta(days=1)
         cfg = self.settings()
-        cfg.setdefault("first_day", day.isoformat())
-        # The existing catch-up worker may retry yesterday, never replay an
-        # obsolete cursor's month of reports under a daily delivery label.
+        cfg.setdefault("first_day", yesterday.isoformat())
+        cfg.setdefault("recovery_safe_from", yesterday.isoformat())
+        try:
+            from datetime import date as calendar_date
+            day = max(calendar_date.fromisoformat(cfg.get("next_day", cfg["first_day"])),
+                      calendar_date.fromisoformat(cfg["first_day"]))
+            safe_from = calendar_date.fromisoformat(cfg["recovery_safe_from"])
+        except (ValueError, TypeError):
+            self.h["logger"].warning("daily_protection_invalid_cursor")
+            return
+        if day < safe_from:
+            self.h["logger"].warning("daily_protection_recovery_skipped_unverifiable from=%s to=%s", day, safe_from)
+            day = safe_from
+            cfg["next_day"] = day.isoformat()
+            if not await self.protection.persist(bot):
+                return
+        if day > yesterday:
+            return
+        # At most one missed day per tick; claims prevent uncertain resends.
         date = day.isoformat()
         if day >= now.astimezone(RIYADH).date():
             return
@@ -1026,27 +1051,38 @@ class DailyProtectionReports:
                      if str(uid).isdigit() and isinstance(grant,dict) and grant.get("active") is True}
         delivery=cfg["deliveries"].setdefault(date,{})
         candidates=[uid for uid in sorted(owners|delegates)
-                    if self.recipient_enabled(uid,cfg) and str(uid) not in delivery and await self.eligible(bot,uid)]
+                    if self.recipient_enabled(uid,cfg) and
+                    (str(uid) not in delivery or delivery[str(uid)].get("state") == "cancelled") and
+                    await self.eligible(bot,uid)]
         if not candidates:
             cfg["next_day"] = (day+timedelta(days=1)).isoformat()
             await self.protection.persist(bot, wait_remote=False)
             return
         recipients=candidates
-        state = await self.protection.records.report_state(bot)
         for uid in recipients:
             # Verify the active permission again immediately before transmission.
             if self.h["_release_locked"]() or not self.recipient_enabled(uid,cfg) or not await self.eligible(bot,uid):
                 continue
             scope = await self.protection.console.central_scope(bot, uid)
-            data = daily_protection_data(self.protection, day, state=state, scope=scope)
-            name, role = self.protection.console.report_identity(uid)
-            data.update(report_recipient=name, report_recipient_role=role,
-                        report_generated_at=self.protection.saudi_time(time.time()))
-            pdf_started = time.perf_counter()
-            async with self.protection.console.report_lock:
-                raw = await asyncio.to_thread(daily_protection_pdf, data)
-            self.h["logger"].info("daily_protection_report stage=pdf recipient=%s groups=%s bytes=%s duration_ms=%.1f",
-                                  uid, len(scope), len(raw), (time.perf_counter()-pdf_started)*1000)
+            if not scope:
+                self.h["logger"].warning("daily_protection_report_no_scope recipient=%s date=%s", uid, date)
+                continue
+            console = self.protection.console
+            if console.report_lock.locked() or console.report_busy:
+                self.h["logger"].info("daily_protection_report_deferred reason=worker_busy date=%s", date)
+                return
+            try:
+                from report_process import render
+                pdf_started = time.perf_counter()
+                async with console.report_lock:
+                    payload = await console.report_payload(bot, uid, scope, day=day, kind="daily")
+                    result = await render(payload)
+                raw = result["pdfs"][0]
+                self.h["logger"].info("daily_protection_report stage=pdf recipient=%s groups=%s bytes=%s pages=%s data_ms=%.1f pdf_ms=%.1f duration_ms=%.1f",
+                    uid, len(scope), len(raw), result["pages"], result["data_ms"], result["pdf_ms"], (time.perf_counter()-pdf_started)*1000)
+            except Exception as exc:
+                self.h["logger"].warning("daily_protection_report_build_failed recipient=%s date=%s error=%s", uid, date, type(exc).__name__)
+                continue
             delivery[str(uid)]={"state":"claimed","at":time.time()}
             # Claim durably before send: no duplicate PDF after restart or uncertain API response.
             if not await self.protection.persist(bot):
@@ -1063,17 +1099,16 @@ class DailyProtectionReports:
             rows=[[("📋 المراجعات المعلقة","protect:daily_open")],
                   [("🔕 إيقاف تقاريري اليومية","protect:daily_mute")]]
             try:
-                sent=await bot.send_document(chat_id=uid,document=stream,filename=stream.name,
+                sent=await asyncio.wait_for(bot.send_document(chat_id=uid,document=stream,filename=stream.name,
                    caption=OK_IDENTITY + f"\nتقرير الحماية ليوم {date}\nبتوقيت السعودية | خاص بالإدارة",
-                  reply_markup=self.protection.markup(rows))
+                  reply_markup=self.protection.markup(rows), protect_content=True), timeout=45)
                 delivery[str(uid)]={"state":"sent","at":time.time(),"message_id":sent.message_id}
+                self.h["logger"].info("daily_protection_delivery_confirmed recipient=%s date=%s", uid, date)
             except Exception as exc:
                 # Any uncertain send is never repeated automatically.
                 delivery[str(uid)]={"state":"not_confirmed","at":time.time(),"error":type(exc).__name__}
                 self.h["logger"].warning("daily_protection_delivery_unconfirmed recipient=%s type=%s",uid,type(exc).__name__)
-            for old in sorted(cfg["deliveries"])[:-7]:
-                cfg["deliveries"].pop(old,None)
             await self.protection.persist(bot,wait_remote=False)
-        if all(str(uid) in delivery for uid in candidates):
+        if all(delivery.get(str(uid), {}).get("state") in ("sent", "not_confirmed", "claimed") for uid in candidates):
             cfg["next_day"] = (day+timedelta(days=1)).isoformat()
             await self.protection.persist(bot, wait_remote=False)

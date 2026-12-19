@@ -4098,7 +4098,7 @@ class GroupProtection:
                 await context.bot.send_message(chat_id=actor.id, text=(
                     "<b>🛡️ OK | مركز الرصد والحماية</b>\n\n" + text
                     + "\n\n📍 المجموعة: " + html.escape(str(chat.title or self.group_title(chat.id)))
-                    + f"\n👤 صاحب القرار: <a href=\"tg://user?id={actor.id}\">" + html.escape(str(actor.full_name)) + "</a>"
+                    + f"\n👤 صاحب القرار: <a href=\"tg://user?id={actor.id}\">" + html.escape(str(self.h.get("_owner_display_name", lambda _: "")(actor.id) or actor.full_name)) + "</a>"
                     + "\n" + html.escape(self.h.get("_owner_display_role", lambda _: "")(actor.id) or "المفوض — مسؤول الرصد والحماية")
                     + "\n📅 " + self.saudi_time(time.time())), parse_mode="HTML")
             except Exception as exc:
@@ -6489,7 +6489,7 @@ class GroupProtection:
     ))
 
     def historical_eligible(self, item, uid):
-        if item.get("cancelled") or item.get("context_resolved_by") or item.get("pending_operation") or item.get("status") in ("processing", "action_uncertain"):
+        if item.get("cancelled") or item.get("context_resolved_by") or item.get("pending_operation") or item.get("status") == "processing":
             return False
         return bool(item.get("proof") and incident_pending(item) and not item.get("corrected_decision"))
 
@@ -6510,7 +6510,7 @@ class GroupProtection:
                 continue
             source = self.sources.get(f"{item['chat_id']}:{item['message_id']}")
             # A currently valid and matching source must be processed normally.
-            if source and source.get("proof") == item.get("proof") and item.get("source", {}).get("generation") == self.generation:
+            if source and source.get("proof") == item.get("proof") and item.get("source", {}).get("generation") == self.generation and item.get("status") != "action_uncertain":
                 continue
             if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide"):
                 continue
@@ -6519,7 +6519,17 @@ class GroupProtection:
 
     async def close_historical_batch(self, bot, uid, snapshot, verdict="violation"):
         async with self.decision_locks.setdefault("__historical_batch__", asyncio.Lock()):
-            return await self._close_historical_batch(bot, uid, snapshot, verdict)
+            acquired = []
+            try:
+                # Serialize against individual decisions and corrections too.
+                for iid in sorted({iid for iid, _ in snapshot}):
+                    lock = self.decision_locks.setdefault(iid, asyncio.Lock())
+                    await lock.acquire()
+                    acquired.append(lock)
+                return await self._close_historical_batch(bot, uid, snapshot, verdict)
+            finally:
+                for lock in reversed(acquired):
+                    lock.release()
 
     async def _close_historical_batch(self, bot, uid, snapshot, verdict):
         """Two-phase, fail-closed historical disposition.
@@ -6534,7 +6544,11 @@ class GroupProtection:
             return 0, "release_locked"
         # Resolve first; never overwrite a concurrently corrected or newly executable case.
         changes = []
+        seen = set()
         for iid, proof in snapshot:
+            if iid in seen:
+                continue
+            seen.add(iid)
             item = await self.records.incident(bot, iid)
             if not item or item.get("proof") != proof or not incident_pending(item):
                 continue
@@ -6543,7 +6557,7 @@ class GroupProtection:
             if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide"):
                 continue
             source = self.sources.get(f"{item['chat_id']}:{item['message_id']}")
-            if source and source.get("proof") == proof and (item.get("source") or {}).get("generation") == self.generation and not item.get("target_is_admin"):
+            if source and source.get("proof") == proof and (item.get("source") or {}).get("generation") == self.generation and not item.get("target_is_admin") and item.get("status") != "action_uncertain":
                 continue
             # Never touch incident['results'], status, proof, decision or knowledge.
             changes.append((item, copy.deepcopy(item.get("administrative_closure"))))
@@ -6687,7 +6701,7 @@ class GroupProtection:
                     if not item or item.get("proof") != proof or not incident_pending(item) or item.get("corrected_decision"):
                         skipped += 1
                         reason = "changed_or_already_closed"
-                    elif self.historical_eligible(item, uid) and self.historical_source_missing(item):
+                    elif self.historical_eligible(item, uid) and (self.historical_source_missing(item) or item.get("status") == "action_uncertain"):
                         if await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide"):
                             historical.append((iid, proof))
                             reason = "historical_queued"
@@ -6905,7 +6919,7 @@ class GroupProtection:
             if op not in ("v", "s"):
                 return
             decision = "violation" if op == "v" else "safe"
-            if item.get("target_is_admin") or self.historical_source_missing(item):
+            if item.get("target_is_admin") or self.historical_source_missing(item) or item.get("status") == "action_uncertain":
                 count, reason = await self.close_historical_batch(bot, uid, [(iid, item["proof"])], verdict=decision)
                 await self.cases_page(query, bot, uid, origin["bucket"], origin["page"], origin["scope"], "تم الاعتماد الإداري." if count else "لم يتأكد الحفظ؛ الحالة محفوظة للمراجعة.")
                 return
@@ -6930,7 +6944,7 @@ class GroupProtection:
             elif action == "reporthub":
                 rows = []
                 if await self.console.allowed(bot, uid, "details"):
-                    rows.append([("تقرير الحماية لليوم السابق PDF", "protect:export")])
+                    rows.append([("مركز التقارير الأمنية", "protect:export")])
                 if self.h["_is_bot_owner"](uid):
                     rows.append([("تشغيل وإيقاف التقرير اليومي", "protect:daily_settings")])
                 text = "تقارير الحماية"
@@ -7411,6 +7425,9 @@ class GroupProtection:
             except Exception:
                 self.h["logger"].exception("security_panel_cases_failed")
                 await query.message.reply_text("تعذر فتح قائمة المخالفات. تم تسجيل الخطأ.")
+            return
+        if data[1] == "reports":
+            await self.console.report_action(query, context.bot, uid, data)
             return
         if data[1] in ("daily_open", "daily_mute"):
             if not await self.h["daily_reports"].eligible(context.bot, uid):

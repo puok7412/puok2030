@@ -6237,7 +6237,7 @@ def _permissions_user_names(known_user=None):
 
 
 def _permissions_user_label(uid, names):
-    name = re.sub(r"\s+", " ", _OWNER_IDENTITIES.get(uid, ("", ""))[0] or names.get(uid, "مستخدم غير معروف"))[:40]
+    name = re.sub(r"\s+", " ", _owner_display_name(uid) or _OWNER_IDENTITIES.get(uid, ("", ""))[0] or names.get(uid, "مستخدم غير معروف"))[:40]
     if _is_bot_owner(uid):
         return f"{name} — {_owner_display_role(uid)}"
     return f"{name} — {uid}"
@@ -7995,6 +7995,11 @@ def _owner_display_role(uid):
         if str(uid) == technical:
             return "المدير التنفيذي"
     return "مالك مسجل"
+
+
+def _owner_display_name(uid):
+    role = _owner_display_role(uid)
+    return {"الإدارة العليا": "أبو ثامر الطيب", "المدير التنفيذي": "المهندس بدر"}.get(role, "")
 
 
 def _admin_delegates():

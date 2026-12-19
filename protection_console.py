@@ -14,7 +14,7 @@ from pathlib import Path
 import secrets
 import time
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from r9_security_log import log_suppressed_exception
 
@@ -203,7 +203,10 @@ class ProtectionConsole:
         self.batch_lock = asyncio.Lock()
         self.report_lock = asyncio.Lock()
         self.report_task = None
+        self.report_task_uid = None
         self.report_busy = False
+        self.report_requests = OrderedDict()
+        self.report_date_input = {}
         self.update_cursors = {}
         self.description_value = None
         self.description_at = -300
@@ -340,6 +343,7 @@ class ProtectionConsole:
         if central_scope:
             names = self.h.get("known_chats_admins", {})
             data["delegate_name"] = next((str(v.get(uid) or v.get(str(uid))) for v in names.values() if v.get(uid) or v.get(str(uid))), "حساب الإدارة")[:45]
+            data["delegate_name"] = self.h.get("_owner_display_name", lambda _: "")(uid) or data["delegate_name"]
             data["delegate_role"] = self.h.get("_owner_display_role", lambda _: "مالك مسجل")(uid) if self.h["_is_bot_owner"](uid) else "المفوض — مسؤول الرصد والحماية"
         cutoff = time.time() - 86400
         recent = {}
@@ -1126,6 +1130,29 @@ class ProtectionConsole:
 
     async def input(self, update, context):
         uid = update.effective_user.id
+        if uid in self.report_date_input and update.effective_chat.type == "private":
+            token, expires = self.report_date_input[uid]
+            req = self.report_requests.get(uid)
+            if not req or req["token"] != token or expires < time.monotonic():
+                self.report_date_input.pop(uid, None)
+                await update.effective_message.reply_text("انتهت جلسة اختيار الفترة.")
+                return True
+            try:
+                values = (getattr(update.effective_message, "text", "") or "").split()
+                if len(values) != 2: raise ValueError("two dates required")
+                first, last = (datetime.strptime(value, "%Y-%m-%d").date() for value in values)
+                if first > last or last > datetime.now(ZoneInfo("Asia/Riyadh")).date():
+                    raise ValueError("invalid date range")
+                req["start"] = datetime.combine(first, datetime.min.time(), ZoneInfo("Asia/Riyadh")).timestamp()
+                req["end"] = datetime.combine(last + timedelta(days=1), datetime.min.time(), ZoneInfo("Asia/Riyadh")).timestamp()
+            except (ValueError, OverflowError):
+                await update.effective_message.reply_text("تاريخ غير صحيح؛ أرسل تاريخ البداية ثم النهاية بصيغة YYYY-MM-DD YYYY-MM-DD.")
+                return True
+            self.report_date_input.pop(uid, None)
+            req["revision"] += 1
+            req["preview"] = None
+            await self.report_menu(update.effective_message, uid)
+            return True
         if uid not in self.inputs or update.effective_chat.type != "private":
             return False
         expires, query = self.inputs[uid]
@@ -1221,98 +1248,228 @@ class ProtectionConsole:
         names = self.h.get("_permissions_user_names", lambda: {})()
         owner_names = self.h.get("_OWNER_IDENTITIES", {})
         owner_name = owner_names.get(uid, ("", ""))[0]
-        name = owner_name or names.get(uid) or names.get(str(uid)) or self.p.actor_name(uid)
+        name = self.h.get("_owner_display_name", lambda _: "")(uid) or owner_name or names.get(uid) or names.get(str(uid)) or self.p.actor_name(uid)
         role = (self.h.get("_owner_display_role", lambda _uid: "")(uid)
                 if self.h["_is_bot_owner"](uid) else "المفوض — مسؤول الرصد والحماية")
         return str(name)[:80], role or "مالك مسجل"
 
     async def export(self, query, bot, uid, *, scope=None, application=None):
-        from bot_reports import daily_protection_data, daily_protection_pdf
-        from group_protection import incident_pending
         allowed = await self.allowed(bot, uid, "details")
         allowed = allowed if scope is None else allowed & set(scope)
         if not allowed:
             await query.message.reply_text("🛡️ OK | لا توجد صلاحية تقرير ضمن نطاقك الحالي.")
             return False
-        if self.report_busy or self.report_lock.locked():
-            await query.message.reply_text("🛡️ OK | يجري إعداد تقرير أمني آخر؛ أعد المحاولة بعد اكتماله.")
-            return False
-        await self.report_lock.acquire()
-        self.report_busy = True
-        try:
-            status = await query.message.reply_text(
-                "🛡️ OK | التقرير الأمني\n⏳ بدأ التجهيز في الخلفية؛ سيصل الملف إلى هذه المحادثة عند اكتماله."
-            )
-            runner = self._export_report(bot, uid, allowed, status, daily_protection_data, daily_protection_pdf, incident_pending)
-            self.report_task = (application.create_task(runner, update=query, name="ok_security_pdf")
-                                if application is not None else asyncio.create_task(runner))
-            return True
-        except Exception:
-            self.report_busy = False
-            self.report_task = None
-            self.report_lock.release()
-            raise
+        token = secrets.token_hex(4)
+        now = time.time()
+        self.report_requests[uid] = {"token": token, "expires": time.monotonic()+900,
+            "start": now-86400, "end": now, "scope": set(allowed), "limit": set(allowed),
+            "kind": "summary", "revision": 0, "preview": None}
+        self.report_requests.move_to_end(uid)
+        while len(self.report_requests) > 128:
+            self.report_requests.popitem(last=False)
+        await self.report_menu(query.message, uid)
+        return True
 
-    async def _export_report(self, bot, uid, allowed, status, data_builder, pdf_builder, incident_pending):
+    async def report_menu(self, message, uid, *, notice=""):
+        req = self.report_requests.get(uid)
+        if not req:
+            return
+        token = req["token"]
+        route = lambda action: f"protect:reports:{token}:{action}"
+        riyadh = ZoneInfo("Asia/Riyadh")
+        period = " — ".join(datetime.fromtimestamp(req[key], riyadh).strftime("%Y-%m-%d %H:%M") for key in ("start", "end"))
+        labels = {"summary": "إحصائي مختصر", "detail": "تفصيلي بالمخالفات والأدلة", "staff": "أداء المشرفين"}
+        selected = sorted(req["scope"])
+        group_text = "جميع المجموعات المصرح بها" if req["scope"] == req["limit"] else "، ".join(self.p.group_title(cid)[:35] for cid in selected[:30])
+        if len(selected) > 30 and req["scope"] != req["limit"]:
+            group_text += f"، و{len(selected)-30} أخرى في قائمة الاختيار"
+        text = ("🛡️ OK | مركز التقارير الأمنية\n" + (notice + "\n" if notice else "")
+                + f"الفترة: {period} بتوقيت السعودية\nالمجموعات ({len(selected)}): {group_text}\nالنوع: {labels[req['kind']]}")
+        if req["preview"] is not None:
+            count = req["preview"]
+            text += f"\nالحالات المشمولة: {count}"
+            if req["kind"] == "detail" and count > 100:
+                text += f"\n⚠️ تقرير كبير؛ سيقسم إلى {(count+99)//100} أجزاء مع حفظ الإجماليات."
+        rows = [[("🗓️ تعديل الفترة", route("period")), ("👥 تعديل المجموعات", route("groups:0"))],
+                [("📑 تعديل نوع التقرير", route("kind"))]]
+        if req["preview"] is None:
+            rows.append([("🔎 معاينة التقرير", route("preview"))])
+        else:
+            rows.append([("📄 إنشاء التقرير PDF", route("confirm"))])
+        rows.extend([[("إلغاء الطلب", route("cancel"))], [("العودة إلى اللوحة الأمنية", "protect:home")]])
+        await message.reply_text(text, reply_markup=self.p.markup(rows))
+
+    async def report_action(self, query, bot, uid, data):
+        req = self.report_requests.get(uid)
+        if (not req or len(data) < 4 or data[2] != req["token"]
+                or req["expires"] < time.monotonic()):
+            await query.message.reply_text("انتهى طلب التقرير؛ افتح مركز التقارير مجدداً.")
+            return
+        allowed = await self.allowed(bot, uid, "details")
+        if not req["scope"] <= allowed or not req["limit"] <= allowed or self.h["_release_locked"]():
+            self.report_requests.pop(uid, None)
+            await query.message.reply_text("تغير نطاق صلاحيات التقرير؛ ابدأ طلباً جديداً.")
+            return
+        action = data[3]
+        route = lambda value: f"protect:reports:{req['token']}:{value}"
+        if action == "cancel":
+            self.report_requests.pop(uid, None)
+            self.report_date_input.pop(uid, None)
+            if self.report_task_uid == uid and self.report_task is not None:
+                self.report_task.cancel()
+            await query.message.reply_text("تم إلغاء طلب التقرير.")
+            return
+        if action == "period":
+            rows = [[("آخر 24 ساعة", route("setperiod:1")), ("آخر 7 أيام", route("setperiod:7"))],
+                    [("آخر 30 يوماً", route("setperiod:30")), ("فترة مخصصة", route("custom"))],
+                    [("رجوع", route("menu"))]]
+            await query.message.reply_text("اختر الفترة بتوقيت السعودية:", reply_markup=self.p.markup(rows))
+            return
+        if action == "custom":
+            self.report_date_input[uid] = (req["token"], time.monotonic()+300)
+            await query.message.reply_text("أرسل التاريخين بهذا الشكل: YYYY-MM-DD YYYY-MM-DD\nيشمل التقرير اليومين كاملين بتوقيت السعودية.")
+            return
+        if action == "groups":
+            page = max(0, int(data[4])) if len(data) > 4 and data[4].isdigit() else 0
+            groups = sorted(req["limit"])
+            page = min(page, max(0, (len(groups)-1)//8))
+            rows = [[(("✅ " if cid in req["scope"] else "⬜ ") + self.p.group_title(cid)[:38], route(f"toggle:{cid}:{page}"))] for cid in groups[page*8:page*8+8]]
+            nav = []
+            if page: nav.append(("السابق", route(f"groups:{page-1}")))
+            if (page+1)*8 < len(groups): nav.append(("التالي", route(f"groups:{page+1}")))
+            if nav: rows.append(nav)
+            rows += [[("جميع المجموعات المصرح بها", route("all"))], [("تم", route("menu"))]]
+            await query.message.reply_text("اختر مجموعة واحدة أو عدة مجموعات:", reply_markup=self.p.markup(rows))
+            return
+        if action == "kind":
+            rows = [[("إحصائي مختصر", route("setkind:summary"))], [("تفصيلي بالمخالفات والأدلة", route("setkind:detail"))],
+                    [("أداء المشرفين", route("setkind:staff"))], [("رجوع", route("menu"))]]
+            await query.message.reply_text("اختر نوع التقرير:", reply_markup=self.p.markup(rows))
+            return
+        if action == "setperiod" and len(data) == 5 and data[4] in ("1", "7", "30"):
+            req["end"] = time.time()
+            req["start"] = req["end"] - int(data[4])*86400
+        elif action == "setkind" and len(data) == 5 and data[4] in ("summary", "detail", "staff"):
+            req["kind"] = data[4]
+        elif action == "toggle" and len(data) == 6:
+            try:
+                cid = int(data[4])
+            except ValueError:
+                return
+            if cid not in req["limit"]:
+                return
+            if cid in req["scope"]: req["scope"].remove(cid)
+            else: req["scope"].add(cid)
+        elif action == "all":
+            req["scope"] = set(req["limit"])
+        elif action == "menu":
+            await self.report_menu(query.message, uid)
+            return
+        elif action in ("preview", "confirm"):
+            if not req["scope"]:
+                await self.report_menu(query.message, uid, notice="اختر مجموعة واحدة على الأقل.")
+                return
+            if action == "confirm" and req["preview"] is None:
+                return
+            if self.report_busy or self.report_lock.locked():
+                await query.message.reply_text("يجري إعداد تقرير آخر؛ حاول بعد قليل.")
+                return
+            self.report_busy = True
+            snapshot = {**req, "scope": set(req["scope"])}
+            try:
+                status = await query.message.reply_text("⏳ OK | يجري تجهيز " + ("المعاينة" if action == "preview" else "التقرير") + ".")
+                self.report_task = asyncio.create_task(self._export_report(bot, uid, snapshot, status, preview=action == "preview"))
+                self.report_task_uid = uid
+            except BaseException:
+                self.report_busy = False
+                raise
+            return
+        else:
+            return
+        req["preview"] = None
+        req["revision"] += 1
+        await self.report_menu(query.message, uid)
+
+    async def report_payload(self, bot, uid, scope, *, day=None, start=None, end=None, kind="summary", preview=False):
+        state = await asyncio.wait_for(self.p.records.report_state(bot, scope, report_only=True), timeout=45)
+        central = await self.central_scope(bot, uid)
+        actors = {}
+        for members in self.h.get("known_chats_admins", {}).values():
+            for actor, name in members.items():
+                if isinstance(name, str): actors[str(actor)] = name[:80]
+        name, role = self.report_identity(uid)
+        return {"state": state, "scope": list(scope), "central": list(central & scope),
+                "armed": list(self.p.active_group_ids() & scope), "backup_id": self.h.get("TG_BACKUP_CHAT_ID"),
+                "titles": {str(cid): self.p.group_title(cid) for cid in scope}, "actors": actors,
+                "day": day.isoformat() if day else None, "start": start, "end": end,
+                "kind": kind, "preview": preview,
+                "identity": {"report_recipient": name, "report_recipient_role": role,
+                             "report_generated_at": self.p.saudi_time(time.time())}}
+
+    async def _export_report(self, bot, uid, req, status, *, preview=False):
+        from report_process import render
         started = time.perf_counter()
-        stage = "permission_before_state"
+        stage = "permission"
         completed = False
         try:
-            if self.h["_release_locked"]() or not allowed <= await self.allowed(bot, uid, "details"):
-                await status.edit_text("🛡️ OK | أُلغي إعداد التقرير لأن صلاحية نطاقه لم تعد متاحة.")
-                return
-            stage = "state"
-            state = await self.p.records.report_state(bot, allowed)
-            central = await self.central_scope(bot, uid)
-            state = {**state, "incidents": {iid: item for iid, item in state.get("incidents", {}).items()
-                     if item["chat_id"] in allowed and (item["chat_id"] in central or not incident_pending(item))}}
-            self.h["logger"].info("security_report stage=state uid=%s groups=%s duration_ms=%.1f",
-                                   uid, len(allowed), (time.perf_counter()-started)*1000)
-            if self.h["_release_locked"]() or not allowed <= await self.allowed(bot, uid, "details"):
-                await status.edit_text("🛡️ OK | أُلغي إعداد التقرير لأن صلاحية نطاقه لم تعد متاحة.")
-                return
-            stage = "data"
-            data_started = time.perf_counter()
-            data = data_builder(self.p, None, state=state, scope=allowed)
-            name, role = self.report_identity(uid)
-            data.update(report_recipient=name, report_recipient_role=role,
-                        report_generated_at=self.p.saudi_time(time.time()))
-            self.h["logger"].info("security_report stage=data uid=%s duration_ms=%.1f",
-                                   uid, (time.perf_counter()-data_started)*1000)
-            stage = "pdf"
-            pdf_started = time.perf_counter()
-            raw = await asyncio.to_thread(pdf_builder, data)
-            self.h["logger"].info("security_report stage=pdf uid=%s bytes=%s duration_ms=%.1f",
-                                   uid, len(raw), (time.perf_counter()-pdf_started)*1000)
-            stage = "permission_before_send"
-            if self.h["_release_locked"]() or not allowed <= await self.allowed(bot, uid, "details"):
-                await status.edit_text("🛡️ OK | لم يُرسل التقرير؛ تغيرت صلاحية نطاقه أثناء التجهيز.")
-                return
-            stream = io.BytesIO(raw)
-            stream.name = "OK_security_report.pdf"
-            stage = "send"
-            await bot.send_document(chat_id=uid, document=stream, filename=stream.name,
-                                    caption="🛡️ OK | التقرير الأمني الإحصائي\nسري — للاستخدام الإداري فقط — غير مخصص للنشر\nخاص بالنطاق المصرح")
-            completed = True
-            self.h["logger"].info("security_report stage=sent uid=%s duration_ms=%.1f",
-                                   uid, (time.perf_counter()-started)*1000)
+            async with self.report_lock:
+                scope = req["scope"]
+                if self.h["_release_locked"]() or not scope <= await self.allowed(bot, uid, "details"):
+                    raise PermissionError("scope changed")
+                stage = "state"
+                payload = await self.report_payload(bot, uid, scope, start=req["start"], end=req["end"], kind=req["kind"], preview=preview)
+                self.h["logger"].info("security_report stage=state uid=%s duration_ms=%.1f", uid, (time.perf_counter()-started)*1000)
+                stage = "worker"
+                result = await render(payload)
+                self.h["logger"].info("security_report stage=worker uid=%s data_ms=%.1f pdf_ms=%.1f bytes=%s pages=%s",
+                    uid, result["data_ms"], result.get("pdf_ms", 0), result.get("bytes", 0), result.get("pages", 0))
+                if (self.h["_release_locked"]() or not scope <= await self.allowed(bot, uid, "details")
+                        or not set(payload["central"]) <= await self.central_scope(bot, uid)):
+                    raise PermissionError("scope changed")
+                if preview:
+                    current = self.report_requests.get(uid)
+                    if not current or current["token"] != req["token"] or current["revision"] != req["revision"]:
+                        raise ValueError("request changed")
+                    current["preview"] = result["cases"]
+                    await status.edit_text("اكتملت معاينة التقرير؛ راجع الاختيارات قبل التأكيد.")
+                    await self.report_menu(status, uid)
+                else:
+                    current = self.report_requests.get(uid)
+                    if not current or current["token"] != req["token"] or current["revision"] != req["revision"]:
+                        raise ValueError("request changed")
+                    self.report_requests.pop(uid, None)
+                    stage = "send"
+                    for number, raw in enumerate(result["pdfs"], 1):
+                        if (self.h["_release_locked"]() or not scope <= await self.allowed(bot, uid, "details")
+                                or not set(payload["central"]) <= await self.central_scope(bot, uid)):
+                            raise PermissionError("scope changed")
+                        stream = io.BytesIO(raw)
+                        stream.name = f"OK_security_report_{number}.pdf"
+                        send_started = time.perf_counter()
+                        await asyncio.wait_for(bot.send_document(chat_id=uid, document=stream, filename=stream.name,
+                            caption=f"🛡️ OK | التقرير الأمني — الجزء {number}/{len(result['pdfs'])}\nسري — للاستخدام الإداري فقط",
+                            protect_content=True), timeout=45)
+                        self.h["logger"].info("security_report stage=send uid=%s part=%s bytes=%s duration_ms=%.1f result=confirmed",
+                            uid, number, len(raw), (time.perf_counter()-send_started)*1000)
+                    await status.edit_text("🛡️ OK | اكتمل إرسال التقرير ضمن نطاقك المصرح.")
+                completed = True
+        except asyncio.CancelledError:
             try:
-                await status.edit_text("🛡️ OK | اكتمل التقرير الأمني وأُرسل إليك ضمن نطاقك المصرح.")
-            except Exception as exc:
-                self.h["logger"].warning("security_report_status_update_failed uid=%s error=%s",
-                                          uid, type(exc).__name__)
+                await asyncio.wait_for(status.edit_text("🛡️ OK | أُلغي طلب التقرير."), timeout=5)
+            except Exception:
+                pass
+            raise
         except Exception as exc:
             self.h["logger"].warning("security_report_failed uid=%s stage=%s error=%s duration_ms=%.1f",
                                       uid, stage, type(exc).__name__, (time.perf_counter()-started)*1000)
             try:
-                await status.edit_text("🛡️ OK | تعذر إعداد أو إرسال التقرير الأمني؛ راجع السجل أو أعد المحاولة لاحقاً.")
+                await status.edit_text("🛡️ OK | تعذر إعداد أو إرسال التقرير؛ راجع السجل، أو جرب فترة أقصر أو مجموعات أقل.")
             except Exception as _r9_exc:
                 log_suppressed_exception('protection_console.py._export_report:1307', _r9_exc)
         finally:
             self.report_busy = False
             self.report_task = None
-            if self.report_lock.locked():
-                self.report_lock.release()
+            self.report_task_uid = None
             self.h["logger"].info("security_report_finished uid=%s result=%s duration_ms=%.1f",
                                    uid, "sent" if completed else "not_sent", (time.perf_counter()-started)*1000)
 
