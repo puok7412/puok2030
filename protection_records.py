@@ -174,6 +174,12 @@ class ProtectionRecords:
         if not ref or self.exclusions().get(iid) == ref["sha256"]:
             return None
         data = await self.load(bot, ref)
+        # Another callback may have restored or corrected this case during I/O.
+        state = self.p.state() or {}
+        if iid in state.get("incidents", {}):
+            return state["incidents"][iid]
+        if self.exclusions().get(iid) == ref["sha256"]:
+            return None
         item = copy.deepcopy(data["incidents"][iid])
         if activate:
             # Exception overlay prevents double counting across hot/cold pages.
@@ -236,7 +242,7 @@ class ProtectionRecords:
         entries = {} if report_only else dict(self.p.knowledge().get("entries", {}))
         events = [event for event in state.get("events", [])
                   if scope is None or isinstance(event, dict) and event.get("incident_id") in merged]
-        seen_events = {event.get("incident_id") for event in events if isinstance(event, dict)}
+        seen_events = {json.dumps(event, sort_keys=True, ensure_ascii=False) for event in events if isinstance(event, dict)}
         excluded = self.exclusions()
         for ref in reversed(self.metadata()):
             if scope is not None and not {self._canonical(cid) for cid in ref["groups"]} & set(scope):
@@ -249,9 +255,11 @@ class ProtectionRecords:
                     included.add(iid)
             for event in data.get("events", []):
                 iid = event.get("incident_id") if isinstance(event, dict) else None
-                if iid in included and iid not in seen_events:
-                    events.append(event)
-                    seen_events.add(iid)
+                if iid in included:
+                    event_key = json.dumps(event, sort_keys=True, ensure_ascii=False)
+                    if event_key not in seen_events:
+                        events.append(event)
+                        seen_events.add(event_key)
             for key, model in data["models"].items():
                 models.setdefault(key, model)
             if not report_only:
@@ -274,7 +282,9 @@ class ProtectionRecords:
                 return False
             # Never move a record while its action/notification is in flight.
             busy = {iid for iid, lock in self.p.decision_locks.items() if lock.locked()} | set(exclude)
+            from group_protection import incident_pending
             candidates = sorted((item for iid, item in incidents.items() if iid not in busy
+                                 and not incident_pending(item)
                                  and item.get("status") != "processing" and not item.get("pending_operation")),
                                 key=lambda item: (item.get("at", 0), item["id"]))[:PAGE_RECORDS]
             selected = {item["id"]: copy.deepcopy(item) for item in candidates}
@@ -324,6 +334,9 @@ class ProtectionRecords:
                     return False
                 if [event for event in state["events"] if event.get("incident_id") in selected] != selected_events:
                     return False
+                if any(self.p.decision_locks.get(iid) is not None
+                       and self.p.decision_locks[iid].locked() for iid in selected):
+                    return False
                 originals = {"incidents": {key: incidents[key] for key in selected},
                              "models": {key: models[key] for key in movable_models},
                              "entries": {key: entries[key] for key in movable_entries}}
@@ -337,13 +350,23 @@ class ProtectionRecords:
                 state["events"][:] = [event for event in state["events"] if event.get("incident_id") not in selected]
                 knowledge["revision"] += 1
                 self.p._durable_knowledge_index_key = None
-                if not await self.p.persist(bot):
-                    self.metadata().pop()
+                try:
+                    committed = await self.p.persist(bot)
+                except Exception as exc:
+                    self.h["logger"].warning("protection_records_commit type=%s", type(exc).__name__)
+                    committed = False
+                if not committed:
+                    self.metadata().remove(ref)
                     incidents.update(originals["incidents"])
                     models.update(originals["models"])
                     entries.update(originals["entries"])
                     self.exclusions().update(excluded)
-                    state["events"][:] = previous_events
+                    current_events = list(state["events"])
+                    event_keys = {json.dumps(event, sort_keys=True, ensure_ascii=False) for event in current_events}
+                    state["events"][:] = [event for event in previous_events
+                                           if event.get("incident_id") in selected
+                                           and json.dumps(event, sort_keys=True, ensure_ascii=False) not in event_keys] + current_events
+                    self.p._durable_knowledge_index_key = None
                     await self.h["save_state_async"]()
                     return False
                 self.cache[ref["sha256"]] = document
