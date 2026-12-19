@@ -1,4 +1,4 @@
-﻿"""Additive poll configuration and rendering. No I/O, recounts or migrations."""
+"""Additive poll configuration and rendering. No I/O, recounts or migrations."""
 
 import unicodedata
 

@@ -11,5 +11,7 @@
 !poll_options.py
 !telegram_state_files.py
 !bot_reports.py
+!r9_update_processor.py
+!r9_security_log.py
 !nook.jpg
 !ok_support.jpg

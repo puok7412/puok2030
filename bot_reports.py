@@ -7,6 +7,7 @@ import secrets
 import time
 
 import poll_options
+from r9_security_log import log_suppressed_exception
 
 OK_IDENTITY = "OK | مركز إدارة النشر وحماية المحتوى"
 
@@ -106,7 +107,8 @@ class BotReports:
                 continue
             try:
                 member = await bot.get_chat_member(cid, uid)
-            except Exception:
+            except Exception as _r9_exc:
+                log_suppressed_exception('bot_reports.py.publication_scope:109', _r9_exc)
                 continue
             if member.status in ("creator", "administrator"):
                 allowed.append(cid)
@@ -201,8 +203,8 @@ class BotReports:
             await query.answer("هذه الواجهة قديمة؛ استخدم أحدث قائمة.", show_alert=True)
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('bot_reports.py.callback:204', _r9_exc)
             return
         if query.message.chat_id != uid:
             await query.answer("التقارير في الخاص فقط", show_alert=True)
@@ -407,6 +409,16 @@ RIYADH = ZoneInfo("Asia/Riyadh")
 DAILY_DETAIL_LIMIT = 30
 
 
+def _report_disposition(item):
+    closure = item.get("administrative_closure") or {}
+    if (closure.get("kind") == "historical_verdict_only"
+            and closure.get("phase") == "committed"
+            and closure.get("remote_confirmed") is True
+            and closure.get("verdict") in ("safe", "violation")):
+        return closure["verdict"], closure
+    return item.get("corrected_decision") or item.get("decision"), None
+
+
 def _daily_protection_day_data(protection, day, *, state=None, scope=None):
     """A reporting-only view: unique original messages and independently dated actions."""
     from collections import Counter, defaultdict
@@ -424,6 +436,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None):
     def version_time(item):
         values = [item.get(key) for key in ("at", "decided_at", "executed_at")]
         values += [change.get("at") for change in item.get("corrections", ()) if isinstance(change, dict)]
+        values += [(item.get("administrative_closure") or {}).get("at")]
         return max((stamp(value) or 0 for value in values), default=0)
 
     state = state if state is not None else protection.state() or {}
@@ -456,7 +469,8 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None):
         at = min((value for value in observed if value is not None), default=None)
         if at is None:
             missing["detection_time"] += 1
-        violation = item.get("decision") != "safe" and item.get("corrected_decision") != "safe"
+        disposition, closure = _report_disposition(item)
+        violation = disposition != "safe"
         complete = fully_processed(item) and not incident_pending(item)
         lifetime["detected"] += int(violation)
         lifetime["paired"] += int(complete)
@@ -496,6 +510,14 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None):
                     review_dated |= stamp(change.get("at")) is not None
                     if within(change.get("at")):
                         reviewers.add((change["actor_id"], protection.actor_name(change["actor_id"])))
+            _record_disposition, record_closure = _report_disposition(record)
+            closure_actor = record_closure.get("actor_id") if record_closure else None
+            if type(closure_actor) is int and closure_actor > 0:
+                closure_at = record_closure.get("at")
+                review_signal = True
+                review_dated |= stamp(closure_at) is not None
+                if within(closure_at):
+                    reviewers.add((closure_actor, record_closure.get("actor_name") or protection.actor_name(closure_actor)))
             review_signal |= bool(actor or record.get("notices") or not record.get("decision")
                                   or "sent" in events.get(iid, {}).get("notice_attempts", {}).values())
         # executed_at records the last attempt, not necessarily completion.
@@ -516,7 +538,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None):
         restricted = (result.get("restrict") is True and not item.get("existing_restriction")
                       and within(min(action_times["restrict"], default=None)))
         pending = new_case and incident_pending(item)
-        incomplete = (item.get("decision") == "violation" and violation and not complete
+        incomplete = (not closure and item.get("decision") == "violation" and violation and not complete
                       and (new_case or reviewed or within(item.get("executed_at"))))
         flags = dict(detected=detected, notified=notified, reviewed=reviewed, deleted=deleted,
                      paired=paired, pending=pending, incomplete=incomplete)
@@ -544,13 +566,18 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None):
         categories = {"sexual": "محتوى جنسي", "medical": "إعلانات وثائق طبية", "financial": "إعلان مالي مشبوه",
                       "unsolicited": "إعلان أو بلاغ", "fraud": "اشتباه احتيال", "job": "إعلان توظيف", "abuse": "إساءة"}
         category = next((label for key, label in categories.items() if key in category_key), category_key or "التصنيف غير متاح")
-        decision = item.get("corrected_decision") or item.get("decision")
-        decision_label = {"safe": "محتوى سليم", "violation": "مخالفة معتمدة"}.get(decision, "لم يُحسم القرار")
-        status = "محتوى سليم" if decision == "safe" else "حذف وتقييد مؤكدان" if complete else "إجراء غير مكتمل" if incomplete else "بانتظار المراجعة" if pending else "تم الرصد"
+        decision = disposition
+        decision_label = (('إغلاق تاريخي لمحتوى سليم' if decision == "safe" else 'مخالفة معتمدة إدارياً') if closure else
+                          {"safe": 'محتوى سليم', "violation": 'مخالفة معتمدة'}.get(decision, 'لم يحسم القرار'))
+        if closure:
+            status = ('إغلاق إداري تاريخي: محتوى سليم' if decision == "safe" else 'اعتماد إداري تاريخي؛ لا يثبت حذفاً أو تقييداً')
+        else:
+            status = ('محتوى سليم' if decision == "safe" else 'حذف وتقييد مؤكدان' if complete else
+                      'إجراء غير مكتمل' if incomplete else 'بانتظار المراجعة' if pending else 'تم الرصد')
         row = {"at": at, "cid": cid, "group": protection.group_title(cid), "message_id": mid,
                "user_id": item.get("user_id"), "sender": item.get("sender_name") or "غير متاح",
                "status": status, "decision": decision_label, "category": category,
-               "actor": item.get("execution_actor_name") or item.get("actor_name") or "غير متاح",
+               "actor": (closure.get("actor_name") if closure else None) or item.get("execution_actor_name") or item.get("actor_name") or "غير متاح",
                "notice": "إحالة مؤرخة مؤكدة" if notices else "توقيت الإحالة غير متاح",
                "text": (text[:120] + " [نص مختصر]" if len(text) > 120 else text) or "النص الأصلي غير متاح في السجل",
                "reason": decision_explanation(item.get("review_reason") or ""),
@@ -630,7 +657,8 @@ def daily_protection_data(protection, day, *, state=None, scope=None):
         result = item.get("results", {})
         at, decided, executed = item.get("at"), item.get("decided_at"), item.get("executed_at")
         action_at = item.get("confirmed_action_at", {})
-        detected = within(at) and item.get("decision") != "safe" and item.get("corrected_decision") != "safe"
+        disposition, closure = _report_disposition(item)
+        detected = within(at) and disposition != "safe"
         sent_at = item.get("notice_accepted_at")
         # Old records without acceptance time are estimated only from the
         # original event date, explicitly disclosed in the report.
@@ -646,6 +674,9 @@ def daily_protection_data(protection, day, *, state=None, scope=None):
             if correction.get("actor_id") and within(correction.get("at")):
                 actor = correction["actor_id"]
                 reviewers.add((actor, protection.actor_name(actor)))
+        closure_actor = closure.get("actor_id") if closure else None
+        if type(closure_actor) is int and closure_actor > 0 and within(closure.get("at")):
+            reviewers.add((closure_actor, closure.get("actor_name") or protection.actor_name(closure_actor)))
         reviewed = bool(reviewers)
         deleted = result.get("delete") is True and not item.get("delete_confirmed_absent") and within(action_at.get("delete", executed))
         existing = item.get("existing_restriction") is True or item.get("status") == "deleted_existing_restriction"
@@ -653,7 +684,7 @@ def daily_protection_data(protection, day, *, state=None, scope=None):
         from protection_console import fully_processed
         paired = fully_processed(item) and within(max(action_at.get("delete", executed) or 0, action_at.get("restrict", executed) or 0))
         pending = incident_pending(item) and isinstance(at, (int, float)) and at < end
-        incomplete = item.get("decision") == "violation" and item.get("corrected_decision") != "safe" and (within(decided) or within(executed)) and (
+        incomplete = not closure and item.get("decision") == "violation" and item.get("corrected_decision") != "safe" and (within(decided) or within(executed)) and (
             result.get("delete") is not True or result.get("restrict") is not True
             or item.get("status") in ("action_incomplete", "action_uncertain"))
         if not any((detected, notified, reviewed, deleted, restricted, incomplete, pending)) and not any(within(t) for t in item.get("related_deletion_at", {}).values()):
@@ -695,12 +726,16 @@ def daily_protection_data(protection, day, *, state=None, scope=None):
         categories = {"sexual":"محتوى جنسي","medical":"إعلانات وثائق طبية","financial":"إعلان مالي مشبوه",
                       "unsolicited":"إعلان أو بلاغ","fraud":"اشتباه احتيال"}
         category = next((name for key,name in categories.items() if key in category_key), "مخالفة / بلاغ")
-        status = ("صُححت إلى سليمة" if item.get("corrected_decision") == "safe" else "حذف وقيد مؤكدان" if paired else "حذف مؤكد" if deleted else
-                  "إجراء غير مكتمل" if incomplete else "قرار مشرف" if reviewed else
-                  "بانتظار المراجعة" if pending else "تم الرصد")
+        if closure:
+            status = ('إغلاق إداري تاريخي: محتوى سليم' if disposition == "safe" else 'اعتماد إداري تاريخي؛ لا يثبت حذفاً أو تقييداً')
+        else:
+            status = ('صُححت إلى سليمة' if disposition == "safe" and item.get("corrected_decision") == "safe" else
+                      'حذف وقيد مؤكدان' if paired else 'حذف مؤكد' if deleted else
+                      'إجراء غير مكتمل' if incomplete else 'قرار مشرف' if reviewed else
+                      'بانتظار المراجعة' if pending else 'تم الرصد')
         details.append({"at": at, "cid": cid, "group": protection.group_title(cid),
                         "message_id": mid, "user_id": uid, "sender": item.get("sender_name") or source.get("sender_name") or "غير متاح",
-                        "status": status, "category":category, "actor": item.get("execution_actor_name") or item.get("actor_name") or (protection.actor_name(item["actor_id"]) if item.get("actor_id") else "النظام" if item.get("decision") else "لم يراجع"),
+                        "status": status, "category":category, "actor": (closure.get("actor_name") if closure else None) or item.get("execution_actor_name") or item.get("actor_name") or (protection.actor_name(item["actor_id"]) if item.get("actor_id") else "النظام" if item.get("decision") else "لم يراجع"),
                         "notice": "مؤكد" if notified else "غير مؤكد خلال اليوم",
                         "text": text if text else "النص الأصلي غير متاح في السجل",
                         "reason": decision_explanation(item.get("review_reason") or item.get("free_ai_review", {}).get("reason")),
@@ -759,7 +794,15 @@ def daily_protection_pdf(data):
         label(page,(104,53,567,83),f"التقرير الأمني الإحصائي  ·  {date}  ·  توقيت السعودية",12,"C9E5F4")
         label(page,(28,112,567,144),title,18,blue,True)
         page.draw_line(pymupdf.Point(28,height-36),pymupdf.Point(567,height-36),color=rgb("C2D5E1"))
-        label(page,(28,height-31,567,height-7),f"أرشيف رسمي · {archive_ref} · سري · صفحة {len(doc)}",10,"597488")
+        recipient = data.get("report_recipient")
+        if recipient:
+            footer = (f"المستلم: {recipient} · الصفة: {data.get('report_recipient_role', 'غير محددة')} · "
+                      f"وقت الإعداد: {data.get('report_generated_at', 'غير متاح')}\n")
+            footer += f"أرشيف رسمي · {archive_ref} · سري للاستخدام الإداري فقط · صفحة {len(doc)}"
+            label(page,(28,height-31,567,height-7),footer,8,"597488")
+        else:
+            label(page,(28,height-31,567,height-7),
+                  f"أرشيف رسمي · {archive_ref} · سري · صفحة {len(doc)}",10,"597488")
         return page
     m=data["totals"]
     daily = data.get("report_scope") == "day"
@@ -828,11 +871,29 @@ def daily_protection_pdf(data):
             for rownum,row in enumerate([headers]+body[offset:offset+per_page]):
                 height=36 if rownum==0 else (42 if daily else 54)
                 x=567
+                labels=[]
                 for j,(val,width) in enumerate(zip(row,widths)):
                     left=x-width
                     rect(page,(left,y,x,y+height),blue if rownum==0 else ("EAF4F9" if rownum%2 else "FFFFFF"),"CEDFE8")
-                    label(page,(left+4,y+6,x-4,y+height-3),val,11,"FFFFFF" if rownum==0 else ink,rownum==0,"right" if j==0 else "center")
+                    text=esc(val).replace("\n","<br>")
+                    if rownum==0:
+                        text="<b>"+text+"</b>"
+                    color="FFFFFF" if rownum==0 else ink
+                    align="right" if j==0 else "center"
+                    labels.append(
+                        f'<td style="width:{width-8}px;padding:6px 4px 3px;vertical-align:top">'
+                        f'<div dir="rtl" style="text-align:{align};font-family:sans-serif;font-size:11px;color:#{color};line-height:1.3">{text}</div></td>'
+                    )
                     x=left
+                markup=(
+                    f'<table dir="rtl" style="border-collapse:collapse;table-layout:fixed;width:{sum(widths)}px;margin:0;padding:0">'
+                    f'<tr>{"".join(reversed(labels))}</tr></table>'
+                )
+                spare,scale=page.insert_htmlbox(
+                    pymupdf.Rect(28,y,567,y+height),markup,scale_low=0.7
+                )
+                if spare<0:
+                    raise ValueError(f"daily PDF table row overflow: {spare:.2f}px at scale {scale:.3f}")
                 y+=height
     group_rows=[(name[:70],c["detected"],c["notified"],c["reviewed"],c["deleted"],c["new_restrictions"],c["pending"]) for cid,name,c in data["groups"]]
     if group_rows or not daily:
@@ -918,13 +979,13 @@ class DailyProtectionReports:
         cfg.setdefault("deliveries", {})
         return cfg
 
-    def install(self, app):
+    async def install(self, app):
         # Use daily midnight plus a bounded catch-up for a sleeping/free service.
         # First deployment does not unexpectedly mail yesterday's historical logs.
         if not self.h["_release_locked"]():
             self.settings().setdefault("first_day", (datetime.now(RIYADH).date()-timedelta(days=1)).isoformat())
             self.settings().setdefault("next_day", self.settings()["first_day"])
-            self.h["save_state"](sync=True)
+            await self.h["save_state_async"]()
         jq = app.job_queue
         if not jq.get_jobs_by_name("ok_protection_daily_midnight"):
             jq.run_daily(self.run, time=clock_time(0,0,tzinfo=RIYADH), name="ok_protection_daily_midnight")
@@ -972,27 +1033,30 @@ class DailyProtectionReports:
             return
         recipients=candidates
         state = await self.protection.records.report_state(bot)
-        reports = {}
         for uid in recipients:
             # Verify the active permission again immediately before transmission.
             if self.h["_release_locked"]() or not self.recipient_enabled(uid,cfg) or not await self.eligible(bot,uid):
                 continue
             scope = await self.protection.console.central_scope(bot, uid)
-            key = tuple(sorted(scope))
-            if key not in reports:
-                data = daily_protection_data(self.protection, day, state=state, scope=scope)
-                reports[key] = await asyncio.to_thread(daily_protection_pdf, data)
-            raw = reports[key]
+            data = daily_protection_data(self.protection, day, state=state, scope=scope)
+            name, role = self.protection.console.report_identity(uid)
+            data.update(report_recipient=name, report_recipient_role=role,
+                        report_generated_at=self.protection.saudi_time(time.time()))
+            pdf_started = time.perf_counter()
+            async with self.protection.console.report_lock:
+                raw = await asyncio.to_thread(daily_protection_pdf, data)
+            self.h["logger"].info("daily_protection_report stage=pdf recipient=%s groups=%s bytes=%s duration_ms=%.1f",
+                                  uid, len(scope), len(raw), (time.perf_counter()-pdf_started)*1000)
             delivery[str(uid)]={"state":"claimed","at":time.time()}
             # Claim durably before send: no duplicate PDF after restart or uncertain API response.
             if not await self.protection.persist(bot):
                 delivery.pop(str(uid),None)
-                self.h["save_state"](sync=True)
+                await self.h["save_state_async"]()
                 continue
             if (self.h["_release_locked"]() or not self.recipient_enabled(uid,cfg) or not await self.eligible(bot,uid)
                     or await self.protection.console.central_scope(bot, uid) != scope):
                 delivery[str(uid)]={"state":"cancelled","at":time.time()}
-                self.h["save_state"](sync=True)
+                await self.h["save_state_async"]()
                 continue
             stream=io.BytesIO(raw)
             stream.name=f"OK_Protection_{date}.pdf"

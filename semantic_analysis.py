@@ -469,10 +469,13 @@ def local_policy_category(text, profile, enabled):
 
 def free_visual_overlay(flags, text, profile, reference_enabled):
     if (not flags or not reference_enabled.get("sexual", True)
-            or "sexual" not in flags or free_visual_child_hold(text)
-            or profile.get("protected")):
+            or "sexual" not in flags or free_visual_child_hold(text)):
         return None
     score = flags["sexual"]
+    if profile.get("protected"):
+        # Safe text cannot erase an independent visual signal. Keep mixed
+        # technical, warning, or educational context review-only.
+        return ("suspect", "sexual", "free_ai_visual_protected_context_review")
     # Group policy includes strong suggestive imagery, regardless of the
     # provider's binary flag. Borderline images remain human-review only.
     if score >= .90 or (score >= .70 and local_policy_category(text, profile, reference_enabled) == "sexual"):

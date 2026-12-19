@@ -4,6 +4,7 @@ No independent database, external image service or Telegram startup lives here.
 The pinned preview and full card are two views of ONE ordinary photo message.
 """
 import asyncio
+import copy
 from collections import OrderedDict
 import hashlib
 import html
@@ -13,6 +14,9 @@ from pathlib import Path
 import secrets
 import time
 import math
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from r9_security_log import log_suppressed_exception
 
 CAPABILITIES = {
     "live": "مشاهدة لوحة الرصد والحماية | OK",
@@ -24,6 +28,38 @@ BATCH_LABELS = {"approve": "اعتماد جميع المخالفات", "examples
                 "resume": "إعادة محاولة المعالجة غير المكتملة", "close": "إغلاق الحالات التي انتهت مراجعتها"}
 
 
+def format_admin_access_time(timestamp):
+    """Format a persisted admin-panel grant/revocation time in Riyadh time."""
+    try:
+        value = float(timestamp)
+    except (TypeError, ValueError, OverflowError):
+        value = time.time()
+    return datetime.fromtimestamp(value, timezone.utc).astimezone(
+        ZoneInfo("Asia/Riyadh")
+    ).strftime("%Y-%m-%d %H:%M")
+
+
+async def notify_admin_panel_delegate(bot, uid, *, granted, timestamp, logger):
+    """Notify a delegate after a durable admin-panel grant or revocation."""
+    action_time = format_admin_access_time(timestamp)
+    text = (
+        "\u062a\u0645 \u0645\u0646\u062d\u0643 \u0635\u0641\u0629 \u0645\u0633\u0627\u0639\u062f \u0627\u0644\u0646\u0634\u0631.\n"
+        "\u0627\u0644\u0635\u0641\u0629: \u0645\u0633\u0627\u0639\u062f \u0627\u0644\u0646\u0634\u0631.\n"
+        "\u0627\u0644\u0646\u0637\u0627\u0642: \u062a\u0637\u0628\u0642 \u0625\u0639\u062f\u0627\u062f\u0627\u062a \u0641\u0626\u0629 \u0645\u0633\u0627\u0639\u062f \u0627\u0644\u0646\u0634\u0631\u061b \u0648\u0635\u0644\u0627\u062d\u064a\u0627\u062a \u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0644\u0643\u0644 \u0645\u062c\u0645\u0648\u0639\u0629 \u0648\u0627\u0644\u062f\u0639\u0645 \u0627\u0644\u062a\u0642\u0646\u064a \u0645\u0646\u0641\u0635\u0644\u0629. \u0644\u0627 \u064a\u0645\u0646\u062d \u0625\u062f\u0627\u0631\u0629 \u0625\u0639\u062f\u0627\u062f\u0627\u062a \u0627\u0644\u0646\u0638\u0627\u0645.\n"
+        f"\u062a\u0627\u0631\u064a\u062e \u0627\u0644\u0645\u0646\u062d: {action_time} \u0628\u062a\u0648\u0642\u064a\u062a \u0627\u0644\u0631\u064a\u0627\u0636."
+        if granted else
+        "\u062a\u0645 \u0633\u062d\u0628 \u0635\u0641\u0629 \u0645\u0633\u0627\u0639\u062f \u0627\u0644\u0646\u0634\u0631.\n"
+        "\u0627\u0644\u0646\u0637\u0627\u0642: \u062a\u0639\u0637\u0644 \u0635\u0641\u0629 \u0627\u0644\u0645\u0633\u0627\u0639\u062f; \u0644\u0627 \u062a\u062a\u063a\u064a\u0631 \u062a\u0641\u0648\u064a\u0636\u0627\u062a \u0627\u0644\u062d\u0645\u0627\u064a\u0629 \u0623\u0648 \u0627\u0644\u062f\u0639\u0645 \u0627\u0644\u0645\u0646\u0641\u0635\u0644\u0629. \u0644\u0627 \u064a\u0645\u0646\u062d \u062f\u062e\u0648\u0644 \u0625\u062f\u0627\u0631\u0629 \u0627\u0644\u0646\u0638\u0627\u0645.\n"
+        f"\u062a\u0627\u0631\u064a\u062e \u0627\u0644\u0633\u062d\u0628: {action_time} \u0628\u062a\u0648\u0642\u064a\u062a \u0627\u0644\u0631\u064a\u0627\u0636."
+    )
+    try:
+        await bot.send_message(chat_id=uid, text=text, protect_content=True)
+        return True
+    except Exception as exc:
+        logger.warning("admin_delegate_notice_failed active=%s error=%s", granted, type(exc).__name__)
+        return False
+
+
 def fully_processed(item):
     return (item.get("decision") == "violation" and item.get("corrected_decision") != "safe"
             and item.get("results", {}).get("delete") is True
@@ -31,10 +67,25 @@ def fully_processed(item):
             and not item.get("delete_confirmed_absent"))
 
 
+def delegation_notice_title(security_enabled, support_enabled):
+    if security_enabled and support_enabled:
+        return "تم اعتماد صلاحيات الرصد والحماية والدعم التقني"
+    if security_enabled:
+        return "تم اعتماد صلاحيات الرصد والحماية"
+    if support_enabled:
+        return "تم اعتماد صلاحيات الدعم التقني"
+    return "تم سحب صلاحيات الرصد والحماية والدعم التقني"
+
+
 def case_facts(item):
     from group_protection import incident_pending
-    return (int(item.get("corrected_decision") != "safe" and item.get("decision") != "safe"),
-            int(fully_processed(item) or ((item.get("administrative_closure") or {}).get("verdict") == "violation" and (item.get("administrative_closure") or {}).get("phase") == "committed" and (item.get("administrative_closure") or {}).get("remote_confirmed") is True)), int(incident_pending(item)))
+    closure = item.get("administrative_closure") or {}
+    closed = (closure.get("kind") == "historical_verdict_only"
+              and closure.get("phase") == "committed"
+              and closure.get("remote_confirmed") is True)
+    decision = closure.get("verdict") if closed else item.get("corrected_decision") or item.get("decision")
+    processed = ((decision == "violation") if closed else fully_processed(item))
+    return int(decision != "safe"), int(processed), int(incident_pending(item))
 
 
 def case_stamp(item):
@@ -72,6 +123,13 @@ def render_card(values, *, central=False, protection="", logo=None):
     label((45, 100, 816, 137), "لوحة الرصد والحماية | OK SECURITY CENTER", 22, cyan)
     if values.get("delegate_name"):
         label((45, 137, 816, 170), values["delegate_name"] + " | " + values["delegate_role"] + " • التفويض نشط", 17, green)
+    if values.get("restricted"):
+        box((45, 190, 955, 390), panel)
+        label((80, 225, 920, 292), "لا توجد صلاحيات حماية محددة لهذا الحساب", 30, orange, True, "center")
+        label((90, 300, 910, 350), "تظهر بيانات الحماية بعد اعتماد النطاق", 21, "DFEDF8", False, "center")
+        raw = page.get_pixmap(matrix=fitz.Matrix(1.28, 1.28), alpha=False).tobytes("png")
+        doc.close()
+        return raw
     metrics = [("المخالفات المرصودة", values["detected"], cyan), ("المخالفات المعالجة", values["processed"], green)]
     if values.get("public"):
         metrics.append(("مجموعات تحت الحماية", values["network_groups"], cyan))
@@ -143,6 +201,9 @@ class ProtectionConsole:
         self.confirmations = OrderedDict()
         self.image_cache = OrderedDict()
         self.batch_lock = asyncio.Lock()
+        self.report_lock = asyncio.Lock()
+        self.report_task = None
+        self.report_busy = False
         self.update_cursors = {}
         self.description_value = None
         self.description_at = -300
@@ -212,7 +273,7 @@ class ProtectionConsole:
         if self.h["_is_bot_owner"](uid):
             return groups
         grant = self.h["_admin_delegates"]().get(str(uid))
-        if not isinstance(grant, dict) or grant.get("active") is not True or grant.get("protection_central", True) is not True:
+        if not isinstance(grant, dict) or grant.get("active") is not True or grant.get("protection_central", False) is not True:
             return {cid for cid in groups if self.grants().get(str(uid), {}).get("active") and set(CAPABILITIES) <= set(self.grants().get(str(uid), {}).get("groups", {}).get(str(cid), []))}
         if self.h["_admin_delegates"]().get(str(uid)) is not grant or not grant.get("active"):
             return set()
@@ -249,16 +310,19 @@ class ProtectionConsole:
         scope = await self.allowed(bot, uid, "live")
         central_scope = await self.central_scope(bot, uid)
         if not scope:
-            if not self.always_visible(uid) and not self.h.get("_support_allowed", lambda _: False)(uid):
-                admin_visible, public_visible = self.managers_enabled(), self.public_enabled()
-                # Avoid a Telegram membership lookup if both audiences have the same visibility.
-                if admin_visible == public_visible:
-                    if not admin_visible:
-                        return None
-                else:
-                    manager = await self.is_group_manager(bot, uid)
-                    if not (admin_visible if manager else public_visible):
-                        return None
+            # A panel/delegate or support role is not a security-data grant.
+            # Never let these roles bypass disabled public metrics visibility.
+            if self.always_visible(uid) or self.h.get("_support_allowed", lambda _: False)(uid):
+                return {"restricted": True}
+            admin_visible, public_visible = self.managers_enabled(), self.public_enabled()
+            # Avoid a Telegram membership lookup if both audiences have the same visibility.
+            if admin_visible == public_visible:
+                if not admin_visible:
+                    return None
+            else:
+                manager = await self.is_group_manager(bot, uid)
+                if not (admin_visible if manager else public_visible):
+                    return None
             counts = self.stats() if counts is None else counts
             return {"detected": sum(row[0] for row in counts.values()),
                     "processed": sum(row[1] for row in counts.values()), "public": True,
@@ -291,6 +355,8 @@ class ProtectionConsole:
 
     def caption(self, data):
         value = "🛡️ <b>OK | لوحة الرصد والحماية</b>"
+        if data.get("restricted"):
+            value += "\n\n🔒 لا توجد صلاحيات حماية محددة لهذا الحساب."
         if data.get("detected"):
             ratio = data["processed"] / data["detected"] * 100
             value += f"\n\n📈 <b>نسبة المعالجة: {ratio:.1f}%</b>\nالمرصود: {data['detected']:,} | المعالج: {data['processed']:,}"
@@ -376,7 +442,7 @@ class ProtectionConsole:
         return await self.save_panel(bot, uid)
 
     async def image(self, data):
-        visual = {key: data[key] for key in ("detected", "processed", "pending", "protection", "public", "network_groups", "theme", "layout", "unaccounted", "recent24", "delegate_name", "delegate_role") if key in data}
+        visual = {key: data[key] for key in ("restricted", "detected", "processed", "pending", "protection", "public", "network_groups", "theme", "layout", "unaccounted", "recent24", "delegate_name", "delegate_role") if key in data}
         visual["identity"] = "monitoring_protection_ok_v2"
         key = hashlib.sha256(json.dumps(visual, sort_keys=True).encode()).hexdigest()
         if key not in self.image_cache:
@@ -468,22 +534,22 @@ class ProtectionConsole:
         if mid:
             try:
                 await bot.unpin_chat_message(chat_id=uid, message_id=mid)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('protection_console.py.remove_panel:536', _r9_exc)
             try:
                 await bot.delete_message(chat_id=uid, message_id=mid)
                 record.pop("message_id", None)
             except Exception:
                 try:
                     await bot.edit_message_caption(chat_id=uid, message_id=mid, caption="انتهت صلاحية هذه اللوحة.", reply_markup=None)
-                except Exception:
-                    pass
+                except Exception as _r9_exc:
+                    log_suppressed_exception('protection_console.py.remove_panel:544', _r9_exc)
         if workspace and record.get("workspace_id"):
             try:
                 await bot.delete_message(chat_id=uid, message_id=record["workspace_id"])
                 record.pop("workspace_id", None)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('protection_console.py.remove_panel:550', _r9_exc)
         await self.p.persist(bot, wait_remote=False)
 
     async def update_panel(self, bot, uid, *, explicit=False, counts=None):
@@ -725,8 +791,8 @@ class ProtectionConsole:
                             if record.get("pin_confirmed") and previous and previous != sent.message_id:
                                 try:
                                     await context.bot.delete_message(chat_id=uid, message_id=previous)
-                                except Exception:
-                                    pass
+                                except Exception as _r9_exc:
+                                    log_suppressed_exception('protection_console.py.ox:793', _r9_exc)
 
         except Exception as exc:
             self.h["logger"].warning("security_shortcut_failed uid=%s type=%s", uid, type(exc).__name__)
@@ -762,8 +828,8 @@ class ProtectionConsole:
         if old_mid and old_mid != mid:
             try:
                 await bot.edit_message_reply_markup(chat_id=uid, message_id=old_mid, reply_markup=None)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('protection_console.py.workspace:830', _r9_exc)
         async def edit(**kwargs):
             try:
                 return await self.panel_request(bot, uid, "workspace_edit", bot.edit_message_text,
@@ -866,7 +932,7 @@ class ProtectionConsole:
             grant = draft[0] if draft else self.grants().get(str(target), {})
             delegate = self.h["_admin_delegates"]().get(str(target), {})
             if delegate.get("active"):
-                rows.append([("الإدارة المركزية للحماية: "+("مفعلة" if delegate.get("protection_central", True) else "متوقفة"), f"protect:access:ct:{target}")])
+                rows.append([("الإدارة المركزية للحماية: "+("مفعلة" if delegate.get("protection_central", False) else "متوقفة"), f"protect:access:ct:{target}")])
                 rows.append([("نطاق المساعد المركزي", f"protect:access:central:{target}:0")])
             groups = sorted(self.groups())
             page = min(max(0, page), max(0, (len(groups)-1)//6))
@@ -886,8 +952,8 @@ class ProtectionConsole:
                     member = await asyncio.wait_for(bot.get_chat_member(cid, target), timeout=2)
                     if member.status not in ("left", "kicked") and (member.status != "restricted" or getattr(member, "is_member", False)):
                         return self.p.group_title(cid)
-                except Exception:
-                    pass
+                except Exception as _r9_exc:
+                    log_suppressed_exception('protection_console.py.membership:954', _r9_exc)
             if getattr(query, "data", "").startswith("protect:access:user:"):
                 memberships = [v for v in await asyncio.gather(*(membership(cid) for cid in groups[:32])) if v]
             text = f"تفويض {self.p.actor_name(target)}\nاختر صلاحيات كل مجموعة. المشاهدة لا تمنح التنفيذ."
@@ -906,8 +972,14 @@ class ProtectionConsole:
                 return
             groups = sorted(self.groups())
             if action != "central":
+                prior_scope = {
+                    "protection_central": copy.deepcopy(delegate.get("protection_central")),
+                    "protection_groups": copy.deepcopy(delegate.get("protection_groups")),
+                    "scope_present": ("protection_groups" in delegate),
+                    "central_present": ("protection_central" in delegate),
+                }
                 if action == "ct":
-                    delegate["protection_central"] = not delegate.get("protection_central", True)
+                    delegate["protection_central"] = not delegate.get("protection_central", False)
                 elif action == "all":
                     delegate["protection_groups"] = None
                 else:
@@ -917,8 +989,15 @@ class ProtectionConsole:
                     selected.symmetric_difference_update({cid})
                     delegate["protection_groups"] = sorted(selected)
                 if not await self.p.persist(bot):
-                    delegate["protection_central"] = False
-                    self.h["save_state"](sync=True)
+                    if prior_scope["central_present"]:
+                        delegate["protection_central"] = prior_scope["protection_central"]
+                    else:
+                        delegate.pop("protection_central", None)
+                    if prior_scope["scope_present"]:
+                        delegate["protection_groups"] = prior_scope["protection_groups"]
+                    else:
+                        delegate.pop("protection_groups", None)
+                    await self.h["save_state_async"]()
                 await self.remove_panel(bot, target, workspace=True)
             page = max(0, int(data[-1])) if action in ("central", "cg") else 0
             page = min(page, max(0, (len(groups)-1)//8))
@@ -941,7 +1020,6 @@ class ProtectionConsole:
             target = int(data[3])
             if target <= 0 or self.h["_is_bot_owner"](target):
                 return
-            import copy
             drafts = self.__dict__.setdefault("_grant_drafts", {})
             key = (uid, target)
             settings = self.h["global_settings"]
@@ -978,19 +1056,25 @@ class ProtectionConsole:
             else:
                 current_staff.discard(str(target))
             delegate = self.h["_admin_delegates"]().get(str(target), {})
-            old_central = delegate.get("protection_central", True)
+            old_central = delegate.get("protection_central", False)
+            old_central_present = "protection_central" in delegate
             if not grant.get("active") and delegate.get("active"):
                 delegate["protection_central"] = False
             grant.update(revision=secrets.token_hex(8), actor_id=uid, at=time.time())
             self.grants()[str(target)] = grant
             settings["ok_support_staff"] = sorted(current_staff)
             if not await self.p.persist(bot):
-                if grant.get("active"):
+                if old_grant:
                     self.grants()[str(target)] = old_grant
-                    settings["ok_support_staff"] = old_staff
-                    if delegate.get("active"):
+                else:
+                    self.grants().pop(str(target), None)
+                settings["ok_support_staff"] = old_staff
+                if delegate.get("active"):
+                    if old_central_present:
                         delegate["protection_central"] = old_central
-                self.h["save_state"](sync=True)
+                    else:
+                        delegate.pop("protection_central", None)
+                await self.h["save_state_async"]()
                 self.h["_request_remote_checkpoint"]()
                 await query.message.reply_text("OK | تعذر تأكيد الحفظ. بقيت اختياراتك جاهزة لإعادة الحفظ دون إعادة تحديدها.")
                 return
@@ -999,8 +1083,8 @@ class ProtectionConsole:
             try:
                 chat = await bot.get_chat(target)
                 name = getattr(chat, "full_name", None) or getattr(chat, "first_name", None) or name
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('protection_console.py.access_callback:1085', _r9_exc)
             live_scope = await self.allowed(bot, target, "live")
             support = self.h.get("_support_allowed", lambda _: False)(target)
             lines = []
@@ -1008,17 +1092,18 @@ class ProtectionConsole:
                 scope = await self.allowed(bot, target, cap)
                 if scope:
                     lines.append(f"✓ {label} ({len(scope)} مجموعة)")
+            security_enabled = bool(lines)
             if support:
                 lines.append("✓ إدارة طلبات الدعم التقني والاعتراض")
-            enabled = bool(lines)
+            enabled = security_enabled or support
             rows = []
             if live_scope:
                 rows.append([("🛡️ فتح لوحة الرصد والحماية", "protect:live:invite")])
             if support:
                 rows.append([("📨 مركز الدعم التقني", "oks:staff")])
-            title = "تم اعتماد صلاحياتك الإدارية" if enabled else "تم سحب صلاحياتك الإدارية"
+            title = delegation_notice_title(security_enabled, support)
             body = (f"🛡️ OK | {title}\n━━━━━━━━━━━━\nأهلاً بك، {name} 🌷\n\n"
-                    + ("يسعدنا انضمامك إلى فريق الإدارة.\nالصلاحيات المعتمدة:\n" + "\n".join(lines) if enabled else "تم تحديث نطاق تفويضك ولم تعد لديك صلاحيات إدارية في هذا المركز.")
+                    + ("النطاقات المعتمدة في هذا المركز:\n" + "\n".join(lines) if enabled else "لا توجد صلاحيات رصد أو حماية أو دعم تقني مفعلة في هذا المركز. لم تتغير تفويضات الخدمات الأخرى.")
                     + "\n\nإدارة النشر وحماية المحتوى | OK")
             delivered = False
             try:
@@ -1026,8 +1111,8 @@ class ProtectionConsole:
                 delivered = True
             except Exception as exc:
                 self.h["logger"].warning("delegate_notice_failed type=%s", type(exc).__name__)
-            await bot.send_message(chat_id=uid, text=("🛡️ OK | تأكيد التفويض الإداري\n━━━━━━━━━━━━\n"
-                + f"✅ {title.replace('صلاحياتك', 'الصلاحيات')}\nالمفوض: {name}\nالحفظ: مؤكد\n"
+            await bot.send_message(chat_id=uid, text=("🛡️ OK | تأكيد تحديث التفويض\n━━━━━━━━━━━━\n"
+                + f"✅ {title}\nالمفوض: {name}\nالحفظ: مؤكد\n"
                 + ("إشعار المفوض: تم الإرسال" if delivered else "إشعار المفوض: تعذر الإرسال؛ اطلب منه فتح البوت.")))
             await self.remove_panel(bot, target, workspace=True)
             self.dirty = True
@@ -1056,6 +1141,7 @@ class ProtectionConsole:
         names = self.h.get("_permissions_user_names", lambda: {})()
         accounts = self.h.get("_support_known_accounts", lambda: {})()
         term = value.casefold().lstrip("@").strip()
+        numeric_query = value.isascii() and value.isdecimal()
         matches = {}
         for key in set(map(str, names)) | set(accounts):
             if not key.isdigit():
@@ -1064,15 +1150,18 @@ class ProtectionConsole:
             settings = self.h.get("admin_settings", {}).get(int(key), {})
             name = str(account.get("name") or names.get(int(key)) or names.get(key) or key)
             username = str(account.get("username") or settings.get("username") or "")
-            if term and (term == key or term in name.casefold() or term in username.casefold().lstrip("@")):
+            if (numeric_query and term == key) or (
+                not numeric_query and term
+                and (term in name.casefold() or term in username.casefold().lstrip("@"))
+            ):
                 matches[int(key)] = name
-        if value.isascii() and value.isdecimal() and 0 < int(value) < 2**63:
+        if numeric_query and int(value) not in matches and 0 < int(value) < 2**63:
             try:
                 account = await asyncio.wait_for(context.bot.get_chat(int(value)), timeout=4)
                 if account.type == "private":
                     matches.setdefault(int(value), account.full_name or value)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('protection_console.py.input:1162', _r9_exc)
         origin = getattr(update.effective_message, "forward_origin", None)
         forwarded = getattr(origin, "sender_user", None) or getattr(update.effective_message, "forward_from", None)
         if forwarded and not getattr(forwarded, "is_bot", False):
@@ -1083,7 +1172,8 @@ class ProtectionConsole:
             for cid in sorted(self.groups())[:32]:
                 try:
                     admins = await asyncio.wait_for(context.bot.get_chat_administrators(cid), timeout=2)
-                except Exception:
+                except Exception as _r9_exc:
+                    log_suppressed_exception('protection_console.py.input:1174', _r9_exc)
                     continue
                 for member in admins:
                     user = member.user
@@ -1103,8 +1193,11 @@ class ProtectionConsole:
                 except Exception:
                     return None
         for target, name in sorted(matches.items())[:5]:
-            groups = [g for g in await asyncio.gather(*(identity_group(cid, target) for cid in sorted(self.groups())[:32])) if g]
-            label = f"{name[:25]} — {target} | " + ("، ".join(groups)[:65] if groups else "لم تتأكد العضوية")
+            group_ids = sorted(self.groups())[:32]
+            group_memberships = (await asyncio.gather(
+                *(identity_group(cid, target) for cid in group_ids)
+            ) if group_ids else [])
+            groups = [group for group in group_memberships if group]
             rows.append([(f"{name[:25]} — {target}", f"protect:access:user:{target}:0")])
             identity_lines.append(f"{name} ({target}): " + ("، ".join(groups) if groups else "لم تتأكد العضوية"))
         rows.append([("بحث جديد", "protect:access:input"), ("رجوع إلى المفوضين", "protect:access:list:0")])
@@ -1118,32 +1211,110 @@ class ProtectionConsole:
         if old and old != (sent.chat_id, sent.message_id):
             try:
                 await context.bot.edit_message_reply_markup(chat_id=old[0], message_id=old[1], reply_markup=None)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('protection_console.py.input:1212', _r9_exc)
         if matches:
             self.inputs.pop(uid, None)
         return True
 
-    async def export(self, query, bot, uid, *, scope=None):
+    def report_identity(self, uid):
+        names = self.h.get("_permissions_user_names", lambda: {})()
+        owner_names = self.h.get("_OWNER_IDENTITIES", {})
+        owner_name = owner_names.get(uid, ("", ""))[0]
+        name = owner_name or names.get(uid) or names.get(str(uid)) or self.p.actor_name(uid)
+        role = (self.h.get("_owner_display_role", lambda _uid: "")(uid)
+                if self.h["_is_bot_owner"](uid) else "مفوض الرصد والحماية")
+        return str(name)[:80], role or "الإدارة العليا"
+
+    async def export(self, query, bot, uid, *, scope=None, application=None):
         from bot_reports import daily_protection_data, daily_protection_pdf
         from group_protection import incident_pending
         allowed = await self.allowed(bot, uid, "details")
         allowed = allowed if scope is None else allowed & set(scope)
         if not allowed:
             await query.message.reply_text("🛡️ OK | لا توجد صلاحية تقرير ضمن نطاقك الحالي.")
-            return
-        state = await self.p.records.report_state(bot, allowed)
-        central = await self.central_scope(bot, uid)
-        state = {**state, "incidents": {iid: item for iid, item in state.get("incidents", {}).items()
-                 if item["chat_id"] in allowed and (item["chat_id"] in central or not incident_pending(item))}}
-        data = daily_protection_data(self.p, None, state=state, scope=allowed)
-        raw = await asyncio.to_thread(daily_protection_pdf, data)
-        if not allowed <= await self.allowed(bot, uid, "details"):
-            return
-        stream = io.BytesIO(raw)
-        stream.name = "OK_security_report.pdf"
-        await bot.send_document(chat_id=uid, document=stream, filename=stream.name,
-                                caption="🛡️ OK | التقرير الأمني الإحصائي\nسري — غير مخصص للنشر\nخاص بالنطاق المصرح")
+            return False
+        if self.report_busy or self.report_lock.locked():
+            await query.message.reply_text("🛡️ OK | يجري إعداد تقرير أمني آخر؛ أعد المحاولة بعد اكتماله.")
+            return False
+        await self.report_lock.acquire()
+        self.report_busy = True
+        try:
+            status = await query.message.reply_text(
+                "🛡️ OK | التقرير الأمني\n⏳ بدأ التجهيز في الخلفية؛ سيصل الملف إلى هذه المحادثة عند اكتماله."
+            )
+            runner = self._export_report(bot, uid, allowed, status, daily_protection_data, daily_protection_pdf, incident_pending)
+            self.report_task = (application.create_task(runner, update=query, name="ok_security_pdf")
+                                if application is not None else asyncio.create_task(runner))
+            return True
+        except Exception:
+            self.report_busy = False
+            self.report_task = None
+            self.report_lock.release()
+            raise
+
+    async def _export_report(self, bot, uid, allowed, status, data_builder, pdf_builder, incident_pending):
+        started = time.perf_counter()
+        stage = "permission_before_state"
+        completed = False
+        try:
+            if self.h["_release_locked"]() or not allowed <= await self.allowed(bot, uid, "details"):
+                await status.edit_text("🛡️ OK | أُلغي إعداد التقرير لأن صلاحية نطاقه لم تعد متاحة.")
+                return
+            stage = "state"
+            state = await self.p.records.report_state(bot, allowed)
+            central = await self.central_scope(bot, uid)
+            state = {**state, "incidents": {iid: item for iid, item in state.get("incidents", {}).items()
+                     if item["chat_id"] in allowed and (item["chat_id"] in central or not incident_pending(item))}}
+            self.h["logger"].info("security_report stage=state uid=%s groups=%s duration_ms=%.1f",
+                                   uid, len(allowed), (time.perf_counter()-started)*1000)
+            if self.h["_release_locked"]() or not allowed <= await self.allowed(bot, uid, "details"):
+                await status.edit_text("🛡️ OK | أُلغي إعداد التقرير لأن صلاحية نطاقه لم تعد متاحة.")
+                return
+            stage = "data"
+            data_started = time.perf_counter()
+            data = data_builder(self.p, None, state=state, scope=allowed)
+            name, role = self.report_identity(uid)
+            data.update(report_recipient=name, report_recipient_role=role,
+                        report_generated_at=self.p.saudi_time(time.time()))
+            self.h["logger"].info("security_report stage=data uid=%s duration_ms=%.1f",
+                                   uid, (time.perf_counter()-data_started)*1000)
+            stage = "pdf"
+            pdf_started = time.perf_counter()
+            raw = await asyncio.to_thread(pdf_builder, data)
+            self.h["logger"].info("security_report stage=pdf uid=%s bytes=%s duration_ms=%.1f",
+                                   uid, len(raw), (time.perf_counter()-pdf_started)*1000)
+            stage = "permission_before_send"
+            if self.h["_release_locked"]() or not allowed <= await self.allowed(bot, uid, "details"):
+                await status.edit_text("🛡️ OK | لم يُرسل التقرير؛ تغيرت صلاحية نطاقه أثناء التجهيز.")
+                return
+            stream = io.BytesIO(raw)
+            stream.name = "OK_security_report.pdf"
+            stage = "send"
+            await bot.send_document(chat_id=uid, document=stream, filename=stream.name,
+                                    caption="🛡️ OK | التقرير الأمني الإحصائي\nسري — للاستخدام الإداري فقط — غير مخصص للنشر\nخاص بالنطاق المصرح")
+            completed = True
+            self.h["logger"].info("security_report stage=sent uid=%s duration_ms=%.1f",
+                                   uid, (time.perf_counter()-started)*1000)
+            try:
+                await status.edit_text("🛡️ OK | اكتمل التقرير الأمني وأُرسل إليك ضمن نطاقك المصرح.")
+            except Exception as exc:
+                self.h["logger"].warning("security_report_status_update_failed uid=%s error=%s",
+                                          uid, type(exc).__name__)
+        except Exception as exc:
+            self.h["logger"].warning("security_report_failed uid=%s stage=%s error=%s duration_ms=%.1f",
+                                      uid, stage, type(exc).__name__, (time.perf_counter()-started)*1000)
+            try:
+                await status.edit_text("🛡️ OK | تعذر إعداد أو إرسال التقرير الأمني؛ راجع السجل أو أعد المحاولة لاحقاً.")
+            except Exception as _r9_exc:
+                log_suppressed_exception('protection_console.py._export_report:1307', _r9_exc)
+        finally:
+            self.report_busy = False
+            self.report_task = None
+            if self.report_lock.locked():
+                self.report_lock.release()
+            self.h["logger"].info("security_report_finished uid=%s result=%s duration_ms=%.1f",
+                                   uid, "sent" if completed else "not_sent", (time.perf_counter()-started)*1000)
 
     def eligible_retry(self, item):
         return not self.exclusion_reasons(item, "resume")

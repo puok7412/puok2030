@@ -22,6 +22,7 @@ import media_analysis
 import telegram_state_files as state_files
 from bot_reports import BotReports, DailyProtectionReports
 from group_protection import GroupProtection, api_failure, decision_explanation
+from protection_console import format_admin_access_time, notify_admin_panel_delegate
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field
@@ -49,6 +50,8 @@ from telegram.ext import (
     ContextTypes,
     filters,
 )
+from r9_update_processor import ChatSerialUpdateProcessor
+from r9_security_log import log_suppressed_exception
 
 # =============================
 # Logging (Render/Uvicorn friendly)
@@ -178,6 +181,8 @@ for _library_log in ("telegram", "httpx", "httpcore", "apscheduler"):
 
 # ==== Concurrency defaults ====
 MAX_CONCURRENCY = int(os.getenv("MAX_CONCURRENCY", "5"))
+UPDATE_CONCURRENCY = max(1, min(MAX_CONCURRENCY, 5))
+UPDATE_QUEUE_SIZE = 256
 PER_CHAT_TIMEOUT = int(os.getenv("PER_CHAT_TIMEOUT", "25"))
 TELEGRAM_REMOTE_PERSISTENCE = os.getenv("TELEGRAM_REMOTE_PERSISTENCE", "0") == "1"
 
@@ -190,7 +195,13 @@ _WEBHOOK_HEADER_BOUND = False
 # FastAPI & Telegram
 # =============================
 app = FastAPI()
-application = ApplicationBuilder().token(TOKEN).build()
+application = (
+    ApplicationBuilder()
+    .token(TOKEN)
+    .update_queue(asyncio.Queue(maxsize=UPDATE_QUEUE_SIZE))
+    .concurrent_updates(ChatSerialUpdateProcessor(UPDATE_CONCURRENCY))
+    .build()
+)
 
 # =============================
 # Time helpers (KSA)
@@ -200,7 +211,10 @@ GRANT_TTL_MINUTES = 30
 
 # أعلى الملف مرة واحدة:
 _SAVE_LOCK = threading.RLock()
+_SAVE_ASYNC_LOCK = asyncio.Lock()
 _SAVE_TASK = None
+_SAVE_REQUEST_VERSION = 0
+_SAVE_REMOTE_REQUESTED = False
 _STATE_WRITES_ALLOWED = True
 _LAST_FILE_CHECKPOINT = None
 _PERSIST_EXTRAS = {}
@@ -288,7 +302,7 @@ _ACTIVE_ADMIN_UI = {}  # user_id -> (chat_id, message_id); routing state only
 # =============================
 # Persistence & Panel constants
 # =============================
-OK_ADMIN_SECRET_REGEX = r"(?i)^\s*ok2030x\s*$"  # Private admin panel, case-insensitive
+ADMIN_PANEL_TRIGGER_REGEX = r"(?i)^\s*ok2030x\s*$"  # Private admin panel, case-insensitive
 OK_ONLY_REGEX = r"(?i)^\s*ok\s*$"  # يطابق ok فقط
 
 BACKUP_FILENAME = "puok-backup.json"  # اسم واضح للملف داخل تيليجرام
@@ -303,7 +317,9 @@ except Exception:
 # مهدئ لضغط زر النسخ اليدوي لتفادي الضغط المزدوج
 
 # مسار الحفظ (قابل للكتابة على Render)
-STATE_PATH = os.getenv("STATE_PATH", "/tmp/publisher_state.json")
+STATE_PATH = os.getenv(
+    "STATE_PATH", os.path.join(tempfile.gettempdir(), "publisher_state.json")
+)
 
 # Voting controls are attached to the publication itself. Legacy prompt mappings
 # remain readable so old backups and historical message associations are safe.
@@ -417,96 +433,146 @@ def _walk_from_jsonable(x):
     return x
 
 
-def save_state(*, sync: bool = False, remote: bool = True):
-    """Coalesce ordinary saves; critical mutations use a durable atomic save.
+def _write_persist_snapshot(data, *, remote=True, loop=None):
+    """Atomically serialize an already-frozen snapshot outside the event loop."""
+    global _HAS_TRUSTED_STATE, _LAST_FILE_CHECKPOINT
+    temp_path = None
+    request_remote = False
+    try:
+        with _SAVE_LOCK:
+            absolute_path = os.path.abspath(STATE_PATH)
+            metadata = data["_state_meta"]
+            fingerprint = (
+                metadata["sha256"],
+                hashlib.sha256(
+                    json.dumps(metadata, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                ).hexdigest(),
+            )
+            if _LAST_FILE_CHECKPOINT and _LAST_FILE_CHECKPOINT[:2] == (
+                absolute_path, fingerprint
+            ):
+                try:
+                    current = os.stat(absolute_path)
+                    signature = (current.st_mtime_ns, current.st_size, current.st_ino)
+                    if signature == _LAST_FILE_CHECKPOINT[2]:
+                        request_remote = remote
+                        _HAS_TRUSTED_STATE = True
+                        return True
+                except OSError:
+                    pass
+            directory = os.path.dirname(absolute_path)
+            os.makedirs(directory, exist_ok=True)
+            fd, temp_path = tempfile.mkstemp(
+                prefix=".publisher-state-", suffix=".tmp", dir=directory
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(data, stream, ensure_ascii=False, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, absolute_path)
+            temp_path = None
+            try:
+                current = os.stat(absolute_path)
+                _LAST_FILE_CHECKPOINT = (
+                    absolute_path, fingerprint,
+                    (current.st_mtime_ns, current.st_size, current.st_ino),
+                )
+            except OSError:
+                _LAST_FILE_CHECKPOINT = None
+        _HAS_TRUSTED_STATE = True
+        request_remote = remote
+        return True
+    except Exception:
+        logger.exception("save_state failed; previous state file retained")
+        return False
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        if request_remote:
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(_request_remote_checkpoint)
+            else:
+                _request_remote_checkpoint()
 
-    Snapshots and writes run together on the event loop, so an older worker
-    cannot overwrite a newer synchronous save. A failed write keeps the old file.
-    """
-    global _SAVE_TASK
+
+async def save_state_async(*, remote=True):
+    """Freeze state on the event loop, then write/fsync it on a worker thread."""
+    if not _STATE_WRITES_ALLOWED:
+        logger.error("State writes disabled: recovery has not succeeded")
+        return False
+    try:
+        async with _SAVE_ASYNC_LOCK:
+            snapshot = build_persist_snapshot()
+            loop = asyncio.get_running_loop()
+            write_task = asyncio.create_task(
+                asyncio.to_thread(
+                    _write_persist_snapshot, snapshot, remote=remote, loop=loop
+                )
+            )
+            try:
+                return await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                # Cancelling to_thread does not stop the worker. Keep the async
+                # serialization lock until its atomic replace has completed.
+                try:
+                    await asyncio.shield(write_task)
+                except Exception:
+                    logger.exception("state writer failed during cancellation")
+                raise
+    except Exception:
+        logger.exception("async save snapshot failed; previous state file retained")
+        return False
+
+
+def save_state(*, sync: bool = False, remote: bool = True):
+    """Schedule a coalesced save, or synchronously commit for non-async callers."""
+    global _SAVE_TASK, _SAVE_REQUEST_VERSION, _SAVE_REMOTE_REQUESTED
     if not _STATE_WRITES_ALLOWED:
         logger.error("State writes disabled: recovery has not succeeded")
         return False
 
     def write_now():
-        global _HAS_TRUSTED_STATE, _LAST_FILE_CHECKPOINT
-        temp_path = None
         try:
-            with _SAVE_LOCK:
-                data = build_persist_snapshot()
-                absolute_path = os.path.abspath(STATE_PATH)
-                metadata = data["_state_meta"]
-                fingerprint = (
-                    metadata["sha256"],
-                    hashlib.sha256(
-                        json.dumps(metadata, sort_keys=True, ensure_ascii=False).encode(
-                            "utf-8"
-                        )
-                    ).hexdigest(),
-                )
-                if _LAST_FILE_CHECKPOINT and _LAST_FILE_CHECKPOINT[:2] == (
-                    absolute_path,
-                    fingerprint,
-                ):
-                    try:
-                        current = os.stat(absolute_path)
-                        signature = (
-                            current.st_mtime_ns,
-                            current.st_size,
-                            current.st_ino,
-                        )
-                        if signature == _LAST_FILE_CHECKPOINT[2]:
-                            if remote:
-                                _request_remote_checkpoint()
-                            return True
-                    except OSError:
-                        pass
-                directory = os.path.dirname(os.path.abspath(STATE_PATH))
-                os.makedirs(directory, exist_ok=True)
-                fd, temp_path = tempfile.mkstemp(
-                    prefix=".publisher-state-", suffix=".tmp", dir=directory
-                )
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    json.dump(data, stream, ensure_ascii=False, allow_nan=False)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temp_path, STATE_PATH)
-                temp_path = None
-                try:
-                    current = os.stat(absolute_path)
-                    _LAST_FILE_CHECKPOINT = (
-                        absolute_path,
-                        fingerprint,
-                        (current.st_mtime_ns, current.st_size, current.st_ino),
-                    )
-                except OSError:
-                    # Caching is optional; a completed atomic commit stays successful.
-                    _LAST_FILE_CHECKPOINT = None
-            _HAS_TRUSTED_STATE = True
-            if remote:
-                _request_remote_checkpoint()
-            return True
+            snapshot = build_persist_snapshot()
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            return _write_persist_snapshot(snapshot, remote=remote, loop=loop)
         except Exception:
             logger.exception("save_state failed; previous state file retained")
             return False
-        finally:
-            if temp_path is not None:
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
 
     async def deferred_save():
-        global _SAVE_TASK
+        global _SAVE_TASK, _SAVE_REMOTE_REQUESTED
         try:
             # A single bounded delay: continuous requests cannot starve saving.
             await asyncio.sleep(_SAVE_DEBOUNCE)
-            write_now()
+            while True:
+                version = _SAVE_REQUEST_VERSION
+                remote_requested = _SAVE_REMOTE_REQUESTED
+                _SAVE_REMOTE_REQUESTED = False
+                saved = await save_state_async(remote=remote_requested)
+                if not saved:
+                    _SAVE_REMOTE_REQUESTED = True
+                    return
+                if version == _SAVE_REQUEST_VERSION:
+                    return
         finally:
             if _SAVE_TASK is asyncio.current_task():
                 _SAVE_TASK = None
 
     if sync:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            logger.error("Synchronous state save refused on event loop; await save_state_async")
+            return False
         if _SAVE_TASK is not None and not _SAVE_TASK.done():
             _SAVE_TASK.cancel()
         _SAVE_TASK = None
@@ -515,6 +581,8 @@ def save_state(*, sync: bool = False, remote: bool = True):
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return write_now()
+    _SAVE_REQUEST_VERSION += 1
+    _SAVE_REMOTE_REQUESTED = _SAVE_REMOTE_REQUESTED or remote
     if _SAVE_TASK is None or _SAVE_TASK.done():
         _SAVE_TASK = loop.create_task(deferred_save())
     return True
@@ -556,7 +624,8 @@ def _unpack_tuple_keys(d: Dict[str, Any]) -> Dict[tuple, Any]:
             else:
                 continue
             out[(int(str(a).strip()), int(str(b).strip()))] = v
-        except Exception:
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py._unpack_tuple_keys:626', _r9_exc)
             continue
     return out
 
@@ -1520,11 +1589,11 @@ class Session:
 # =============================
 # Settings & helper getters
 # =============================
-def _commit_mapping_changes(mapping, **changes):
+async def _commit_mapping_changes(mapping, **changes):
     previous = {key: copy.deepcopy(mapping[key]) for key in changes if key in mapping}
     missing = set(changes) - set(mapping)
     mapping.update(changes)
-    if save_state(sync=True):
+    if await save_state_async():
         return True
     for key in changes:
         if key in missing:
@@ -1732,7 +1801,7 @@ async def _commit_admin_change(context, message, mapping, *, actor_id=None, remo
     removed = {key: copy.deepcopy(mapping[key]) for key in remove_fields if key in mapping}
     for key in remove_fields:
         mapping.pop(key, None)
-    if not _commit_mapping_changes(mapping, **changes):
+    if not await _commit_mapping_changes(mapping, **changes):
         mapping.update(removed)
         await message.reply_text("\u26a0\ufe0f \u062a\u0639\u0630\u0651\u0631 \u062d\u0641\u0638 \u0627\u0644\u062a\u063a\u064a\u064a\u0631. \u0628\u0642\u064a \u0627\u0644\u0625\u0639\u062f\u0627\u062f \u0627\u0644\u0633\u0627\u0628\u0642 \u0641\u0639\u0627\u0644\u064b\u0627.")
         return False
@@ -1884,7 +1953,6 @@ def _campaign_reactions_allowed(campaign_id):
 
 
 def _user_controls_keyboard(uid):
-    settings = admin_settings.get(uid, {})
     fields = {
         "publishing_enabled": "النشر",
         "tools_enabled": "أدوات النشر",
@@ -2326,8 +2394,8 @@ async def push_panel(
                 await context.bot.edit_message_reply_markup(
                     chat_id=chat_id, message_id=preview_id, reply_markup=None
                 )
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.push_panel:2395', _r9_exc)
         sess.preview_action_msg_id = None
 
     old_panel_id = getattr(sess, "panel_msg_id", None)
@@ -2352,8 +2420,8 @@ async def push_panel(
     if old_panel_id and old_panel_id != m.message_id:
         try:
             await context.bot.edit_message_reply_markup(chat_id=chat_id, message_id=old_panel_id, reply_markup=None)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.push_panel:2421', _r9_exc)
 
 
 _POLL_UI_LOCKS = {}
@@ -2874,7 +2942,7 @@ def _md_escape(s: str) -> str:
     )
 
 
-async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE, *, from_start=False):
+async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE):
     user_id = user.id
     if _release_locked():
         await context.bot.send_message(
@@ -3013,8 +3081,8 @@ async def cmd_temp_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin_in_chat(context, chat.id, granter.id):
         try:
             await update.message.reply_text("🚫 هذا الأمر للمشرفين فقط.")
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.cmd_temp_ok:3082', _r9_exc)
         return
 
     if (
@@ -3100,22 +3168,22 @@ async def cmd_temp_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=kb,
             )
             _temp_ok_dm_sent.add(key)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.cmd_temp_ok:3169', _r9_exc)
 
     # حذف رسالة المجموعة تلقائيًا عند انتهاء الوقت
     async def _delete_when_expired(ctx: ContextTypes.DEFAULT_TYPE):
         try:
             await ctx.bot.delete_message(chat_id=chat.id, message_id=sent.message_id)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py._delete_when_expired:3176', _r9_exc)
 
     delay = max(0, int((expires - datetime.utcnow()).total_seconds()))
     try:
         context.application.job_queue.run_once(_delete_when_expired, when=delay)
-    except Exception:
+    except Exception as _r9_exc:
         # في حال عدم توفر JobQueue لأي سبب، نتجاهل الحذف التلقائي بأمان
-        pass
+        log_suppressed_exception('main.py.cmd_temp_ok:3182', _r9_exc)
 
     save_state()
 
@@ -3149,7 +3217,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if isinstance(delegate, dict) and delegate.get("active") is True:
                 authorized = await _is_current_group_admin(context.bot, user.id)
         if authorized:
-            await start_publishing_session(user, context, from_start=True)
+            await start_publishing_session(user, context)
             await protection.console.public_message(update, context)
             return
 
@@ -3191,7 +3259,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_state()
         return
 
-    await start_publishing_session(user, context, from_start=True)
+    await start_publishing_session(user, context)
 
     start_tokens.pop(token, None)
     save_state()
@@ -3267,8 +3335,8 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     ):
         try:
             await msg.reply_text("🔒 النشر متاح لأعضاء القائمة البيضاء فقط.")
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_admin_input:3336', _r9_exc)
         return
 
     # التحقق من حالة الجلسة الصالحة لاستقبال المحتوى
@@ -3427,8 +3495,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = str(e).lower()
         if "too old" in msg or "invalid" in msg:
             return
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py.on_button:3496', _r9_exc)
 
     user_id = query.from_user.id
     s = get_settings(user_id)
@@ -3467,8 +3535,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("هذه القائمة قديمة. استخدم أحدث قائمة.", show_alert=True)
         try:
             await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.on_button:3536', _r9_exc)
         return
 
     feature = _publishing_button_feature(data)
@@ -3526,8 +3594,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("هذه القائمة قديمة. افتح أحدث قائمة.", show_alert=True)
         try:
             await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.on_button:3595', _r9_exc)
         return
 
     if data in ("back_main", "preview", "publish", "choose_chats", "schedule_menu"):
@@ -3609,8 +3677,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if message_id and message_id != query.message.message_id:
                 try:
                     await context.bot.delete_message(chat_id=user_id, message_id=message_id)
-                except Exception:
-                    pass
+                except Exception as _r9_exc:
+                    log_suppressed_exception('main.py.on_button:3678', _r9_exc)
         sessions.pop(user_id, None)
         try:
             await query.edit_message_text(text="✅ تم إنهاء جلسة النشر وإزالة المسودة من الجلسة.", reply_markup=None)
@@ -3679,8 +3747,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.delete_message(
                 chat_id=user_id, message_id=query.message.message_id
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.on_button:3748', _r9_exc)
         await push_panel(
             context,
             user_id,
@@ -3837,8 +3905,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.delete_message(
                     chat_id=query.message.chat_id, message_id=query.message.message_id
                 )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.on_button:3906', _r9_exc)
         await delete_picker_if_any(context, user_id, sess)
         sess.stage = "ready_options"
         await push_panel(context, user_id, sess, "🎛️ عدنا للخيارات.")
@@ -3937,8 +4005,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     msgs.append(f"🚫 محظور لك النشر على: {names}")
                 if msgs:
                     await query.message.reply_text("\n".join(msgs))
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.on_button:4006', _r9_exc)
 
             if not sess.chosen_chats:
                 await query.message.reply_text(
@@ -3970,16 +4038,16 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         s_user.get("last_reactions_style", "thumbs"),
                     )
                     globals()["campaign_styles"][sess.campaign_id] = style
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.on_button:4039', _r9_exc)
 
             # استخدم نص الدعوة من لوحة المسؤول إن تم تحديده
             try:
                 rp = global_settings.get("reaction_prompt_text")
                 if rp:
                     s_user["reaction_prompt_text"] = rp
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.on_button:4047', _r9_exc)
 
             save_state()
 
@@ -3989,7 +4057,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sess.use_reactions
             )
             sess.stage = "publishing"
-            if not save_state(sync=True):
+            if not await save_state_async():
                 sess.stage = "ready_options"
                 raise RuntimeError("Could not persist publication intent")
             if not await _confirm_remote_state(context.bot):
@@ -4055,8 +4123,8 @@ async def _publish_and_report(
                 )
                 sess.preview_action_msg_id = None
                 save_state()
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py._publish_and_report:4124', _r9_exc)
 
     # أعد نتيجة موجزة للمالك
     result_text = (
@@ -4075,8 +4143,8 @@ async def _publish_and_report(
 
     try:
         await context.bot.send_message(chat_id=user_id, text=result_text)
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py._publish_and_report:4144', _r9_exc)
 
     # أرسل لوحة الحملة (إن وُجدت حملة) وربما لمن منح التصريح
     try:
@@ -4087,8 +4155,8 @@ async def _publish_and_report(
                 sess.campaign_id,
                 also_to=getattr(sess, "granted_by", None),
             )
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py._publish_and_report:4156', _r9_exc)
 
     # جدولة الإعادات إن مطابقة للشروط
     try:
@@ -4125,7 +4193,7 @@ async def _publish_and_report(
             sessions.pop(user_id, None)
     else:
         sess.stage = "ready_options"
-    save_state(sync=True)
+    await save_state_async()
     if not await _confirm_remote_state(context.bot):
         await context.bot.send_message(
             chat_id=user_id,
@@ -4210,8 +4278,8 @@ async def send_campaign_panel(
         await context.bot.send_message(
             chat_id=user_id, text=f"📋 لوحة المنشور #{campaign_id}", reply_markup=kb
         )
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py.send_campaign_panel:4279', _r9_exc)
     if also_to and also_to != user_id:
         try:
             await context.bot.send_message(
@@ -4219,8 +4287,8 @@ async def send_campaign_panel(
                 text=f"📋 لوحة المنشور #{campaign_id} (نسخة للمسئول)",
                 reply_markup=kb,
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.send_campaign_panel:4288', _r9_exc)
 
 
 # =============================
@@ -4390,7 +4458,7 @@ async def handle_reactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 poll_options.select(local, query.from_user.id, action)
         if (
             changed or prompt_added or thank_voter_once or poll_source_added
-        ) and not save_state(sync=True):
+        ) and not await save_state_async():
             raise ValueError("Local checkpoint failed")
     except (ValueError, KeyError, TypeError):
         primary.clear()
@@ -4726,7 +4794,7 @@ async def send_post_one_chat(
                 if not hasattr(sess, "_delivery_incomplete_chats"):
                     sess._delivery_incomplete_chats = set()
                 sess._delivery_incomplete_chats.add(chat_id)
-                _record_campaign_message(sess, chat_id, message.message_id)
+                await _record_campaign_message(sess, chat_id, message.message_id)
         return result
 
     # --- مرفق مفرد ---
@@ -4851,8 +4919,8 @@ async def send_post_one_chat(
             campaign_base_msg[key] = first_message_id
             try:
                 save_state()
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.send_post_one_chat:4920', _r9_exc)
         base_id_for_buttons = campaign_base_msg[key]
 
     # --- التفاعلات ---
@@ -5010,8 +5078,8 @@ async def publish_to_chats(
             await context.bot.send_message(
                 chat_id=user_id, text="🛠️ نظام النشر تحت الصيانة والتحديث حاليًا."
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.publish_to_chats:5079', _r9_exc)
         return 0, ["الصيانة مفعلة"]
 
     s = get_settings(user_id)
@@ -5103,8 +5171,8 @@ async def publish_to_chats(
                     await context.bot.pin_chat_message(
                         chat_id=cid, message_id=mid, disable_notification=True
                     )
-                except Exception:
-                    pass
+                except Exception as _r9_exc:
+                    log_suppressed_exception('main.py.publish_to_chats:5172', _r9_exc)
             sess._published_chat_ids.append(cid)
             sent_count += 1
         else:
@@ -5157,7 +5225,7 @@ async def rebroadcast_job(ctx: ContextTypes.DEFAULT_TYPE):
     rec["in_flight"] = True
     _RUNNING_REBROADCASTS.add(name)
     rec["last_started_at"] = time.time()
-    if not save_state(sync=True):
+    if not await save_state_async():
         rec["in_flight"] = False
         _RUNNING_REBROADCASTS.discard(name)
         logger.error(
@@ -5169,7 +5237,7 @@ async def rebroadcast_job(ctx: ContextTypes.DEFAULT_TYPE):
         rec["in_flight"] = False
         rec["recovery_issue"] = "remote_intent_unconfirmed"
         _RUNNING_REBROADCASTS.discard(name)
-        save_state(sync=True)
+        await save_state_async()
         return
 
     owner_id = data["owner_id"]
@@ -5226,11 +5294,11 @@ async def rebroadcast_job(ctx: ContextTypes.DEFAULT_TYPE):
     )
     if active_rebroadcasts.get(name) is not rec:
         # An explicit stop while sending must not resurrect this campaign.
-        save_state(sync=True)
+        await save_state_async()
         return
     if data["left"] <= 0:
         active_rebroadcasts.pop(name, None)
-    if not save_state(sync=True):
+    if not await save_state_async():
         # Disk still contains an in-flight marker. Hold rather than replay.
         if data["left"] > 0:
             rec["recovery_issue"] = "completion_not_persisted"
@@ -5362,7 +5430,7 @@ async def _archive_approved_legacy_rebroadcast(bot):
     }
     _PERSIST_EXTRAS["archived_rebroadcasts"] = archive
     active_rebroadcasts.pop(name)
-    if not save_state(sync=True):
+    if not await save_state_async():
         active_rebroadcasts[name] = record
         archive.pop(name)
         if not had_archive:
@@ -5374,7 +5442,7 @@ async def _archive_approved_legacy_rebroadcast(bot):
     return confirmed
 
 
-def _stop_rebroadcast(app_or_ctx, name):
+async def _stop_rebroadcast(app_or_ctx, name):
     jq = getattr(app_or_ctx, "job_queue", None)
     if jq is None and hasattr(app_or_ctx, "application"):
         jq = app_or_ctx.application.job_queue
@@ -5385,7 +5453,7 @@ def _stop_rebroadcast(app_or_ctx, name):
             job.schedule_removal()
             removed = True
     _REBROADCAST_JOBS.pop(name, None)
-    if removed and not save_state(sync=True):
+    if removed and not await save_state_async():
         if record is not None:
             record["recovery_issue"] = "stop_not_persisted"
             active_rebroadcasts[name] = record
@@ -5436,7 +5504,7 @@ async def schedule_rebroadcast(
         "next_run_at": time.time() + interval_seconds,
     }
     active_rebroadcasts[name] = rec
-    if not save_state(sync=True):
+    if not await save_state_async():
         active_rebroadcasts.pop(name, None)
         raise RuntimeError("Could not persist republication schedule")
     bot = getattr(app_or_ctx, "bot", None)
@@ -5475,8 +5543,8 @@ async def send_stats_to_admin(
                 await bot.send_message(
                     chat_id=owner_id, text="📊 لا توجد حملة مرتبطة لعرض الإحصاءات."
                 )
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.send_stats_to_admin:5544', _r9_exc)
             return
 
         # إجماليات الحملة
@@ -5610,22 +5678,22 @@ async def send_stats_to_admin(
                 pid = int(publisher_id)
                 if pid != int(owner_id):
                     recipients.add(pid)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.send_stats_to_admin:5679', _r9_exc)
 
         # الإرسال
         for rid in list(recipients):
             try:
                 await bot.send_message(chat_id=rid, text=text, reply_markup=kb)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.send_stats_to_admin:5686', _r9_exc)
 
     except Exception:
         # لا تعطل الجدولة إن فشل الإرسال
         try:
             logger.exception("send_stats_to_admin failed")
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.send_stats_to_admin:5693', _r9_exc)
 
 
 # =============================
@@ -5642,8 +5710,8 @@ async def handle_campaign_buttons(update: Update, context: ContextTypes.DEFAULT_
         except Exception:
             try:
                 await query.answer("خطأ في المعرف.", show_alert=True)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_campaign_buttons:5711', _r9_exc)
             return
 
         if not _can_manage_campaign(
@@ -5707,12 +5775,12 @@ async def handle_campaign_buttons(update: Update, context: ContextTypes.DEFAULT_
             text += "\n\n" + "\n".join(schedule_lines)
         try:
             await query.message.reply_text(text)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_campaign_buttons:5776', _r9_exc)
         try:
             await query.answer()
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_campaign_buttons:5780', _r9_exc)
         return
 
     if data.startswith("stop_rebroadcast:"):
@@ -5723,8 +5791,8 @@ async def handle_campaign_buttons(update: Update, context: ContextTypes.DEFAULT_
         except Exception:
             try:
                 await query.answer("خطأ في المعرف.", show_alert=True)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_campaign_buttons:5792', _r9_exc)
             return
 
         if not _can_manage_campaign(
@@ -5736,8 +5804,8 @@ async def handle_campaign_buttons(update: Update, context: ContextTypes.DEFAULT_
             await query.answer("⏸️ الحالة مقفلة للتحويل الآمن.", show_alert=True)
             return
         name = f"rebroadcast_{user_id}_{campaign_id}"
-        if _stop_rebroadcast(context, name):
-            save_state(sync=True)
+        if await _stop_rebroadcast(context, name):
+            await save_state_async()
             if not await _confirm_remote_state(context.bot):
                 await query.message.reply_text(
                     "⚠️ الإيقاف فعال محلياً، لكن حفظه في مجموعة النسخ لم يتأكد."
@@ -5750,13 +5818,13 @@ async def handle_campaign_buttons(update: Update, context: ContextTypes.DEFAULT_
         else:
             try:
                 await query.message.reply_text("لا توجد إعادة بث نشطة لهذا المنشور.")
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_campaign_buttons:5819', _r9_exc)
 
         try:
             await query.answer()
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_campaign_buttons:5824', _r9_exc)
         return
 
 
@@ -5786,8 +5854,8 @@ async def cmd_register(update: Update, context: ContextTypes.DEFAULT_TYPE):
         members = await context.bot.get_chat_administrators(chat.id)
         for m in members:
             admins[m.user.id] = m.user.full_name
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py.cmd_register:5855', _r9_exc)
 
     save_state()
     try:
@@ -5816,8 +5884,8 @@ async def cmd_mychats(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "لرؤية كل وجهاتك كمشرف مع الأرقام: أرسل /mychats في الخاص.",
                 parse_mode=ParseMode.MARKDOWN,
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.cmd_mychats:5885', _r9_exc)
         return
 
     # في الخاص: اعرض كل الوجهات التي تملك صلاحية مشرف عليها
@@ -5834,8 +5902,8 @@ async def cmd_mychats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         try:
             await update.effective_message.reply_text(msg)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.cmd_mychats:5903', _r9_exc)
         return
 
     # تنسيق أنيق: اسم + ID لكل وجهة
@@ -5890,8 +5958,8 @@ async def _auto_setup_and_warmup():
         async with aiohttp.ClientSession() as s:
             await s.get(health, timeout=5)
         logger.info("WARMUP: ok")
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py._auto_setup_and_warmup:5959', _r9_exc)
 
 
 # ===== مراقب دوري للويبهوك (كل 5 دقائق) — يفوّض للensure =====
@@ -5983,10 +6051,14 @@ async def webhook_handler(secret: str, request: Request):
         update = Update.de_json(data, application.bot)
     except (TypeError, ValueError, KeyError):
         raise HTTPException(status_code=400, detail="Invalid update")
-    # Use the Application's managed queue/processor, rather than untracked
-    # concurrent process_update tasks that bypass sequential update processing.
+    # Keep webhook intake bounded. Telegram retries a non-2xx response instead
+    # of allowing overload to accumulate in an unbounded in-memory queue.
+    try:
+        application.update_queue.put_nowait(update)
+    except asyncio.QueueFull:
+        logger.warning("webhook_update_queue_full update_id=%s", data["update_id"])
+        raise HTTPException(status_code=503, detail="Update queue is busy")
     protection.received_update(update, received_at)
-    await application.update_queue.put(update)
     message, chat = update.effective_message, update.effective_chat
     if message and chat and chat.type in ("group", "supergroup"):
         command_text = getattr(message, "text", "") or ""
@@ -6031,8 +6103,8 @@ async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAUL
             },
         )
         await _refresh_chat_admins(context, chat.id)
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py.handle_chat_member_update:6104', _r9_exc)
     save_state()
 
 
@@ -6052,7 +6124,7 @@ async def handle_my_member_update(update: Update, context: ContextTypes.DEFAULT_
         and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
         and status in ("member", "administrator")
     ):
-        if not protection.onboard_chat(chat.id):
+        if not await protection.onboard_chat(chat.id):
             logger.info("protection_onboarding unchanged chat=%s", chat.id)
 
 
@@ -6372,7 +6444,8 @@ async def list_authorized_chats(
             else:
                 known_chats_admins.get(cid, {}).pop(user_id, None)
                 known_chats_admins.get(cid, {}).pop(str(user_id), None)
-        except Exception:
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.list_authorized_chats:6445', _r9_exc)
             continue
     admin_chats = sorted(
         {int(str(c)) for c in admin_chats if str(c).lstrip("-").isdigit()}
@@ -6464,7 +6537,7 @@ def _service_keyboard():
 
 async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or not await _can_use_admin_panel(
-        context.bot, update.effective_user.id, enter=True
+        context.bot, update.effective_user.id
     ):
         if update.effective_chat.type == ChatType.PRIVATE:
             await update.effective_message.reply_text(_ADMIN_DENIED)
@@ -6480,8 +6553,8 @@ async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.type != ChatType.PRIVATE:
         try:
             await update.message.reply_text("افتح لوحة التحكّم في الخاص.")
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.cmd_panel:6553', _r9_exc)
         return
     await _refresh_owner_identities(context.bot)
     panel_state[chat.id] = PANEL_MAIN
@@ -6501,10 +6574,10 @@ async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await context.bot.edit_message_reply_markup(
                         chat_id=old[0], message_id=old[1], reply_markup=None
                     )
-                except Exception:
-                    pass
-    except Exception:
-        pass
+                except Exception as _r9_exc:
+                    log_suppressed_exception('main.py.cmd_panel:6574', _r9_exc)
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py.cmd_panel:6576', _r9_exc)
 
 
 def _admin_navigation_parent(route):
@@ -6621,8 +6694,8 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
     if active and active != current:
         try:
             await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py._panel_replace:6694', _r9_exc)
         return False
 
     # Consistent text-only brand header. The actual OK artwork remains in the
@@ -6649,8 +6722,8 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
         _ACTIVE_ADMIN_UI[uid] = (sent.chat_id, sent.message_id)
     try:
         await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py._panel_replace:6722', _r9_exc)
     return True
 
 
@@ -6665,8 +6738,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         try:
             await query.answer("هذه الواجهة قديمة؛ استخدم أحدث قائمة.", show_alert=True)
             await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:6738', _r9_exc)
         return
     if (
         query.message.chat_id != query.from_user.id
@@ -6701,8 +6774,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         if "too old" in msg or "invalid" in msg:
             return
         raise
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py.handle_control_buttons:6774', _r9_exc)
 
     user_id = query.from_user.id
     s = (
@@ -6849,19 +6922,23 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if data == "panel:release_prepare":
-        ready = await _prepare_release_backup(context.bot)
+        started = _schedule_admin_task(
+        user_id, "release",
+            lambda: _release_prepare_operation(context.bot, user_id),
+        )
         await query.message.reply_text(
-            "🔐 تم حفظ نسخة التحويل في مجموعة النسخ. تظل الحالة مقفلة حتى الاستئناف."
-            if ready
-            else (("⚠️ بقي القفل فعالاً؛ استخدم الاستئناف بعد التحقق.\n" if _release_locked()
-                   else "↩️ لم يُعتمد قفل جديد؛ عادت حالة التشغيل السابقة.\n")
-                  + _LAST_RELEASE_RESULT.get("message", "تعذر تحديد نتيجة التحضير؛ راجع سجل release_prepare."))
+            "⏳ جارٍ التحقق من الحالة وحفظ نسخة التحويل. سيصل إشعار بالنتيجة عند الانتهاء."
+            if started else "⏳ توجد عملية إدارية جارية بالفعل؛ ستصل نتيجتها للمشرف الذي بدأها."
         )
         return
     if data == "panel:release_resume":
-        await _resume_after_release()
+        started = _schedule_admin_task(
+        user_id, "release",
+            lambda: _release_resume_operation(context.bot, user_id),
+        )
         await query.message.reply_text(
-            "▶️ تم استئناف التشغيل مع الاحتفاظ بالأصوات والمرات المتبقية."
+            "⏳ جارٍ استئناف التشغيل بأمان. سيصل إشعار بالنتيجة عند الانتهاء."
+            if started else "⏳ توجد عملية إدارية جارية بالفعل؛ ستصل نتيجتها للمشرف الذي بدأها."
         )
         return
     # ====== الإحصاءات (اختيار مجموعة أولاً) ======
@@ -6877,13 +6954,13 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 if "|" in ss:
                     try:
                         chat_ids.add(int(ss.split("|", 1)[1].strip()))
-                    except Exception:
-                        pass
+                    except Exception as _r9_exc:
+                        log_suppressed_exception('main.py.handle_control_buttons:6954', _r9_exc)
                 elif "::" in ss:
                     try:
                         chat_ids.add(int(ss.split("::", 1)[1].strip()))
-                    except Exception:
-                        pass
+                    except Exception as _r9_exc:
+                        log_suppressed_exception('main.py.handle_control_buttons:6959', _r9_exc)
         if not chat_ids:
             try:
                 await _panel_replace(
@@ -6899,8 +6976,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                         ]
                     ),
                 )
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_control_buttons:6976', _r9_exc)
             return
 
         rows = []
@@ -6921,8 +6998,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 "اختر مجموعة لعرض أحدث منشور وإحصاءاته:",
                 reply_markup=InlineKeyboardMarkup(rows),
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:6998', _r9_exc)
         return
 
     if data.startswith("panel:stats:chat:"):
@@ -6949,7 +7026,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                     continue
                 if cid == chat_id:
                     camp_ids_for_chat.add(camp_id)
-            except Exception:
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_control_buttons:7026', _r9_exc)
                 continue
 
         if not camp_ids_for_chat:
@@ -6968,8 +7046,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                         ]
                     ),
                 )
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_control_buttons:7045', _r9_exc)
             return
 
         # اختر أحدث حملة (أكبر رقم)
@@ -7040,8 +7118,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
             text += "\n\n" + "\n".join(schedule_lines)
         try:
             await _panel_replace(query, text, reply_markup=kb)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7117', _r9_exc)
         return
 
     if data.startswith("panel:stats:list_camps:"):
@@ -7067,7 +7145,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                     continue
                 if cid == chat_id:
                     camp_ids_for_chat.add(camp_id)
-            except Exception:
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_control_buttons:7144', _r9_exc)
                 continue
 
         if not camp_ids_for_chat:
@@ -7086,8 +7165,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                         ]
                     ),
                 )
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_control_buttons:7163', _r9_exc)
             return
 
         title = known_chats.get(chat_id, {}).get("title", str(chat_id))
@@ -7112,8 +7191,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 f"اختر منشورًا من {title}:",
                 reply_markup=InlineKeyboardMarkup(rows),
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7189', _r9_exc)
         return
 
     # ====== قائمة الإحصاءات: تفاصيل حملة محددة (حسب الوجهة) ======
@@ -7173,8 +7252,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                         ]
                     ),
                 )
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_control_buttons:7250', _r9_exc)
             return
 
         # ابنِ السطور من العدّادات
@@ -7233,8 +7312,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                     ]
                 ),
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7310', _r9_exc)
         return
 
     # ====== الوجهات (لوحة المسؤول) ======
@@ -7271,8 +7350,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 "فعّل/عطّل الوجهات المطلوبة ثم احفظ:",
                 reply_markup=InlineKeyboardMarkup(rows),
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7348', _r9_exc)
         return
 
     if data.startswith("panel:toggle_chat:"):
@@ -7319,8 +7398,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
             await query.edit_message_reply_markup(
                 reply_markup=InlineKeyboardMarkup(rows)
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7396', _r9_exc)
         return
 
     if data == "panel:dest_save":
@@ -7330,8 +7409,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
             await context.bot.send_message(
                 chat_id=user_id, text="💾 تم حفظ إعداد الوجهات."
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7407', _r9_exc)
         # ترجيع للمينيو
         try:
             await _panel_replace(
@@ -7339,8 +7418,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 "🛠️ لوحة التحكّم الرئيسية",
                 reply_markup=panel_main_keyboard(user_id),
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7416', _r9_exc)
         return
 
     # ====== الجدولة / الإعادة (لوحة المسؤول) ======
@@ -7392,8 +7471,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 reply_markup=kb,
                 parse_mode="Markdown",
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7469', _r9_exc)
         return
 
     if data == "panel:sched_toggle":
@@ -7418,8 +7497,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 reply_markup=kb,
                 parse_mode="Markdown",
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7495', _r9_exc)
         return
 
     if data == "panel:sched_stop_menu":
@@ -7460,8 +7539,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 "اختر وجهة لإيقاف الإعادات الجارية:",
                 reply_markup=InlineKeyboardMarkup(rows),
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7537', _r9_exc)
         return
 
     if data.startswith("panel:sched_stop:"):
@@ -7471,8 +7550,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
             if target == "all" or int(target) in set(
                 rec["payload"].get("chosen_chats", [])
             ):
-                removed += int(_stop_rebroadcast(context, name))
-        save_state(sync=True)
+                removed += int(await _stop_rebroadcast(context, name))
+        await save_state_async()
         if removed and not await _confirm_remote_state(context.bot):
             await query.message.reply_text(
                 "⚠️ الإيقاف فعال محلياً، لكن حفظه في مجموعة النسخ لم يتأكد."
@@ -7496,8 +7575,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 reply_markup=kb,
                 parse_mode="Markdown",
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7573', _r9_exc)
         return
 
     # ====== التفاعلات ======
@@ -7585,8 +7664,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 reply_markup=InlineKeyboardMarkup(rows),
                 parse_mode="Markdown",
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7662', _r9_exc)
         return
 
     if data == "panel:pin_toggle":
@@ -7618,8 +7697,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 reply_markup=InlineKeyboardMarkup(rows),
                 parse_mode="Markdown",
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7695', _r9_exc)
         return
 
     # ====== الأذونات ======
@@ -7630,8 +7709,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 "🛡️ إدارة الأذونات\nاختر الفئة. لا تظهر سجلات الناخبين أو المستخدمون العاديون في قوائم الإدارة.",
                 reply_markup=permissions_root_keyboard(query.from_user.id),
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7707', _r9_exc)
         return
 
     if data.startswith("perm:chat:"):
@@ -7654,8 +7733,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 f"👤 مشرفو {str(known_chats.get(cid, {}).get('title', cid))[:80]}\n{caption}\nفعّل/عطّل ثم احفظ.",
                 reply_markup=keyboard,
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7731', _r9_exc)
         return
 
     if data.startswith("perm:toggle:"):
@@ -7699,8 +7778,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         msg = f"\u2705 {action_label} \u0635\u0644\u0627\u062d\u064a\u0629 {name} \u0628\u0645\u062c\u0645\u0648\u0639\u0629 {title}.\n\n{caption}"
         try:
             await _panel_replace(query, msg, reply_markup=keyboard)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7776', _r9_exc)
         return
 
     if data.startswith("perm:save:"):
@@ -7730,89 +7809,20 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 summary += f"\nو{len(blocked) - 10} مستخدمين إضافيين؛ راجع قائمة القيود الصريحة."
         try:
             await context.bot.send_message(chat_id=user_id, text=summary)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7807', _r9_exc)
         return
 
     # ====== النسخ الاحتياطي اليدوي ======
     if data == "panel:backup":
-        try:
-            if not save_state(sync=True):
-                await query.message.reply_text("⚠️ تعذّر حفظ النسخة محليًا.")
-                return
-        except Exception:
-            pass
-
-        # التحقق من وجود قناة/مجموعة النسخ الاحتياطي
-        if not TG_BACKUP_CHAT_ID:
-            try:
-                await query.answer(
-                    "💾 تم الحفظ محليًا فقط.\nاضبط TG_BACKUP_CHAT_ID لإرسال النسخة إلى مجموعة النسخ.",
-                    show_alert=True,
-                )
-            except Exception:
-                pass
-            try:
-                await query.message.reply_text(
-                    "ℹ️ لن يتم الإرسال لعدم ضبط TG_BACKUP_CHAT_ID."
-                )
-            except Exception:
-                pass
-            return
-
-        # إرسال النسخة إلى تيليجرام مع محاولة التثبيت
-        res = await backup_to_tg(context.bot, reason="panel")
-
-        # دعم شكلين للنتيجة: bool أو dict
-        ok = (res is True) or (isinstance(res, dict) and bool(res.get("ok", True)))
-        pinned = _LAST_BACKUP_RESULT.get("pinned")
-        size_b = _LAST_BACKUP_RESULT.get("bytes")
-
-        # Alert فوري
-        try:
-            await query.answer(
-                (
-                    "✅ تم حفظ نسخة احتياطية وربطها للاسترجاع. عند الإقلاع تُقارن بالحالة المحلية لمنع الرجوع إلى حالة أقدم."
-                    if ok
-                    else "⚠️ تعذّر إنشاء النسخة الاحتياطية. تأكّد من TG_BACKUP_CHAT_ID وصلاحية التثبيت (Pin)."
-                ),
-                show_alert=True,
-            )
-        except Exception:
-            pass
-
-        # رسالة دائمة مفصّلة (اختياري لكنها مفيدة)
-        try:
-            from datetime import datetime as _dt
-
-            when = _dt.utcnow().strftime("%Y-%m-%d %H:%M:%SZ")
-            if ok:
-                lines = [
-                    "💾 **تم إنشاء نسخة احتياطية الآن.**",
-                    f"🕒 الوقت (UTC): `{when}`",
-                ]
-                if size_b:
-                    lines.append(f"📦 الحجم التقريبي: ~`{size_b}` بايت")
-                if pinned is True:
-                    lines.append("📌 تم تثبيت آخر نسخة في مجموعة النسخ.")
-                elif pinned is False:
-                    lines.append("📌 تعذّر التثبيت — سيُستخدم آخر مرجع متاح.")
-                lines.append(
-                    "✅ سيُختار أحدث إصدار موثوق عند الإقلاع؛ لن تُستبدل حالة محلية أحدث."
-                )
-            else:
-                lines = [
-                    "⚠️ **تعذّر إنشاء نسخة احتياطية.**",
-                    "تحقّق من: `TG_BACKUP_CHAT_ID` وصلاحية التثبيت (Pin) للبوت.",
-                ]
-            await query.message.reply_text(
-                "\n".join(lines),
-                parse_mode="Markdown",
-                disable_web_page_preview=True,
-            )
-        except Exception:
-            pass
-
+        started = _schedule_admin_task(
+            user_id, "backup",
+            lambda: _manual_backup_operation(context.bot, user_id),
+        )
+        await query.message.reply_text(
+            "⏳ جارٍ حفظ الحالة وتجهيز النسخة الاحتياطية. سيصل إشعار بالنتيجة عند الانتهاء."
+            if started else "⏳ توجد عملية إدارية جارية بالفعل؛ ستصل نتيجتها للمشرف الذي بدأها."
+        )
         return
 
     # ====== وضع الصيانة ======
@@ -7834,8 +7844,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 reply_markup=InlineKeyboardMarkup(rows),
                 parse_mode="Markdown",
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7842', _r9_exc)
         return
 
     if data == "panel:maint_toggle":
@@ -7857,14 +7867,14 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         for uid in list(sessions.keys()):
             try:
                 await context.bot.send_message(chat_id=uid, text=note)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_control_buttons:7865', _r9_exc)
         for uid, rec in list(temp_grants.items()):
             if rec and not rec.get("used"):
                 try:
                     await context.bot.send_message(chat_id=uid, text=note)
-                except Exception:
-                    pass
+                except Exception as _r9_exc:
+                    log_suppressed_exception('main.py.handle_control_buttons:7871', _r9_exc)
         save_state()
         rows = [
             [
@@ -7881,8 +7891,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 f"تم {'تفعيل' if on else 'إيقاف'} وضع الصيانة.",
                 reply_markup=InlineKeyboardMarkup(rows),
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7889', _r9_exc)
         return
 
     # ====== خروج نهائي من اللوحة ======
@@ -7892,8 +7902,8 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         _ADMIN_ACCESS_PENDING.discard(user_id)
         try:
             panel_state.pop(user_id, None)
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7900', _r9_exc)
         # حذف رسالة اللوحة الحالية أو إزالة أزرارها
         try:
             await context.bot.delete_message(
@@ -7902,14 +7912,14 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         except Exception:
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('main.py.handle_control_buttons:7910', _r9_exc)
         try:
             await context.bot.send_message(
                 chat_id=user_id, text="👋 تم الخروج من لوحة التحكّم."
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7916', _r9_exc)
         return
 
     # ====== رجوع إلى القائمة الرئيسية ======
@@ -7920,16 +7930,16 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
                 "🛠️ لوحة التحكّم الرئيسية",
                 reply_markup=panel_main_keyboard(user_id),
             )
-        except Exception:
-            pass
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.handle_control_buttons:7928', _r9_exc)
         return
 
 
 async def cmd_ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await update.effective_message.reply_text("pong")
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py.cmd_ping:7936', _r9_exc)
 
 
 async def send_maintenance_notice(bot, chat_id: int):
@@ -7939,13 +7949,14 @@ async def send_maintenance_notice(bot, chat_id: int):
             with open(p, "rb") as f:
                 await bot.send_photo(chat_id=chat_id, photo=f, caption=caption)
                 return
-        except Exception:
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py.send_maintenance_notice:7947', _r9_exc)
             continue
     # fallback بدون صورة
     try:
         await bot.send_message(chat_id=chat_id, text=caption)
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py.send_maintenance_notice:7952', _r9_exc)
 
 
 def _is_bot_owner(user_id):
@@ -7966,7 +7977,8 @@ async def _refresh_owner_identities(bot):
                 continue
             name = getattr(chat, "full_name", None) or getattr(chat, "first_name", None) or ""
             _OWNER_IDENTITIES[uid] = (str(name), str(getattr(chat, "username", "") or ""))
-        except Exception:
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py._refresh_owner_identities:7974', _r9_exc)
             continue
 
 
@@ -8005,12 +8017,13 @@ async def _is_current_group_admin(bot, uid):
                 "creator",
             ):
                 return True
-        except Exception:
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py._is_current_group_admin:8013', _r9_exc)
             continue
     return False
 
 
-async def _can_use_admin_panel(bot, uid, *, enter=False):
+async def _can_use_admin_panel(bot, uid):
     if _is_bot_owner(uid):
         return True
     _ADMIN_PANEL_SESSIONS.pop(uid, None)
@@ -8103,11 +8116,20 @@ async def _admin_access_input(update, context):
         global_settings,
         admin_access_delegates=updated,
     ):
+        granted_at = updated[str(target)]["granted_at"]
+        notice_delivered = await notify_admin_panel_delegate(
+            context.bot, target, granted=True, timestamp=granted_at, logger=logger
+        )
         _ADMIN_PANEL_SESSIONS.pop(target, None)
         _ADMIN_ACCESS_PENDING.discard(uid)
         await update.effective_message.reply_text(
-            "تم منح التفويض وحفظه. يمكن للمفوض استخدام لوحة الإدارة عبر رمز الدخول المخصص؛ لم تتغير صلاحيات النشر."
+            "تم منح صفة مساعد النشر وحفظها. تُطبق إعدادات فئة المساعد؛ صلاحيات الحماية لكل مجموعة والدعم التقني مستقلة، ولا تمنح إدارة إعدادات النظام. "
+            f"التاريخ: {format_admin_access_time(granted_at)} بتوقيت الرياض."
         )
+        if not notice_delivered:
+            await update.effective_message.reply_text(
+                "\u062a\u0639\u0630\u0631 \u0625\u064a\u0635\u0627\u0644 \u0625\u0634\u0639\u0627\u0631 \u0627\u0644\u062a\u0641\u0648\u064a\u0636 \u0644\u0644\u062d\u0633\u0627\u0628. \u062a\u0645 \u0627\u0644\u062d\u0641\u0638\u060c \u0648\u064a\u0645\u0643\u0646 \u0644\u0644\u0645\u0641\u0648\u0636 \u0641\u062a\u062d \u0627\u0644\u0628\u0648\u062a \u0644\u0645\u0634\u0627\u0647\u062f\u0629 \u0627\u0644\u0625\u0634\u0639\u0627\u0631."
+            )
     return True
 
 
@@ -8148,6 +8170,18 @@ async def _handle_admin_access(query, context, data):
             admin_access_delegates=updated,
         ):
             return
+        revoked_at = updated[str(target)]["revoked_at"]
+        notice_delivered = await notify_admin_panel_delegate(
+            context.bot, target, granted=False, timestamp=revoked_at, logger=logger
+        )
+        await query.message.reply_text(
+            "تم سحب صفة مساعد النشر وحفظ ذلك. لم تتغير تفويضات الحماية أو الدعم التقني المستقلة. "
+            f"التاريخ: {format_admin_access_time(revoked_at)} بتوقيت الرياض."
+        )
+        if not notice_delivered:
+            await query.message.reply_text(
+                "\u062a\u0645 \u0633\u062d\u0628 \u0627\u0644\u062a\u0641\u0648\u064a\u0636 \u0648\u062d\u0641\u0638\u0647\u060c \u0644\u0643\u0646 \u062a\u0639\u0630\u0631 \u0625\u064a\u0635\u0627\u0644 \u0627\u0644\u0625\u0634\u0639\u0627\u0631 \u0644\u0644\u062d\u0633\u0627\u0628."
+            )
     page = int(data.rsplit(":", 1)[1]) if data.startswith("panel:access:list:") else 0
     await _panel_replace(
         query,
@@ -8298,15 +8332,22 @@ def _request_remote_checkpoint():
 
     def arm():
         global _REMOTE_ARM_PENDING
-        try:
-            if _STARTED:
-                _install_backup_check(application)
-        except Exception:
-            logger.error(
-                "Remote checkpoint could not be scheduled; state remains dirty"
-            )
-        finally:
+        if not _STARTED:
             _REMOTE_ARM_PENDING = False
+            return
+
+        async def install():
+            global _REMOTE_ARM_PENDING
+            try:
+                await _install_backup_check(application)
+            except Exception:
+                logger.error(
+                    "Remote checkpoint could not be scheduled; state remains dirty"
+                )
+            finally:
+                _REMOTE_ARM_PENDING = False
+
+        _background_task(install(), service=True)
 
     loop.call_soon(arm)
 
@@ -8327,7 +8368,7 @@ async def _confirm_remote_state(bot):
         return False
     ok = await backup_to_tg(bot, reason="automatic")
     if not ok and _STARTED and _backup_tracking().get("retry_at") is None:
-        _schedule_backup_failure(application)
+        await _schedule_backup_failure(application)
         return False
     if not ok:
         return False
@@ -8339,7 +8380,7 @@ async def _confirm_remote_state(bot):
     )
 
 
-def _install_backup_check(app_or_ctx, *, next_daily=False):
+async def _install_backup_check(app_or_ctx, *, next_daily=False):
     """One daily check OR one bounded retry in the existing JobQueue."""
     global _BACKUP_CHECK_JOB
     if not TG_BACKUP_CHAT_ID:
@@ -8350,6 +8391,7 @@ def _install_backup_check(app_or_ctx, *, next_daily=False):
     if jq is None:
         raise RuntimeError("JobQueue is required for the daily backup check")
     tracker = _backup_tracking()
+    previous = copy.deepcopy(tracker)
     now = time.time()
     if next_daily:
         tracker.pop("retry_at", None)
@@ -8380,20 +8422,28 @@ def _install_backup_check(app_or_ctx, *, next_daily=False):
         and existing[0].data.get("scheduled_for") == deadline
         and existing[0].data.get("kind") == kind
     ):
+        if tracker != previous and not await save_state_async(remote=False):
+            tracker.clear()
+            tracker.update(previous)
+            raise RuntimeError("Backup check/retry state could not be persisted")
         return
-    for job in existing:
-        job.schedule_removal()
     tracker["next_check_at"] = deadline
     tracker["next_check_kind"] = kind
-    if not save_state(sync=True, remote=False):
+    if not await save_state_async(remote=False):
+        tracker.clear()
+        tracker.update(previous)
         raise RuntimeError("Backup check/retry deadline could not be persisted")
-    _BACKUP_CHECK_JOB = jq.run_once(
+    new_job = jq.run_once(
         _backup_check_job,
         when=max(0.1, deadline - now),
         data={"scheduled_for": deadline, "kind": kind},
         name="telegram_backup_check",
         job_kwargs={"misfire_grace_time": None},
     )
+    for job in existing:
+        if job is not new_job:
+            job.schedule_removal()
+    _BACKUP_CHECK_JOB = new_job
 
 
 async def _backup_check_job(ctx):
@@ -8408,7 +8458,7 @@ async def _backup_check_job(ctx):
     tracker["last_check_at"] = time.time()
     build_persist_snapshot()  # Refresh dirty state across ALL campaigns, not just active jobs.
     if not _backup_tracking().get("dirty", True) and not tracker.get("full_due"):
-        _install_backup_check(ctx, next_daily=True)
+        await _install_backup_check(ctx, next_daily=True)
         return
     retry_reason = tracker.get("retry_backup_reason")
     reason = (
@@ -8422,24 +8472,24 @@ async def _backup_check_job(ctx):
         ok = await backup_to_tg(ctx.bot, reason=reason)
     if ok:
         tracker.pop("retry_backup_reason", None)
-        _install_backup_check(ctx, next_daily=True)
+        await _install_backup_check(ctx, next_daily=True)
         return
     if reason == "protection":
         tracker["retry_backup_reason"] = "protection"
-    _schedule_backup_failure(ctx)
+    await _schedule_backup_failure(ctx)
 
 
-def _schedule_backup_failure(app_or_ctx):
+async def _schedule_backup_failure(app_or_ctx):
     tracker = _backup_tracking()
     attempts = int(tracker.get("attempts", 0)) + 1
     tracker["attempts"] = attempts
     if attempts <= len(_BACKUP_RETRY_DELAYS):
         tracker["retry_at"] = time.time() + _BACKUP_RETRY_DELAYS[attempts - 1]
-        _install_backup_check(app_or_ctx)
+        await _install_backup_check(app_or_ctx)
     else:
         # Three additional attempts maximum. Remain dirty until the next daily
         # check or a successful manual backup; no continuous polling is added.
-        _install_backup_check(app_or_ctx, next_daily=True)
+        await _install_backup_check(app_or_ctx, next_daily=True)
 
 
 async def _verify_legacy_release_buckets(bot):
@@ -8510,7 +8560,7 @@ async def _verify_legacy_release_buckets(bot):
         attested.update(evidence)
         _STATE_META["legacy_current_attestation"] = attested
         _STATE_META["legacy_missing_buckets"] = sorted(missing - proven)
-        if not save_state(sync=True, remote=False):
+        if not await save_state_async(remote=False):
             _STATE_META.clear()
             _STATE_META.update(previous_meta)
             raise RuntimeError("Verified remote attestation could not be persisted")
@@ -8558,7 +8608,7 @@ async def _prepare_release_backup(bot):
             return fail("؛ ".join(issues))
         global_settings["release_lock"] = True
         try:
-            saved = save_state(sync=True)
+            saved = await save_state_async()
         except Exception:
             saved = False
         if not saved:
@@ -8567,13 +8617,13 @@ async def _prepare_release_backup(bot):
             else:
                 global_settings.pop("release_lock", None)
             try:
-                rolled_back = save_state(sync=True)
+                rolled_back = await save_state_async()
             except Exception:
                 rolled_back = False
             if not rolled_back:
                 global_settings["release_lock"] = True
                 try:
-                    save_state(sync=True)
+                    await save_state_async()
                 except Exception:
                     logger.error("release_prepare rollback and lock persistence unconfirmed")
                 return fail("فشل حفظ القفل، ولم يتأكد حفظ التراجع؛ لا يمكن فك القفل بأمان.")
@@ -8608,13 +8658,13 @@ async def _prepare_release_backup(bot):
             except Exception as exc:
                 global_settings["release_lock"] = True
                 _LAST_RELEASE_RESULT["message"] = f"تعذر تأكيد استعادة المهام ({type(exc).__name__})؛ أُبقي القفل للتحقق."
-                save_state(sync=True)
+                await save_state_async()
 
 
 async def _resume_after_release():
     previous = global_settings.get("release_lock", False)
     global_settings["release_lock"] = False
-    if not save_state(sync=True):
+    if not await save_state_async():
         global_settings["release_lock"] = previous
         raise RuntimeError("Resume was not persisted; release lock retained")
     _restore_rebroadcasts(application)
@@ -8657,7 +8707,8 @@ async def _find_referenced_upload(bot, chat, intent):
                     "domain_heads": meta.get("backup", {}).get("domain_heads", {}),
                     "full_checkpoint": full_checkpoint,
                 }
-        except Exception:
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py._find_referenced_upload:8702', _r9_exc)
             continue
     return None
 
@@ -8718,7 +8769,7 @@ async def _upload_protection_archive(bot, payload, digest):
         return {"file_id": file_id, "message_id": sent.message_id}
 
 
-async def _checkpoint_payload(bot, snapshot, automatic, *, flat=False):
+async def _checkpoint_payload(bot, snapshot, automatic):
     """Upload one atomic JSON root per confirmed state revision.
 
     Protection's cold learning pages are separate, individually verified
@@ -8740,7 +8791,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
         stage = "local_commit"
         try:
             _capture_live_schedule_deadlines()
-            if not save_state(sync=True):
+            if not await save_state_async():
                 raise RuntimeError("Local state commit failed; backup was not sent")
             snap = build_persist_snapshot()
             meta = snap["_state_meta"]
@@ -8825,7 +8876,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 me = await bot.get_me()
                 snap["_state_meta"]["bot_id"] = me.id
                 payload, domain_heads, full_checkpoint = await _checkpoint_payload(
-                    bot, snap, automatic, flat=True
+                    bot, snap, automatic
                 )
                 caption = (
                     f"backup|{meta['captured_at']}|reason:{reason}"
@@ -8841,7 +8892,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 _finish_upload_intent(_backup_tracking(), intent["sha256"])
                 _backup_tracking()["upload_intent"] = intent
                 stage = "persist_upload_intent"
-                if not save_state(sync=True):
+                if not await save_state_async():
                     raise RuntimeError("Upload intent could not be persisted")
                 try:
                     stage = "upload_document"
@@ -8855,7 +8906,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                     # confirms rejection and can be retried after correction.
                     if not isinstance(exc, NetworkError) or isinstance(exc, BadRequest):
                         _backup_tracking().pop("upload_intent", None)
-                    save_state(sync=True)
+                    await save_state_async()
                     raise
                 sent = {
                     "file_id": msg.document.file_id,
@@ -8873,7 +8924,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 _backup_tracking()["pending_upload"] = copy.deepcopy(sent)
                 _backup_tracking().pop("upload_intent", None)
                 stage = "persist_uploaded_reference"
-                if not save_state(sync=True):
+                if not await save_state_async():
                     raise RuntimeError("Uploaded document reference was not persisted")
             stage = "publish_reference"
             pinned = described = False
@@ -8919,9 +8970,9 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 logger.error(
                     "Backup reference did not advance; dirty state and pending upload retained"
                 )
-                save_state(sync=True)
+                await save_state_async()
                 if reason != "automatic" and _STARTED:
-                    _schedule_backup_failure(application)
+                    await _schedule_backup_failure(application)
                 return False
             tracker = _backup_tracking()
             previous = copy.deepcopy(tracker)
@@ -8946,13 +8997,13 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             tracker.pop("retry_at", None)
             # build_persist_snapshot compares the LIVE meaningful digest with the
             # captured digest. Votes accepted during upload therefore stay dirty.
-            if not save_state(sync=True):
+            if not await save_state_async():
                 tracker.clear()
                 tracker.update(previous)
                 _LAST_BACKUP_RESULT["ok"] = False
                 _LAST_BACKUP_RESULT.update(reason="final_commit_failed", stage="persist_confirmation")
                 if reason != "automatic" and _STARTED:
-                    _schedule_backup_failure(application)
+                    await _schedule_backup_failure(application)
                 return False
             _LAST_BACKUP_RESULT["dirty_after"] = _backup_tracking()["dirty"]
             logger.info(
@@ -8971,7 +9022,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                         type(exc).__name__,
                     )
             if _STARTED:
-                _install_backup_check(application, next_daily=True)
+                await _install_backup_check(application, next_daily=True)
             return True
         except Exception as exc:
             logger.error(
@@ -8984,7 +9035,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             logger.warning("backup_failure_stage stage=%s error=%s", stage, type(exc).__name__)
             if reason != "automatic" and _STARTED:
                 try:
-                    _schedule_backup_failure(application)
+                    await _schedule_backup_failure(application)
                 except Exception:
                     logger.error("???? ????? ????? ?????? ????? ?????????")
             return False
@@ -9023,7 +9074,7 @@ def _repair_campaign_associations(messages, bases, associations, prompts):
                 associate(cid, mid, camp_id)
 
 
-def _record_campaign_message(sess, chat_id, message_id):
+async def _record_campaign_message(sess, chat_id, message_id):
     if sess.campaign_id is None:
         return
     camp_id = sess.campaign_id
@@ -9036,7 +9087,7 @@ def _record_campaign_message(sess, chat_id, message_id):
     if pair not in pairs:
         pairs.append(pair)
     message_to_campaign[pair] = camp_id
-    if not save_state(sync=True):
+    if not await save_state_async():
         raise RuntimeError(
             "Sent message association could not be persisted; further sends stopped"
         )
@@ -9056,6 +9107,117 @@ def _background_task(coroutine, *, service=False):
 
     task.add_done_callback(finished)
     return task
+
+
+_ADMIN_LONG_TASKS = {}
+
+
+def _schedule_admin_task(user_id, operation, coroutine_factory):
+    key = operation
+    current = _ADMIN_LONG_TASKS.get(key)
+    if current is not None and not current.done():
+        return False
+    task = _background_task(coroutine_factory(), service=True)
+    _ADMIN_LONG_TASKS[key] = task
+
+    def clear(done):
+        if _ADMIN_LONG_TASKS.get(key) is done:
+            _ADMIN_LONG_TASKS.pop(key, None)
+
+    task.add_done_callback(clear)
+    return True
+
+
+async def _manual_backup_operation(bot, user_id):
+    try:
+        if not await _can_use_admin_panel(bot, user_id):
+            await bot.send_message(chat_id=user_id, text=_ADMIN_DENIED)
+            return
+        if not await save_state_async():
+            await bot.send_message(chat_id=user_id, text="⚠️ تعذّر حفظ النسخة محليًا.")
+            return
+        if not TG_BACKUP_CHAT_ID:
+            await bot.send_message(
+                chat_id=user_id,
+                text="💾 تم الحفظ محليًا فقط.\nاضبط TG_BACKUP_CHAT_ID لإرسال النسخة إلى مجموعة النسخ.",
+            )
+            return
+        res = await backup_to_tg(bot, reason="panel")
+        ok = (res is True) or (isinstance(res, dict) and bool(res.get("ok", True)))
+        pinned = _LAST_BACKUP_RESULT.get("pinned")
+        size_b = _LAST_BACKUP_RESULT.get("bytes")
+        from datetime import datetime as _dt
+
+        when = _dt.utcnow().strftime("%Y-%m-%d %H:%M:%SZ")
+        if ok:
+            lines = [
+                "💾 **تم إنشاء نسخة احتياطية الآن.**",
+                f"🕒 الوقت (UTC): `{when}`",
+            ]
+            if size_b:
+                lines.append(f"📦 الحجم التقريبي: ~`{size_b}` بايت")
+            if pinned is True:
+                lines.append("📌 تم تثبيت آخر نسخة في مجموعة النسخ.")
+            elif pinned is False:
+                lines.append("📌 تعذّر التثبيت — سيُستخدم آخر مرجع متاح.")
+            lines.append("✅ سيُختار أحدث إصدار موثوق عند الإقلاع؛ لن تُستبدل حالة محلية أحدث.")
+        else:
+            lines = [
+                "⚠️ **تعذّر إنشاء نسخة احتياطية.**",
+                "تحقّق من: `TG_BACKUP_CHAT_ID` وصلاحية التثبيت (Pin) للبوت.",
+            ]
+        await bot.send_message(
+            chat_id=user_id,
+            text="\n".join(lines),
+            parse_mode="Markdown",
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        logger.exception("manual_backup_task_failed user=%s type=%s", user_id, type(exc).__name__)
+        try:
+            await bot.send_message(chat_id=user_id, text="⚠️ تعذّر إكمال النسخة الاحتياطية؛ راجع سجل العملية.")
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py._manual_backup_operation:9170', _r9_exc)
+
+
+async def _release_prepare_operation(bot, user_id):
+    try:
+        if not await _can_use_admin_panel(bot, user_id):
+            await bot.send_message(chat_id=user_id, text=_ADMIN_DENIED)
+            return
+        ready = await _prepare_release_backup(bot)
+        message = (
+            "🔐 تم حفظ نسخة التحويل في مجموعة النسخ. تظل الحالة مقفلة حتى الاستئناف."
+            if ready
+            else (("⚠️ بقي القفل فعالاً؛ استخدم الاستئناف بعد التحقق.\n" if _release_locked()
+                  else "↩️ لم يُعتمد قفل جديد؛ عادت حالة التشغيل السابقة.\n")
+                 + _LAST_RELEASE_RESULT.get("message", "تعذر تحديد نتيجة التحضير؛ راجع سجل release_prepare."))
+        )
+        await bot.send_message(chat_id=user_id, text=message)
+    except Exception as exc:
+        logger.exception("release_prepare_task_failed user=%s type=%s", user_id, type(exc).__name__)
+        try:
+            await bot.send_message(chat_id=user_id, text="⚠️ تعذّر إكمال تحضير التحويل؛ راجع سجل العملية.")
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py._release_prepare_operation:9192', _r9_exc)
+
+
+async def _release_resume_operation(bot, user_id):
+    try:
+        if not await _can_use_admin_panel(bot, user_id):
+            await bot.send_message(chat_id=user_id, text=_ADMIN_DENIED)
+            return
+        await _resume_after_release()
+        await bot.send_message(
+            chat_id=user_id,
+            text="▶️ تم استئناف التشغيل مع الاحتفاظ بالأصوات والمرات المتبقية.",
+        )
+    except Exception as exc:
+        logger.exception("release_resume_task_failed user=%s type=%s", user_id, type(exc).__name__)
+        try:
+            await bot.send_message(chat_id=user_id, text="⚠️ تعذّر إكمال الاستئناف؛ تحقّق من حالة القفل في اللوحة قبل المتابعة.")
+        except Exception as _r9_exc:
+            log_suppressed_exception('main.py._release_resume_operation:9210', _r9_exc)
 
 
 async def _download_file_bytes(bot, file_id: str) -> bytes:
@@ -9358,7 +9520,7 @@ async def restore_state_from_tg(bot) -> bool:
     _finish_upload_intent(tracker, _snapshot_digest(selected["data"]))
     tracker.pop("retry_at", None)
     tracker["attempts"] = 0
-    if not save_state(sync=True):
+    if not await save_state_async():
         _LAST_RESTORE_RESULT = {
             "status": "conflict",
             "reason": "recovered_state_not_durable",
@@ -9384,8 +9546,8 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_message(
                 chat_id=chat.id, text="⚠️ حدث خطأ غير متوقع. تم تسجيله."
             )
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py.error_handler:9540', _r9_exc)
 
 
 protection = GroupProtection(globals())
@@ -9410,7 +9572,7 @@ def _support_known_accounts():
 def _support_allowed(uid):
     return _is_bot_owner(uid) or str(uid) in global_settings.get("ok_support_staff", [])
 
-async def _support_can_decide(bot, uid, ticket, *, accept=False):
+async def _support_can_decide(bot, uid, ticket):
     return (uid != ticket.get('uid') and _support_allowed(uid)
             and not _release_locked())
 
@@ -9593,7 +9755,7 @@ async def _support_callback(update, context):
     if op=='lang': return await screen('اختر اللغة / Choose language / 选择语言 / Выберите язык',[[('العربية','setlang:ar'),('English','setlang:en')],[('中文','setlang:zh'),('Русский','setlang:ru')]])
     if op=='setlang' and key in ('ar','en','zh','ru'):
         langs=global_settings.setdefault('ok_support_languages',{}); old=langs.get(str(uid)); langs[str(uid)]=key
-        if not save_state(sync=True):
+        if not await save_state_async():
             if old is None: langs.pop(str(uid),None)
             else: langs[str(uid)]=old
         return await _support_open(update,context)
@@ -9640,7 +9802,7 @@ async def _support_callback(update, context):
             staff = set(old)
             (staff.add if op=='confirmgrant' else staff.discard)(key)
             global_settings['ok_support_staff'] = sorted(staff)
-            if not save_state(sync=True):
+            if not await save_state_async():
                 global_settings['ok_support_staff'] = old
                 return await screen(tr('تعذر الحفظ، حاول مجدداً','Save failed, try again'),[])
             return await screen(tr('تم تسجيل القرار','Decision recorded'),[])
@@ -9655,7 +9817,7 @@ async def _support_callback(update, context):
             if not _support_allowed(uid): return
         rows=[]
         if t['status']=='open':
-            if t.get('incident_id') and await _support_can_decide(context.bot, uid, t, accept=True):
+            if t.get('incident_id') and await _support_can_decide(context.bot, uid, t):
                 rows.append([(tr('قبول الاعتراض وتصحيح الإجراء','Accept and correct'),'accept:'+key)])
             if await _support_can_decide(context.bot, uid, t):
                 rows.append([(tr('رفض وإغلاق','Reject and close'),'reject:'+key)])
@@ -9673,23 +9835,23 @@ async def _support_callback(update, context):
         await context.bot.send_message(uid,details,parse_mode='HTML',reply_markup=_support_keyboard([[('↩ رجوع','view:'+key)]]))
         return
     if op in ('accept','reject'):
-        if not await _support_can_decide(context.bot, uid, t, accept=(op=='accept')) or t['status']!='open': return await screen(tr('غير متاح أو غير مصرح','Unavailable or access denied'),[])
+        if not await _support_can_decide(context.bot, uid, t) or t['status']!='open': return await screen(tr('غير متاح أو غير مصرح','Unavailable or access denied'),[])
         if op=='accept':
             if not t.get('incident_id'): return await screen(tr('الإجراء غير متاح','Restriction unavailable'),[])
             state=protection.state() or {}; i=await protection.records.incident(context.bot,t['incident_id']); r=state.get('restrictions',{}).get(f"{t.get('chat_id')}:{t['uid']}")
-            if not await _support_can_decide(context.bot, uid, t, accept=True) or t['status']!='open': return await screen(tr('غير متاح','Unavailable'),[])
+            if not await _support_can_decide(context.bot, uid, t) or t['status']!='open': return await screen(tr('غير متاح','Unavailable'),[])
             if not i or not r or r.get('incident_id')!=i['id'] or i.get('user_id')!=t['uid'] or i.get('chat_id')!=t.get('chat_id'):
                 return await screen(tr('الإجراء تغير أو القرائن غير متاحة','Restriction changed or evidence unavailable'),[])
             t['status']='processing'
-            if not save_state(sync=True): t['status']='open'; return await screen('تعذر الحفظ',[])
+            if not await save_state_async(): t['status']='open'; return await screen('تعذر الحفظ',[])
             try: await protection.correct(q,context.bot,uid,i['id'],'safe', appeal_ticket=t)
             except Exception: logger.exception('appeal_correction_failed')
             if i.get('correction_status')!='restriction_restored':
-                t['status']='review_required'; save_state(sync=True)
+                t['status']='review_required'; await save_state_async()
                 return await screen(tr('يتطلب مراجعة القيد يدوياً','Manual restriction review required'),[])
         previous = dict(t)
         t.update(status='closed',resolution=op,decided_by=uid,decided_name=update.effective_user.full_name,decided_at=time.time())
-        if not save_state(sync=True):
+        if not await save_state_async():
             t.clear(); t.update(previous)
             return await screen(tr('تعذر الحفظ، حاول مجدداً','Save failed, try again'),[])
         await screen(tr('تم تسجيل القرار','Decision recorded'),[])
@@ -9740,7 +9902,7 @@ async def _support_input(update,context):
         context.user_data.pop('ok_support_draft',None)
         return True
     else: return False
-    if not save_state(sync=True):
+    if not await save_state_async():
         if op=='new': tickets.pop(key,None)
         elif op=='reply': tickets[key]=old
         else: global_settings['ok_support_staff']=old
@@ -9854,7 +10016,7 @@ def register_handlers():
     # ok2030x: افتح لوحة التحكم مباشرة (أولوية أعلى من أي شيء في الخاص)
     application.add_handler(
         MessageHandler(
-            filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(OK_ADMIN_SECRET_REGEX),
+            filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(ADMIN_PANEL_TRIGGER_REGEX),
             cmd_panel,
             block=True,
         ),
@@ -9877,7 +10039,7 @@ def register_handlers():
             & ~filters.COMMAND
             & ~(
                 filters.TEXT
-                & (filters.Regex(OK_ADMIN_SECRET_REGEX) | filters.Regex(OK_ONLY_REGEX))
+                & (filters.Regex(ADMIN_PANEL_TRIGGER_REGEX) | filters.Regex(OK_ONLY_REGEX))
             ),
             handle_admin_input,
         ),
@@ -10076,7 +10238,7 @@ async def _startup():
                 "Persistent security knowledge is invalid or newer than this code"
             ) from None
         if knowledge_migrated:
-            if not save_state(sync=True) or not await protection.persist(application.bot):
+            if not await save_state_async() or not await protection.persist(application.bot):
                 await _notify_persistent_state_gate(
                     application.bot, "knowledge_checkpoint_failed"
                 )
@@ -10098,7 +10260,7 @@ async def _startup():
                 "Exact legacy archive target or remote checkpoint requires review"
             )
         _restore_rebroadcasts(application)
-        _install_backup_check(application)
+        await _install_backup_check(application)
         await application.start()
         if application.job_queue:
             if not application.job_queue.get_jobs_by_name("ok_runtime_heartbeat"):
@@ -10128,7 +10290,7 @@ async def _startup():
         _background_task(protection.restore_configured_protection(application.bot), service=True)
         if application.job_queue:
             try:
-                daily_reports.install(application)
+                await daily_reports.install(application)
                 protection.console.install(application)
             except Exception as exc:
                 logger.warning("daily_protection_schedule_failed type=%s", type(exc).__name__)
@@ -10148,8 +10310,8 @@ async def _log_operational_heartbeat(context=None):
     """Lightweight periodic proof that the event loop and webhook service are alive."""
     try:
         logger.info("ok_runtime_heartbeat state=%s service=%s", "ready" if _STARTED else "starting", "webhook")
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('main.py._log_operational_heartbeat:10304', _r9_exc)
 
 
 async def _log_resource_usage(context=None):
@@ -10179,7 +10341,7 @@ async def _shutdown():
         task.cancel()
     if services:
         await asyncio.gather(*services, return_exceptions=True)
-    save_state(sync=True)
+    await save_state_async()
     if TELEGRAM_REMOTE_PERSISTENCE:
         await _confirm_remote_state(application.bot)
     _REBROADCAST_JOBS.clear()

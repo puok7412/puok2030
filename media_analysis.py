@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any
+from r9_security_log import log_suppressed_exception
 
 MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
 MAX_PIXELS = 12_000_000
@@ -60,8 +61,8 @@ def runtime_tools_status() -> dict[str, Any]:
                 language for language in ("ara", "eng") if language in languages
             ]
             status["ocr_available"] = len(status["ocr_languages"]) == 2
-    except Exception:
-        pass
+    except Exception as _r9_exc:
+        log_suppressed_exception('media_analysis.py.runtime_tools_status:63', _r9_exc)
     return status
 
 
@@ -140,8 +141,8 @@ def _ocr(image: Any, *, diagnostics=None) -> str:
                 )[:8192]
                 if len(alternate.strip()) > len(text.strip()):
                     text = alternate
-            except Exception:
-                pass  # Retain the successful first pass.
+            except Exception as _r9_exc:
+                log_suppressed_exception('media_analysis.py._ocr:143', _r9_exc)  # Retain the successful first pass.
         if diagnostics is not None:
             diagnostics["status"] = "text" if text.strip() else "no_text"
         return text
@@ -180,6 +181,11 @@ def _video_inputs(data: bytes) -> list[Any]:
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ffmpeg or not ffprobe or len(data) > MAX_DOWNLOAD_BYTES:
         return []
+    # Resolve PATH results before using them as executable names. Media bytes
+    # are untrusted, while the command arguments below remain fixed and shell-free.
+    ffmpeg, ffprobe = os.path.realpath(ffmpeg), os.path.realpath(ffprobe)
+    if not all(os.path.isabs(path) and os.path.isfile(path) for path in (ffmpeg, ffprobe)):
+        return []
     with tempfile.TemporaryDirectory(prefix="ok-media-") as directory:
         source = os.path.join(directory, "source.bin")
         with open(source, "wb") as stream:
@@ -187,10 +193,12 @@ def _video_inputs(data: bytes) -> list[Any]:
         try:
             probe = subprocess.run(
                 [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", source],
-                capture_output=True, timeout=3, check=True, text=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=3, check=True, text=True, shell=False, close_fds=True,
             )
             duration = min(MAX_VIDEO_SECONDS, max(0.0, float(probe.stdout.strip())))
-        except Exception:
+        except Exception as _r9_exc:
+            log_suppressed_exception('media_analysis.py._video_inputs:201', _r9_exc)
             return []
         if duration <= 0:
             return []
@@ -201,12 +209,15 @@ def _video_inputs(data: bytes) -> list[Any]:
                 subprocess.run(
                     [ffmpeg, "-v", "error", "-threads", "1", "-ss", f"{stamp:.2f}", "-i", source,
                      "-frames:v", "1", "-vf", "scale=960:540:force_original_aspect_ratio=decrease",
-                     "-y", target], capture_output=True, timeout=4, check=True,
+                     "-y", target], timeout=4, check=True,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, shell=False, close_fds=True,
                 )
                 with Image.open(target) as frame:
                     if frame.width * frame.height <= MAX_PIXELS:
                         frames.append(frame.copy())
-            except Exception:
+            except Exception as _r9_exc:
+                log_suppressed_exception('media_analysis.py._video_inputs:209', _r9_exc)
                 continue
         return frames
 
@@ -257,8 +268,8 @@ def analyze_bytes(data: bytes, kind: str = "photo", mime_type: str = "", *, incl
         for frame in frames[:MAX_FRAMES]:
             try:
                 hashes.append(_dct_phash(frame))
-            except Exception:
-                pass
+            except Exception as _r9_exc:
+                log_suppressed_exception('media_analysis.py.analyze_bytes:260', _r9_exc)
             diagnostic = {}
             text = _ocr(frame, diagnostics=diagnostic)
             ocr_statuses.append(diagnostic.get("status", "unknown"))

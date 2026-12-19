@@ -17,6 +17,13 @@ PAGE_RECORDS = 96
 MAX_PAGE_BYTES = 2*1024*1024
 
 
+def _encode_archive_document(document):
+    raw = json.dumps(
+        document, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
 class ProtectionRecords:
     def __init__(self, protection):
         self.p, self.h = protection, protection.h
@@ -224,12 +231,14 @@ class ProtectionRecords:
             selected_events = [copy.deepcopy(event) for event in state["events"] if event.get("incident_id") in selected]
             document = {"schema": "ok-protection-records-v1", "incidents": selected, "models": movable_models, "entries": movable_entries,
                         "events": selected_events}
-            raw = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            raw, digest = await asyncio.to_thread(
+                _encode_archive_document, document
+            )
             if len(raw)>MAX_PAGE_BYTES:
                 self.retry_at = time.monotonic()+60
                 return False
             from protection_console import case_facts, case_stamp
-            ref = {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "at": time.time(),
+            ref = {"sha256": digest, "size": len(raw), "at": time.time(),
                    "ids": "|"+"|".join(selected)+"|", "groups": sorted({item["chat_id"] for item in selected.values()}),
                    "notice_ids": "|"+"|".join(event["incident_id"] for event in selected_events if not event.get("notice_closed"))+"|",
                    "cases": [[iid, item["chat_id"], case_stamp(item), item.get("message_id", 0), *case_facts(item)] for iid, item in selected.items()],
@@ -271,7 +280,7 @@ class ProtectionRecords:
                     entries.update(originals["entries"])
                     self.exclusions().update(excluded)
                     state["events"][:] = previous_events
-                    self.h["save_state"](sync=True)
+                    await self.h["save_state_async"]()
                     return False
                 self.cache[ref["sha256"]] = document
                 while len(self.cache)>2: self.cache.popitem(last=False)
