@@ -4,6 +4,7 @@ No independent database, external image service or Telegram startup lives here.
 The pinned preview and full card are two views of ONE ordinary photo message.
 """
 import asyncio
+import calendar
 import copy
 from collections import OrderedDict
 import hashlib
@@ -14,6 +15,7 @@ from pathlib import Path
 import secrets
 import time
 import math
+import re
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from r9_security_log import log_suppressed_exception
@@ -286,6 +288,8 @@ class ProtectionConsole:
         return groups if scope is None else groups & {int(cid) for cid in scope}
 
     async def allowed(self, bot, uid, capability):
+        if capability not in CAPABILITIES:
+            return set()
         central = await self.central_scope(bot, uid)
         grant = self.grants().get(str(uid), {})
         if not isinstance(grant, dict) or not grant.get("active"):
@@ -387,7 +391,7 @@ class ProtectionConsole:
                 rows = [[("🛡️ مراجعة واعتماد المخالفات", "protect:cases:r:0:0")], [(f"🟠 الحالات المعلقة ({data['pending']})", "protect:cases:p:0:0")], [("📊 التقرير الأمني PDF", "protect:live:report")]]
         elif not data.get("public") and await self.allowed(bot, uid, "details"):
             rows = [[("📚 المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
-        if self.h.get("_support_allowed", lambda _: False)(uid):
+        if self.h["_is_bot_owner"](uid) and self.h.get("_support_allowed", lambda _: False)(uid):
             rows.append([("📨 إدارة طلبات الدعم التقني والاعتراض", "oks:staff")])
         # A persisted nonce identifies this bot's panel after an uncertain send.
         # The existing live:open callback still checks the viewer's permissions.
@@ -679,11 +683,14 @@ class ProtectionConsole:
             record.pop("send_uncertain", None)
             if not await self.save_panel(bot, uid):
                 return False
-        if await self.projection(bot, uid, counts) != data:
-            await self.remove_panel(bot, uid)
-            return False
+        current = await self.projection(bot, uid, counts)
+        if current != data:
+            if not current or any(current.get(k) != data.get(k) for k in ("groups", "central_groups", "public", "restricted")):
+                await self.remove_panel(bot, uid, workspace=True)
+                return False
+            self.dirty = True  # Counter changes alone must not destroy the panel.
         before = dict(record)
-        if record.get("message_id"):
+        if record.get("message_id") and (not record.get("pin_confirmed") or time.monotonic() - self.panel_checks.get(uid, float("-inf")) >= 300):
             await self.ensure_pin(bot, uid, record["message_id"])
         self.panel_checks[uid] = time.monotonic()
         self.panel_checks.move_to_end(uid)
@@ -841,6 +848,8 @@ class ProtectionConsole:
                 return await self.panel_request(bot, uid, "workspace_edit", bot.edit_message_text,
                     chat_id=uid, message_id=mid, **kwargs)
             except Exception as exc:
+                if "message is not modified" in str(exc).lower():
+                    return None
                 if not self.missing_message(exc):
                     raise
                 panel.pop("workspace_id", None)
@@ -898,7 +907,7 @@ class ProtectionConsole:
             # Visit a bounded cohort even without new events: deleted messages
             # otherwise remain invisible forever. Per-panel checks are throttled.
             if self.dirty:
-                await self.p.records.archive(context.bot)
+                self.p.records.request(context.bot)
             self.dirty = False
             counts = self.stats()
             cohorts = {name: [] for name in ("owners", "central", "private", "public")}
@@ -932,7 +941,7 @@ class ProtectionConsole:
                 rows.append([(self.p.actor_name(user), f"protect:access:user:{user}:0")])
             if page: rows.append([("السابق", f"protect:access:list:{page-1}")])
             if (page+1)*8 < len(entries): rows.append([("التالي", f"protect:access:list:{page+1}")])
-            rows.append([("رجوع إلى لوحة الحماية", "protect:home"), ("الأذونات", "panel:permissions")])
+            rows.append([("رجوع إلى لوحة الحماية", "protect:home")])
             text = "🛡️ OK | مركز الرصد والحماية\nإدارة المفوضين والصلاحيات حسب المجموعة."
         else:
             draft = getattr(self, "_grant_drafts", {}).get((uid, target))
@@ -969,7 +978,7 @@ class ProtectionConsole:
         await self.h["_panel_replace"](query, text, reply_markup=self.p.markup(rows))
 
     async def access_callback(self, query, bot, uid, data):
-        if not self.h["_is_bot_owner"](uid):
+        if self.h["_release_locked"]() or not self.h["_is_bot_owner"](uid) or len(data) < 3:
             return
         action = data[2]
         if action in ("central", "ct", "cg", "all"):
@@ -1136,22 +1145,28 @@ class ProtectionConsole:
     async def input(self, update, context):
         uid = update.effective_user.id
         if uid in self.report_date_input and update.effective_chat.type == "private":
+            if self.h["_release_locked"]() or not await self.allowed(context.bot, uid, "details"):
+                self.report_date_input.pop(uid, None)
+                self.report_requests.pop(uid, None)
+                return True
             token, expires = self.report_date_input[uid]
             req = self.report_requests.get(uid)
-            if not req or req["token"] != token or expires < time.monotonic():
+            if not req or req["token"] != token or expires < time.monotonic() or not req["limit"] <= await self.allowed(context.bot, uid, "details"):
                 self.report_date_input.pop(uid, None)
                 await update.effective_message.reply_text("انتهت جلسة اختيار الفترة.")
                 return True
             try:
-                values = (getattr(update.effective_message, "text", "") or "").split()
-                if len(values) != 2: raise ValueError("two dates required")
-                first, last = (datetime.strptime(value, "%Y-%m-%d").date() for value in values)
+                raw = (getattr(update.effective_message, "text", "") or "").strip()
+                match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})[\s–—-]+(\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4})", raw)
+                if not match:
+                    raise ValueError("two dates required")
+                first, last = (datetime.strptime(value, "%Y-%m-%d" if len(value.split("-")[0]) == 4 else "%d-%m-%Y").date() for value in match.groups())
                 if first > last or last > datetime.now(ZoneInfo("Asia/Riyadh")).date():
                     raise ValueError("invalid date range")
                 req["start"] = datetime.combine(first, datetime.min.time(), ZoneInfo("Asia/Riyadh")).timestamp()
                 req["end"] = datetime.combine(last + timedelta(days=1), datetime.min.time(), ZoneInfo("Asia/Riyadh")).timestamp()
             except (ValueError, OverflowError):
-                await update.effective_message.reply_text("تاريخ غير صحيح؛ أرسل تاريخ البداية ثم النهاية بصيغة YYYY-MM-DD YYYY-MM-DD.")
+                await update.effective_message.reply_text("تاريخ غير صحيح؛ أرسل تاريخ البداية ثم النهاية، مثل 17-12-2026 19-12-2026.")
                 return True
             self.report_date_input.pop(uid, None)
             req["revision"] += 1
@@ -1261,7 +1276,7 @@ class ProtectionConsole:
     async def export(self, query, bot, uid, *, scope=None, application=None):
         allowed = await self.allowed(bot, uid, "details")
         allowed = allowed if scope is None else allowed & set(scope)
-        if not allowed:
+        if self.h["_release_locked"]() or not allowed:
             await query.message.reply_text("🛡️ OK | لا توجد صلاحية تقرير ضمن نطاقك الحالي.")
             return False
         token = secrets.token_hex(4)
@@ -1275,7 +1290,7 @@ class ProtectionConsole:
         await self.report_menu(query.message, uid)
         return True
 
-    async def report_menu(self, message, uid, *, notice=""):
+    async def report_menu(self, message, uid, *, notice="", query=None):
         req = self.report_requests.get(uid)
         if not req:
             return
@@ -1302,7 +1317,18 @@ class ProtectionConsole:
         else:
             rows.append([("📄 إنشاء التقرير PDF", route("confirm"))])
         rows.extend([[("إلغاء الطلب", route("cancel"))], [("العودة إلى اللوحة الأمنية", route("home"))]])
-        await message.reply_text(text, reply_markup=self.p.markup(rows))
+        if query is not None:
+            await self.report_edit(query, text, rows)
+        else:
+            await message.reply_text(text, reply_markup=self.p.markup(rows))
+
+    async def report_edit(self, query, text, rows):
+        from telegram.error import BadRequest
+        try:
+            await query.edit_message_text(text=text, reply_markup=self.p.markup(rows))
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
 
     async def report_action(self, query, bot, uid, data):
         req = self.report_requests.get(uid)
@@ -1332,17 +1358,65 @@ class ProtectionConsole:
             self.report_date_input.pop(uid, None)
             if self.report_task_uid == uid and self.report_task is not None:
                 self.report_task.cancel()
-            await query.message.reply_text("تم إلغاء طلب التقرير.")
+            await self.report_edit(query, "تم إلغاء طلب التقرير.", [[("رجوع إلى اللوحة الأمنية", "protect:home")]])
             return
         if action == "period":
             rows = [[("آخر 24 ساعة", route("setperiod:1")), ("آخر 7 أيام", route("setperiod:7"))],
-                    [("آخر 30 يوماً", route("setperiod:30")), ("فترة مخصصة", route("custom"))],
+                    [("آخر 30 يوماً", route("setperiod:30")), ("فترة مخصصة", route("calendar:s:" + datetime.now(ZoneInfo("Asia/Riyadh")).strftime("%Y-%m")))],
                     [("رجوع", route("menu"))]]
-            await query.message.reply_text("اختر الفترة بتوقيت السعودية:", reply_markup=self.p.markup(rows))
+            await self.report_edit(query, "اختر الفترة بتوقيت السعودية:", rows)
+            return
+        if action in ("calendar", "date"):
+            if len(data) != 6 or data[4] not in ("s", "e"):
+                return
+            stage = data[4]
+            today = datetime.now(ZoneInfo("Asia/Riyadh")).date()
+            try:
+                chosen = datetime.strptime(data[5], "%Y-%m" if action == "calendar" else "%Y-%m-%d").date()
+            except ValueError:
+                return
+            if chosen > today:
+                return
+            if action == "date":
+                if stage == "s":
+                    req["calendar_start"] = chosen.isoformat()
+                    stage = "e"
+                else:
+                    try:
+                        first = datetime.fromisoformat(req["calendar_start"]).date()
+                    except (KeyError, ValueError):
+                        return
+                    if chosen < first:
+                        return
+                    tz = ZoneInfo("Asia/Riyadh")
+                    req["start"] = datetime.combine(first, datetime.min.time(), tz).timestamp()
+                    req["end"] = datetime.combine(chosen + timedelta(days=1), datetime.min.time(), tz).timestamp()
+                    req.pop("calendar_start", None)
+                    req["revision"] += 1
+                    req["preview"] = None
+                    await self.report_menu(query.message, uid, query=query)
+                    return
+            month = chosen.replace(day=1)
+            rows = []
+            for week in calendar.Calendar().monthdayscalendar(month.year, month.month):
+                row = []
+                for day in week:
+                    if day and month.replace(day=day) <= today:
+                        value = month.replace(day=day).isoformat()
+                        row.append((str(day), route(f"date:{stage}:{value}")))
+                if row:
+                    rows.append(row)
+            prev = (month - timedelta(days=1)).strftime("%Y-%m")
+            nxt = (month + timedelta(days=32)).replace(day=1)
+            nav = [("الشهر السابق", route(f"calendar:{stage}:{prev}"))]
+            if nxt <= today:
+                nav.append(("الشهر التالي", route(f"calendar:{stage}:{nxt:%Y-%m}")))
+            rows.extend([nav, [("إدخال التاريخ يدوياً", route("custom"))], [("رجوع", route("period"))]])
+            await self.report_edit(query, f"اختر تاريخ {'البداية' if stage == 's' else 'النهاية'} | {month:%Y-%m}", rows)
             return
         if action == "custom":
             self.report_date_input[uid] = (req["token"], time.monotonic()+300)
-            await query.message.reply_text("أرسل التاريخين بهذا الشكل: YYYY-MM-DD YYYY-MM-DD\nيشمل التقرير اليومين كاملين بتوقيت السعودية.")
+            await query.message.reply_text("أرسل التاريخين مثل 17-12-2026 19-12-2026 أو بصيغة YYYY-MM-DD YYYY-MM-DD\nيشمل التقرير اليومين كاملين بتوقيت السعودية.")
             return
         if action in ("groups", "toggle", "all", "none"):
             page = max(0, int(data[4])) if len(data) > 4 and data[4].isdigit() else 0
@@ -1386,7 +1460,7 @@ class ProtectionConsole:
         if action == "kind":
             rows = [[("إحصائي مختصر", route("setkind:summary"))], [("تفصيلي بالمخالفات والأدلة", route("setkind:detail"))],
                     [("أداء المشرفين", route("setkind:staff"))], [("رجوع", route("menu"))]]
-            await query.message.reply_text("اختر نوع التقرير:", reply_markup=self.p.markup(rows))
+            await self.report_edit(query, "اختر نوع التقرير:", rows)
             return
         if action == "setperiod" and len(data) == 5 and data[4] in ("1", "7", "30"):
             req["end"] = time.time()
@@ -1394,11 +1468,11 @@ class ProtectionConsole:
         elif action == "setkind" and len(data) == 5 and data[4] in ("summary", "detail", "staff"):
             req["kind"] = data[4]
         elif action == "menu":
-            await self.report_menu(query.message, uid)
+            await self.report_menu(query.message, uid, query=query)
             return
         elif action in ("preview", "confirm"):
             if not req["scope"]:
-                await self.report_menu(query.message, uid, notice="اختر مجموعة واحدة على الأقل.")
+                await self.report_menu(query.message, uid, notice="اختر مجموعة واحدة على الأقل.", query=query)
                 return
             if action == "confirm" and req["preview"] is None:
                 return
@@ -1419,7 +1493,7 @@ class ProtectionConsole:
             return
         req["preview"] = None
         req["revision"] += 1
-        await self.report_menu(query.message, uid)
+        await self.report_menu(query.message, uid, query=query)
 
     async def report_payload(self, bot, uid, scope, *, day=None, start=None, end=None, kind="summary", preview=False):
         state = await asyncio.wait_for(self.p.records.report_state(bot, scope, report_only=True), timeout=45)
@@ -1519,6 +1593,8 @@ class ProtectionConsole:
         reasons = []
         if item.get("cancelled"):
             reasons.append("الحالة ملغاة")
+        if item.get("corrected_decision") == "safe":
+            reasons.append("تم تصحيح القرار إلى سليمة؛ لا يجوز إعادة اعتمادها أو تنفيذ عقوبة عليها")
         if item.get("pending_operation") or item.get("status") in ("processing", "action_uncertain"):
             reasons.append("عملية جارية أو نتيجتها غير محسومة")
         if not item.get("user_id") or item.get("sender_kind") == "channel":
@@ -1658,11 +1734,13 @@ class ProtectionConsole:
         await self.h["_panel_replace"](query, "\n".join(lines), reply_markup=self.p.markup(rows))
 
     async def batch_apply(self, query, bot, uid, token):
-        record = self.confirmations.pop(token, None)
+        record = self.confirmations.get(token)
         if (not record or record["uid"] != uid or record["expires"]<time.monotonic()
                 or self.batch_lock.locked() or not await self.central_scope(bot, uid)):
             return
         async with self.batch_lock:
+            if self.confirmations.pop(token, None) is not record:
+                return
             completed, failed, excluded = 0, 0, record["excluded"]
             operation = record["operation"]
             rule_generation = record["generation"]
@@ -1694,7 +1772,7 @@ class ProtectionConsole:
                             ok = fully_processed(item)
                         else:
                             from group_protection import incident_pending
-                            if incident_pending(item):
+                            if incident_pending(item) or not await self.p.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
                                 excluded += 1
                                 continue
                             item["administrative_closed"] = True
@@ -1740,6 +1818,8 @@ class ProtectionConsole:
                     self.h["logger"].warning("security_batch_item type=%s", type(exc).__name__)
                 await asyncio.sleep(0)
             self.p._durable_knowledge_index_key = None
-            await self.p.persist(bot)
+            self.dirty = True
+            self.panels().get(str(uid), {}).pop("fingerprint", None)
+            await self.p.persist(bot, wait_remote=False)
             await self.h["_panel_replace"](query, f"نتيجة العملية الجماعية\nمكتملة: {completed}\nمتعثرة: {failed}\nمستثناة: {excluded}",
                 reply_markup=self.p.markup([[("رجوع إلى نفس صفحة الحالات", f"protect:cases:{record.get('bucket', 'p')}:{record['page']}:{record.get('scope', 0)}")]]))
