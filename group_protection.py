@@ -3678,11 +3678,64 @@ class GroupProtection:
                     self.cross_group_cleanup(bot, copy.deepcopy(incident)),
                     service=True,
                 )
+            if (committed and decision == "violation" and actor and incident.get("explicit_x")
+                    and results.get("knowledge") is True):
+                self.h["_background_task"](self.replay_local_exact(bot, copy.deepcopy(incident)), service=True)
             if (committed and decision == "violation" and actor and not incident.get("cross_group_child")
                     and self.moderator_actions_verified(incident) and results.get("knowledge") is True):
                 self.h["_background_task"](self.replay_approved_exact(bot, incident), service=True)
             self.queue_review_refresh(bot, incident)
             return True
+
+    async def replay_local_exact(self, bot, parent):
+        # Local duplicate cleanup is independent of cross-group opt-in.
+        sample = self.incident_sample(parent) or {}
+        exact, proof = sample.get("exact_fingerprint"), parent.get("proof")
+        cid, uid = parent["chat_id"], parent.get("user_id")
+        if not exact or not proof or not uid:
+            return
+        self._expire_security_index()
+        for key in list(self.security_exact.get(exact, ())):
+            state = self.state() or {}
+            live = state.get("incidents", {}).get(parent["id"], {})
+            if (self.h["_release_locked"]() or state.get("emergency_stop")
+                    or self.mode(cid) != "ENFORCE" or cid not in self.armed
+                    or self._r2_exempt(uid) or live.get("decision") != "violation"
+                    or live.get("corrected_decision") or live.get("cancelled")
+                    or live.get("proof") != proof or not live.get("outcome_saved")
+                    or not live.get("results", {}).get("knowledge")):
+                return
+            record = self.security_index.get(key) or {}
+            source, other = record.get("source", {}), record.get("sample", {})
+            mid = source.get("message_id")
+            if (source.get("chat_id") != cid or source.get("user_id") != uid
+                    or not mid or mid == parent["message_id"]
+                    or source.get("sender_kind") == "channel"
+                    or source.get("generation") != self.generation
+                    or source.get("proof") != proof
+                    or other.get("source_fingerprint") != proof
+                    or other.get("exact_fingerprint") != exact
+                    or time.time() - source.get("date", 0) >= SECURITY_INDEX_TTL
+                    or not self.current_proof(cid, mid, other, self.generation)):
+                continue
+            # Never broaden a direct exact replay to contextual neighbours.
+            if other.get("context_evidence"):
+                continue
+            base = self.incident_id(cid, mid)
+            existing = state.get("incidents", {}).get(state.get("message_incidents", {}).get(base, base), {})
+            if (existing.get("decision") or existing.get("corrected_decision")
+                    or existing.get("context_resolved_by") or existing.get("cancelled")):
+                continue
+            verdict = classify(other, state.get("models", {}), cid, False, self.knowledge())
+            if verdict.level != "confirmed" or not verdict.model:
+                continue
+            child = self.incident(cid, uid, mid, copy.deepcopy(other), kind="local_exact_replay", source=copy.deepcopy(source))
+            child["local_replay_parent"] = parent["id"]
+            child["cross_group_child"] = True  # Do not recursively launch global sweeps.
+            try:
+                await self.decide(bot, child, "violation", 0, verdict=verdict)
+            except Exception as exc:
+                self.trace("local_exact_replay", cid, mid, result="failed", reason=api_failure(exc))
 
     async def replay_approved_exact(self, bot, parent):
         sample = self.incident_sample(parent) or {}
@@ -4223,8 +4276,19 @@ class GroupProtection:
             return
         active_lock = self.decision_locks.get(incident["id"])
         if active_lock and active_lock.locked():
-            await report_failure("المعالجة جارية لهذا المحتوى؛ لم يبدأ إجراء مكرر.")
-            return
+            self.trace("x_wait_existing", chat.id, target.message_id)
+            async with active_lock:
+                current = (self.state() or {}).get("incidents", {}).get(incident["id"])
+                if current and current.get("proof") == source.get("proof") and current.get("user_id") == source.get("user_id"):
+                    incident = current
+                else:
+                    incident = None
+            if incident is None:
+                await report_failure("تغير سجل المخالفة أثناء الانتظار؛ أعد الطلب على الرسالة الأصلية.")
+                return
+            if self.h["_release_locked"]() or self.mode(chat.id) == "OFF" or not (self.h["_is_bot_owner"](actor.id) or (await self.console.may(context.bot, actor.id, chat.id, "execute") and await self.console.may(context.bot, actor.id, chat.id, "decide"))):
+                await report_failure("تغيرت صلاحية التنفيذ أو حالة الحماية أثناء الانتظار.")
+                return
         incident["source"] = copy.deepcopy(source)
         incident["sample"] = copy.deepcopy(sample)
         # Explicit authorized moderation must enforce before learning, not
@@ -4291,13 +4355,8 @@ class GroupProtection:
         else:
             incident["command_message_id"] = message.message_id
             incident["command_message_ids"] = [message.message_id]
-        # A duplicate /x arriving while the same incident is being committed is
-        # neither a failed moderation nor a new request.  Keep it silent and do
-        # not send a misleading private partial-result message.
-        active_lock = self.decision_locks.get(incident["id"])
-        if active_lock and active_lock.locked():
-            await report_failure("المعالجة جارية لهذا البلاغ؛ لم يبدأ إجراء مكرر.")
-            return
+        # _decide serializes by incident and rechecks the canonical record.
+        # Do not reject a queued explicit decision merely because it is busy.
         if command_removed:
             deleted_ids = set(incident.get("command_deleted_ids", []))
             deleted_ids.add(message.message_id)
@@ -4308,7 +4367,7 @@ class GroupProtection:
                 incident,
                 "violation",
                 actor.id,
-                retry_partial=bool(incident.get("decision")),
+                retry_partial=True,
             )
         except Exception as exc:
             self.trace(
@@ -4333,10 +4392,12 @@ class GroupProtection:
                    knowledge=incident.get("results", {}).get("knowledge"),
                    reason=incident.get("restriction_failure") or incident.get("failure_reason"))
         result = incident.get("results", {})
-        complete = bool(fresh and self.review_complete(incident)
+        complete = bool(self.review_complete(incident)
+                        and incident.get("decision") == "violation"
+                        and not incident.get("corrected_decision")
                         and all(result.get(key) is True for key in ("delete", "restrict", "command", "knowledge")))
         await private_result(
-            ("<b>🟢 تم التنفيذ</b>" if complete else "<b>🟠 نتيجة التنفيذ</b>")
+            ("<b>🟢 تم التنفيذ</b>" if complete and fresh else "<b>🟢 تمت المعالجة سابقاً</b>" if complete else "<b>🟠 نتيجة التنفيذ</b>")
             + "\n\n👤 الحساب: " + html.escape(str(incident.get("sender_name") or "غير متاح"))
             + "\n" + html.escape(self.outcome(incident, bool(fresh)))
             + "\n🧠 المعرفة: " + ("تم تعزيزها" if result.get("knowledge") is True else "لم يتأكد حفظها")
@@ -5851,6 +5912,12 @@ class GroupProtection:
 
             async def guard():
                 active = self.state()
+                if incident.get("local_replay_parent"):
+                    parent = (active or {}).get("incidents", {}).get(incident["local_replay_parent"], {})
+                    if (parent.get("decision") != "violation" or parent.get("corrected_decision")
+                            or parent.get("cancelled") or parent.get("proof") != incident.get("proof")
+                            or (active or {}).get("emergency_stop")):
+                        return False
                 if verdict.learning_id:
                     learned = self.cached_auto_entry(verdict.learning_id)
                     if learned.get("enabled") is not True or learned.get("corrected_safe") is True:
