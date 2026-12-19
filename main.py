@@ -5956,7 +5956,8 @@ async def _auto_setup_and_warmup():
 
         health = f"{(BASE_URL or '').rstrip('/')}/health"
         async with aiohttp.ClientSession() as s:
-            await s.get(health, timeout=5)
+            async with s.get(health, timeout=5) as response:
+                await response.read()
         logger.info("WARMUP: ok")
     except Exception as _r9_exc:
         log_suppressed_exception('main.py._auto_setup_and_warmup:5959', _r9_exc)
@@ -7993,13 +7994,7 @@ def _owner_display_role(uid):
             return "الإدارة العليا"
         if str(uid) == technical:
             return "المدير التنفيذي"
-    directors = [i for i, (_, username) in _OWNER_IDENTITIES.items() if username.casefold() == "abu_thamer_altayeb"]
-    technicians = [i for i, (name, _) in _OWNER_IDENTITIES.items() if re.sub(r"\s+", "", name).casefold() == "eng.bader"]
-    if len(directors) == 1 and uid == directors[0] and uid not in technicians:
-        return "الإدارة العليا"
-    if len(technicians) == 1 and uid == technicians[0] and uid not in directors:
-        return "المدير التنفيذي"
-    return "الإدارة العليا"
+    return "مالك مسجل"
 
 
 def _admin_delegates():

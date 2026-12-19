@@ -340,7 +340,7 @@ class ProtectionConsole:
         if central_scope:
             names = self.h.get("known_chats_admins", {})
             data["delegate_name"] = next((str(v.get(uid) or v.get(str(uid))) for v in names.values() if v.get(uid) or v.get(str(uid))), "حساب الإدارة")[:45]
-            data["delegate_role"] = self.h.get("_owner_display_role", lambda _: "الإدارة العليا")(uid) if self.h["_is_bot_owner"](uid) else "مفوض الرصد والحماية"
+            data["delegate_role"] = self.h.get("_owner_display_role", lambda _: "مالك مسجل")(uid) if self.h["_is_bot_owner"](uid) else "المفوض — مسؤول الرصد والحماية"
         cutoff = time.time() - 86400
         recent = {}
         for row in self.p.records.summaries():
@@ -1223,8 +1223,8 @@ class ProtectionConsole:
         owner_name = owner_names.get(uid, ("", ""))[0]
         name = owner_name or names.get(uid) or names.get(str(uid)) or self.p.actor_name(uid)
         role = (self.h.get("_owner_display_role", lambda _uid: "")(uid)
-                if self.h["_is_bot_owner"](uid) else "مفوض الرصد والحماية")
-        return str(name)[:80], role or "الإدارة العليا"
+                if self.h["_is_bot_owner"](uid) else "المفوض — مسؤول الرصد والحماية")
+        return str(name)[:80], role or "مالك مسجل"
 
     async def export(self, query, bot, uid, *, scope=None, application=None):
         from bot_reports import daily_protection_data, daily_protection_pdf

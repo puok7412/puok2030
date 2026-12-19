@@ -23,6 +23,11 @@ import adaptive_protection as adaptive
 import media_analysis
 import semantic_analysis
 from r9_security_log import log_suppressed_exception
+from telegram.error import NetworkError, RetryAfter
+
+# Verification is process-local: after a restart every group must be checked.
+PROTECTION_PERMISSION_TTL = 15 * 60
+PROTECTION_VERIFY_INTERVAL = 120
 
 
 PERMISSIONS = (
@@ -1154,6 +1159,8 @@ class GroupProtection:
         self.records = ProtectionRecords(self)
         self.console = ProtectionConsole(self)
         self.armed = set()  # Re-armed only after persisted configuration and live permissions are verified.
+        self.permission_verified_at = {}
+        self.permission_retry = {}
         self.generation = 0
         self.restore_cursor = 0
         self.restore_lock = asyncio.Lock()
@@ -1416,14 +1423,21 @@ class GroupProtection:
 
     def mode(self, cid):
         state = self.state()
-        if state is None or not state["enabled"] or state.get("emergency_stop") is True:
+        if (state is None or not state["enabled"] or state.get("emergency_stop") is True
+                or self.h["_release_locked"]()
+                or str(cid) in set(state.get("central_excluded", ()))
+                or str(cid) in set(state.get("cross_group_excluded", ()))):
             return "OFF"
         group = state["groups"].get(str(cid))
         mode = group.get("mode", "OFF") if isinstance(group, dict) else "OFF"
         if mode not in ("MONITOR", "ENFORCE"):
             return "OFF"
-        if mode == "ENFORCE" and cid not in self.armed:
-            return "MONITOR"
+        if mode == "ENFORCE":
+            verified = self.permission_verified_at.get(cid)
+            if verified is None or time.monotonic() - verified >= PROTECTION_PERMISSION_TTL:
+                self.armed.discard(cid)
+            if cid not in self.armed:
+                return "MONITOR"
         return mode
 
     async def restore_configured_protection(self, bot):
@@ -1440,6 +1454,8 @@ class GroupProtection:
             if (not state or not state.get("enabled")
                     or state.get("emergency_stop") or self.h["_release_locked"]()):
                 self.armed.clear()
+                self.permission_verified_at.clear()
+                self.permission_retry.clear()
                 return
             groups = state.get("groups", {})
             excluded = set(map(str, state.get("central_excluded", ())))
@@ -1451,6 +1467,14 @@ class GroupProtection:
             )
             desired = set(configured)
             self.armed.intersection_update(desired)
+            for cid in set(self.permission_verified_at) - desired:
+                self.permission_verified_at.pop(cid, None)
+                self.permission_retry.pop(cid, None)
+            now = time.monotonic()
+            for cid in tuple(self.armed):
+                verified = self.permission_verified_at.get(cid)
+                if verified is None or now - verified >= PROTECTION_PERMISSION_TTL:
+                    self.armed.discard(cid)
             if not configured:
                 return
 
@@ -1462,6 +1486,12 @@ class GroupProtection:
             batch = [configured[(start + offset) % len(configured)]
                      for offset in range(min(batch_size, len(configured)))]
             self.restore_cursor = (start + len(batch)) % len(configured)
+            batch = [cid for cid in batch
+                     if now >= self.permission_retry.get(cid, (0, 0))[0]
+                     and (cid not in self.armed or
+                          now - self.permission_verified_at.get(cid, 0) >= PROTECTION_VERIFY_INTERVAL)]
+            if not batch:
+                return
             generation = self.generation
             try:
                 bot_id = bot.id
@@ -1491,7 +1521,12 @@ class GroupProtection:
                         )
                         return cid, eligible, "verified"
                     except Exception as exc:
-                        return cid, False, type(exc).__name__
+                        transient = isinstance(exc, (NetworkError, RetryAfter, asyncio.TimeoutError))
+                        self.h["logger"].warning(
+                            "protection_restore_check_failed group=%s type=%s transient=%s",
+                            cid, type(exc).__name__, transient,
+                        )
+                        return cid, False, ("transient" if transient else "error")
 
             inspected = await asyncio.gather(*(inspect(cid) for cid in batch))
             # A late API response cannot re-arm a group after stop, a lock,
@@ -1513,9 +1548,19 @@ class GroupProtection:
                 )
                 if permitted:
                     self.armed.add(cid)
+                    self.permission_verified_at[cid] = time.monotonic()
+                    self.permission_retry.pop(cid, None)
                     armed_now += 1
                 else:
-                    self.armed.discard(cid)
+                    still_configured = (str(cid) not in current_excluded and
+                                        current_groups.get(str(cid), {}).get("mode") == "ENFORCE")
+                    if status == "transient" and still_configured:
+                        attempts = min(self.permission_retry.get(cid, (0, 0))[1] + 1, 4)
+                        self.permission_retry[cid] = (time.monotonic() + min(30 * 2 ** (attempts - 1), 120), attempts)
+                    else:
+                        self.armed.discard(cid)
+                        self.permission_verified_at.pop(cid, None)
+                        self.permission_retry.pop(cid, None)
                     if status != "verified":
                         failed += 1
                     else:
@@ -1541,6 +1586,7 @@ class GroupProtection:
             cid for cid in self.armed
             if str(cid) not in excluded
             and state.get("groups", {}).get(str(cid), {}).get("mode") == "ENFORCE"
+            and time.monotonic() - self.permission_verified_at.get(cid, float("-inf")) < PROTECTION_PERMISSION_TTL
         }
 
     def mode_label(self, cid):
@@ -4045,7 +4091,7 @@ class GroupProtection:
                     "<b>🛡️ OK | مركز الرصد والحماية</b>\n\n" + text
                     + "\n\n📍 المجموعة: " + html.escape(str(chat.title or self.group_title(chat.id)))
                     + f"\n👤 صاحب القرار: <a href=\"tg://user?id={actor.id}\">" + html.escape(str(actor.full_name)) + "</a>"
-                    + "\n" + html.escape(self.h.get("_owner_display_role", lambda _: "")(actor.id) or "مفوض الرصد والحماية")
+                    + "\n" + html.escape(self.h.get("_owner_display_role", lambda _: "")(actor.id) or "المفوض — مسؤول الرصد والحماية")
                     + "\n📅 " + self.saudi_time(time.time())), parse_mode="HTML")
             except Exception as exc:
                 self.trace("x_receipt", chat.id, result="failed", reason=api_diagnostic(exc))
@@ -6719,7 +6765,8 @@ class GroupProtection:
                     self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (chat_id, final_message.message_id)
             except Exception as exc:
                 self.h["logger"].warning("security_casebatch_result_delivery_failed type=%s", type(exc).__name__)
-            self.h["logger"].info("security_casebatch_finish total=%s completed=%s unconfirmed=%s skipped=%s", total, completed, failed, skipped)
+            self.h["logger"].info("security_casebatch_finish total=%s approved=%s historical_approved=%s completed=%s unconfirmed=%s skipped=%s",
+                                  total, archived + completed, archived, completed, failed, skipped)
         finally:
             self.casebatch_jobs.pop(job_key, None)
 
@@ -7029,6 +7076,7 @@ class GroupProtection:
             return {"ok": False, "reason": "operation_cancelled", "changed": 0}
         if mode == "ENFORCE":
             self.armed.update(item["cid"] for item in eligible)
+            self.permission_verified_at.update({item["cid"]: time.monotonic() for item in eligible})
         self.central_status_cache = None
         return {"ok": True, "changed": len(eligible), "skipped": len(report) - len(eligible), "eligible": len(eligible)}
 
@@ -7037,6 +7085,8 @@ class GroupProtection:
         state = self.initialized()
         self.generation += 1
         self.armed.clear()
+        self.permission_verified_at.clear()
+        self.permission_retry.clear()
         state["enabled"] = False
         state["emergency_stop"] = True
         self.central_status_cache = None
@@ -8028,6 +8078,7 @@ class GroupProtection:
                 and state["enabled"]
             ):
                 self.armed.add(cid)
+                self.permission_verified_at[cid] = time.monotonic()
             elif not ok and mode != "OFF" and current_operation:
                 group["mode"] = "OFF"
                 await self.h["save_state_async"]()
