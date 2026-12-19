@@ -1,5 +1,6 @@
 """One bounded, killable subprocess for security report projection and PDF."""
 import asyncio
+import gc
 import base64
 import json
 import logging
@@ -32,6 +33,7 @@ def _memory_budget():
                 usage = int(Path(usage_path).read_text().strip())
                 if limit < 1 << 60:
                     budget = min(budget, limit - usage - 64 * 1024 * 1024)
+                    logger.info("report_memory limit_mb=%.1f usage_mb=%.1f budget_mb=%.1f", limit/1048576, usage/1048576, budget/1048576)
                 break
             except (OSError, ValueError):
                 continue
@@ -40,8 +42,32 @@ def _memory_budget():
     return budget
 
 
+def _reclaim_unused_memory():
+    # Release unreachable objects and unused allocator pages, not live caches.
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        import ctypes
+        trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+        if trim is not None:
+            trim(0)
+
+
+async def _report_budget():
+    try:
+        return _memory_budget()
+    except MemoryError:
+        logger.info("report_memory reclaim_attempt")
+        await asyncio.to_thread(_reclaim_unused_memory)
+        try:
+            return _memory_budget()
+        except MemoryError:
+            logger.warning("report_memory insufficient_after_reclaim")
+            raise
+
+
 async def render(payload, *, timeout=TIMEOUT):
     """A timeout or cancellation terminates and reaps the actual process."""
+    budget = await _report_budget()
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(Path(__file__).resolve()), "--worker",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -49,7 +75,7 @@ async def render(payload, *, timeout=TIMEOUT):
         env={**{key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "PYTHONPATH") if key in os.environ},
              "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
              "MKL_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1",
-             "OK_REPORT_PROCESS_MEMORY": str(_memory_budget())},
+             "OK_REPORT_PROCESS_MEMORY": str(budget)},
     )
     async def exchange():
         total = 0

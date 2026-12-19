@@ -1343,6 +1343,8 @@ class ProtectionConsole:
             return
         action = data[3]
         route = lambda value: f"protect:reports:{req['token']}:{value}"
+        if action == "noop":
+            return
         if action == "home":
             if not await self.allowed(bot, uid, "live") and not self.h["_is_bot_owner"](uid):
                 await query.message.reply_text("لا تملك صلاحية اللوحة الأمنية.")
@@ -1361,6 +1363,8 @@ class ProtectionConsole:
             await self.report_edit(query, "تم إلغاء طلب التقرير.", [[("رجوع إلى اللوحة الأمنية", "protect:home")]])
             return
         if action == "period":
+            req.pop("calendar_start", None)
+            self.report_date_input.pop(uid, None)
             rows = [[("آخر 24 ساعة", route("setperiod:1")), ("آخر 7 أيام", route("setperiod:7"))],
                     [("آخر 30 يوماً", route("setperiod:30")), ("فترة مخصصة", route("calendar:s:" + datetime.now(ZoneInfo("Asia/Riyadh")).strftime("%Y-%m")))],
                     [("رجوع", route("menu"))]]
@@ -1397,22 +1401,39 @@ class ProtectionConsole:
                     await self.report_menu(query.message, uid, query=query)
                     return
             month = chosen.replace(day=1)
-            rows = []
-            for week in calendar.Calendar().monthdayscalendar(month.year, month.month):
+            first = None
+            if stage == "e":
+                try:
+                    first = datetime.fromisoformat(req["calendar_start"]).date()
+                except (KeyError, ValueError):
+                    return
+            noop = route("noop")
+            rows = [[(label, noop) for label in ("أحد", "اثن", "ثلا", "أرب", "خمي", "جمع", "سبت")]]
+            for week in calendar.Calendar(firstweekday=6).monthdayscalendar(month.year, month.month):
                 row = []
                 for day in week:
-                    if day and month.replace(day=day) <= today:
-                        value = month.replace(day=day).isoformat()
-                        row.append((str(day), route(f"date:{stage}:{value}")))
-                if row:
-                    rows.append(row)
-            prev = (month - timedelta(days=1)).strftime("%Y-%m")
+                    if not day:
+                        row.append(("·", noop))
+                        continue
+                    value = month.replace(day=day)
+                    enabled = value <= today and (first is None or value >= first)
+                    row.append((str(day) if enabled else f"×{day}", route(f"date:{stage}:{value.isoformat()}") if enabled else noop))
+                rows.append(row)
+            nav = []
+            if month.year > 1 or month.month > 1:
+                previous = (month - timedelta(days=1)).replace(day=1)
+                if first is None or previous >= first.replace(day=1):
+                    nav.append(("الشهر السابق", route(f"calendar:{stage}:{previous:%Y-%m}")))
             nxt = (month + timedelta(days=32)).replace(day=1)
-            nav = [("الشهر السابق", route(f"calendar:{stage}:{prev}"))]
             if nxt <= today:
                 nav.append(("الشهر التالي", route(f"calendar:{stage}:{nxt:%Y-%m}")))
-            rows.extend([nav, [("إدخال التاريخ يدوياً", route("custom"))], [("رجوع", route("period"))]])
-            await self.report_edit(query, f"اختر تاريخ {'البداية' if stage == 's' else 'النهاية'} | {month:%Y-%m}", rows)
+            if nav:
+                rows.append(nav)
+            rows.extend([[ ("إدخال التاريخ يدوياً", route("custom"))], [("رجوع", route("period"))]])
+            heading = f"🗓️ اختر تاريخ {'البداية' if stage == 's' else 'النهاية'} | {month:%Y-%m}"
+            if first is not None:
+                heading += f"\nالبداية: {first:%d-%m-%Y}"
+            await self.report_edit(query, heading + "\n× تاريخ غير متاح للاختيار", rows)
             return
         if action == "custom":
             self.report_date_input[uid] = (req["token"], time.monotonic()+300)
