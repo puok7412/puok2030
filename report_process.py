@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import sys
 import time
@@ -10,6 +11,11 @@ from pathlib import Path
 MAX_INPUT = 32 * 1024 * 1024
 MAX_OUTPUT = 24 * 1024 * 1024
 TIMEOUT = 90
+logger = logging.getLogger(__name__)
+
+
+class ReportWorkerError(RuntimeError):
+    pass
 
 
 def detail_parts(details, size=100):
@@ -72,11 +78,20 @@ async def render(payload, *, timeout=TIMEOUT):
             result.extend(part)
             if len(result) > MAX_OUTPUT:
                 raise ValueError("report output exceeds safety limit")
-        if await proc.wait() != 0:
-            raise RuntimeError("report worker failed")
-        result = json.loads(result)
-        if not result.get("ok"):
-            raise RuntimeError("report worker: " + result.get("error", "unknown"))
+        code = await proc.wait()
+        if code != 0:
+            logger.warning("report_worker_exit code=%s response_bytes=%s", code, len(result))
+            raise ReportWorkerError(f"worker_exit_{code}")
+        try:
+            result = json.loads(result)
+        except (ValueError, UnicodeError) as exc:
+            logger.warning("report_worker_invalid_response bytes=%s", len(result))
+            raise ReportWorkerError("invalid_worker_response") from exc
+        if not isinstance(result, dict) or not result.get("ok"):
+            error = result.get("error", "unknown") if isinstance(result, dict) else "invalid_type"
+            stage = result.get("stage", "unknown") if isinstance(result, dict) else "unknown"
+            logger.warning("report_worker_error stage=%s type=%s", stage, error)
+            raise ReportWorkerError(f"{stage}:{error}")
         if "pdf" in result:
             result["pdf"] = base64.b64decode(result["pdf"], validate=True)
         if "pdfs" in result:
@@ -84,6 +99,12 @@ async def render(payload, *, timeout=TIMEOUT):
         return result
     try:
         return await asyncio.wait_for(exchange(), timeout)
+    except (BrokenPipeError, ConnectionResetError) as exc:
+        logger.warning("report_worker_pipe_closed code=%s", proc.returncode)
+        raise ReportWorkerError("worker_pipe_closed") from exc
+    except asyncio.TimeoutError:
+        logger.warning("report_worker_timeout seconds=%s", timeout)
+        raise
     finally:
         if proc.returncode is None:
             try:
@@ -93,7 +114,11 @@ async def render(payload, *, timeout=TIMEOUT):
             await proc.wait()
 
 
+_worker_stage = "startup"
+
+
 def _worker(protocol=None):
+    global _worker_stage
     # Keep model/runtime caches out of the report process and cap address space
     # on Linux. The parent also caps IPC and kills the worker on timeout.
     if sys.platform.startswith("linux"):
@@ -101,10 +126,12 @@ def _worker(protocol=None):
         cap = int(os.environ["OK_REPORT_PROCESS_MEMORY"])
         resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
         resource.setrlimit(resource.RLIMIT_CPU, (80, 85))
+    _worker_stage = "imports"
     from datetime import date
     from bot_reports import daily_protection_data, daily_protection_pdf
     from group_protection import incident_pending
 
+    _worker_stage = "input"
     payload = json.load(sys.stdin)
     state = payload["state"]
     scope = set(payload["scope"])
@@ -136,6 +163,7 @@ def _worker(protocol=None):
 
     started = time.perf_counter()
     day = date.fromisoformat(payload["day"]) if payload.get("day") else None
+    _worker_stage = "projection"
     data = daily_protection_data(View(), day, state=state, scope=scope,
         start=payload.get("start"), end=payload.get("end"),
         include_details=payload.get("kind") == "detail")
@@ -149,13 +177,20 @@ def _worker(protocol=None):
         chunks = detail_parts(details) if payload.get("kind") == "detail" else [details]
         pdfs = []
         pages = 0
+        _worker_stage = "pdf_import"
         import pymupdf
         for index, chunk in enumerate(chunks, 1):
             part = {**data, "details": chunk}
             if len(chunks) > 1:
                 part["period"] += f" · الجزء {index}/{len(chunks)}؛ الإجماليات لكامل الطلب"
+            _worker_stage = "pdf_render"
             raw = daily_protection_pdf(part)
+            _worker_stage = "pdf_validate"
+            if not raw or not raw.startswith(b"%PDF-"):
+                raise ValueError("invalid PDF output")
             with pymupdf.open(stream=raw, filetype="pdf") as doc:
+                if len(doc) == 0:
+                    raise ValueError("empty PDF")
                 pages += len(doc)
             pdfs.append(base64.b64encode(raw).decode("ascii"))
             if sum(map(len, pdfs)) > MAX_OUTPUT - 65536:
@@ -164,6 +199,7 @@ def _worker(protocol=None):
         result["bytes"] = sum(len(value) * 3 // 4 for value in pdfs)
         result["pages"] = pages
         result["pdfs"] = pdfs
+    _worker_stage = "response"
     print(json.dumps(result, separators=(",", ":")), file=protocol or sys.stdout, flush=True)
 
 
@@ -174,6 +210,6 @@ if __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1] == "--worker":
     try:
         _worker(protocol)
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": type(exc).__name__}), file=protocol, flush=True)
+        print(json.dumps({"ok": False, "error": type(exc).__name__, "stage": _worker_stage}), file=protocol, flush=True)
     finally:
         protocol.close()
