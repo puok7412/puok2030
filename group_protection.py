@@ -3770,7 +3770,7 @@ class GroupProtection:
     def outcome(self, incident, fresh=True, *, moderator_view=False):
         if moderator_view:
             return self.moderator_outcome(incident, fresh=fresh)
-        if incident.get("context_resolved_by") and incident.get("context_resolved_proof") == incident.get("proof"):
+        if not incident.get("explicit_x") and incident.get("context_resolved_by") and incident.get("context_resolved_proof") == incident.get("proof"):
             parent = (self.state() or {}).get("incidents", {}).get(incident["context_resolved_by"])
             if parent and parent["id"] != incident["id"] and not parent.get("context_resolved_by"):
                 return self.outcome(parent, fresh=False) + "\nعولجت هذه الرسالة ضمن الإعلان المجمع الموثّق."
@@ -3790,9 +3790,13 @@ class GroupProtection:
                          "لم يُقيّد" if results.get("restrict") is False else "تعذّر التحقق")
         decision = incident.get("corrected_decision") or incident.get("decision")
         if decision == "safe":
+            if incident.get("correction_status") == "restriction_restored":
+                account_state = "تم التحقق من رفع القيد"
+            elif incident.get("correction_status") == "member_left_no_action":
+                account_state = "غادر المجموعة؛ لم يُطلب تقييد جديد"
             if results.get("delete") is not True:
                 content_state = "لم يُطلب حذف بموجب هذا القرار"
-            if results.get("restrict") is not True:
+            if results.get("restrict") is not True and incident.get("correction_status") not in ("restriction_restored", "member_left_no_action"):
                 account_state = "لم يُطلب تقييد بموجب هذا القرار"
         label = "اعتماد محتوى سليم" if decision == "safe" else "اعتماد مخالفة" if saved else "لم يُحفظ قرار"
         lines = [OK_IDENTITY, "🛡️ " + title, "━━━━━━━━━━━━━━",
@@ -3801,7 +3805,7 @@ class GroupProtection:
                  "🛡️ المحتوى: " + content_state, "🔒 الحساب: " + account_state]
         name = self.actor_label(incident.get("actor_id"), incident.get("actor_name")) if incident.get("actor_id") else incident.get("actor_name")
         if incident.get("corrected_decision"):
-            lines.append("يوجد تصحيح إداري؛ راجع الحالة الموثّقة والقيود الحالية.")
+            lines.append("يوجد تصحيح إداري محفوظ." if complete else "يوجد تصحيح إداري؛ راجع الحالة الموثّقة والقيود الحالية.")
         elif saved and incident.get("actor_id") and name and name not in ("مشرف مخول", "المشرف المخول"):
             lines.append("👤 صاحب القرار: " + str(name)[:128])
         elif saved and incident.get("actor_id") == 0:
@@ -3827,6 +3831,8 @@ class GroupProtection:
             lines.append(status_note)
         if incident.get("uncertain_operations", {}).get("delete"):
             lines.append("نتيجة الحذف مجهولة؛ يلزم التحقق من الأصل قبل إعادة المحاولة.")
+        if incident.get("delete_failure") == "telegram_delete_age_limit" and results.get("delete") is not True:
+            lines.append("تعذر حذف المحتوى لتجاوزه 48 ساعة؛ يرجى حذفه يدوياً من المجموعة.")
         if incident.get("failure_reason"):
             lines.append("سبب تعذر الإجراء: " + str(incident["failure_reason"])[:160])
         context_results = incident.get("context_delete_results", {})
@@ -3874,7 +3880,7 @@ class GroupProtection:
                       "الحساب: " + ("مقيّد مسبقاً" if results.get("restrict") is True and incident.get("existing_restriction") else
                        "تأكد تقييده" if results.get("restrict") is True else "لم يتأكد تقييده")]
         if incident.get("corrected_decision"):
-            lines.append("يوجد تصحيح إداري مسجل؛ راجع حالة القيود مع الإدارة.")
+            lines.append("يوجد تصحيح إداري محفوظ." if complete else "يوجد تصحيح إداري مسجل؛ راجع حالة القيود مع الإدارة.")
         elif saved and incident.get("actor_id"):
             lines.append("👤 صاحب القرار: " + self.actor_label(incident["actor_id"], incident.get("actor_name"))[:128])
         elif saved and incident.get("actor_id") == 0:
@@ -3912,8 +3918,10 @@ class GroupProtection:
         if (not item.get("decision") or item.get("decision_saved") is False
                 or item.get("outcome_saved") is False):
             return False
+        if item.get("corrected_decision") == "safe":
+            return not incident_pending(item)
         if item.get("corrected_decision"):
-            return False  # Corrections retain their existing reconciliation path.
+            return False
         if item.get("decision") == "safe":
             return item.get("status") == "safe_no_action"
         if item.get("status") in ("processing", "checkpoint_failed", "decision_checkpoint_failed_no_action",
@@ -4325,7 +4333,8 @@ class GroupProtection:
                    knowledge=incident.get("results", {}).get("knowledge"),
                    reason=incident.get("restriction_failure") or incident.get("failure_reason"))
         result = incident.get("results", {})
-        complete = bool(fresh and self.review_complete(incident))
+        complete = bool(fresh and self.review_complete(incident)
+                        and all(result.get(key) is True for key in ("delete", "restrict", "command", "knowledge")))
         await private_result(
             ("<b>🟢 تم التنفيذ</b>" if complete else "<b>🟠 نتيجة التنفيذ</b>")
             + "\n\n👤 الحساب: " + html.escape(str(incident.get("sender_name") or "غير متاح"))
@@ -5916,7 +5925,20 @@ class GroupProtection:
                                       and member.status in ("member", "restricted")
                                       and not incident.get("command_message_id")
                                       and not incident.get("command_message_ids"))
+            source_date = origin.get("date")
+            manual_delete_expired = bool(
+                explicit_manual_delete and isinstance(source_date, (int, float))
+                and time.time() - source_date >= 48 * 3600
+                and results.get("delete") is not True
+            )
+            if manual_delete_expired:
+                if not uncertain.get("delete"):
+                    results["delete"] = False
+                incident["delete_failure"] = "telegram_delete_age_limit"
+                incident["status"] = "action_incomplete"
+                self.trace("action", cid, mid, operation="delete", result="skipped", reason="telegram_delete_age_limit")
             if ((automatic_early_delete or explicit_manual_delete)
+                    and not manual_delete_expired
                     and incident.get("bot_can_delete_messages") is not False
                     and results.get("delete") is not True and not uncertain.get("delete")):
                 incident["pending_operation"] = "delete"
@@ -5938,6 +5960,8 @@ class GroupProtection:
                     elif not rejected:
                         uncertain["delete"] = True
                     incident["failure_reason"] = api_failure(exc)
+                    incident["failure_diagnostic"] = api_diagnostic(exc)
+                    self.trace("action", cid, mid, operation="delete", result="failed", reason=api_diagnostic(exc))
                 elapsed = round((time.perf_counter() - delete_started)*1000, 1)
                 self.trace("action", cid, mid, operation="delete", result="confirmed" if results.get("delete") is True else "not_confirmed", duration_ms=elapsed, path="early_delete")
                 incident.setdefault("timing_ms", {})["delete"] = elapsed
@@ -6156,6 +6180,8 @@ class GroupProtection:
                 else ["delete", "restrict"]
             )
             for operation in operations:
+                if operation == "delete" and manual_delete_expired:
+                    continue
                 if operation == "restrict" and not restriction_ready:
                     continue
                 if (
