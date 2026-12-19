@@ -6744,6 +6744,9 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
         _ACTIVE_ADMIN_UI[uid] = (sent.chat_id, sent.message_id)
     try:
         await query.edit_message_reply_markup(reply_markup=None)
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            log_suppressed_exception('main.py._panel_replace:6722', exc)
     except Exception as _r9_exc:
         log_suppressed_exception('main.py._panel_replace:6722', _r9_exc)
     return True
@@ -8398,7 +8401,17 @@ async def _confirm_remote_state(bot):
         or (tracker.get("retry_at") or 0) > time.time()
     ):
         return False
+    # Avoid another full serialization/upload when this exact meaningful
+    # revision is already durably confirmed. Never bypass a pending full backup.
+    if (not _BACKUP_LOCK.locked() and not tracker.get("full_due")
+            and tracker.get("last_success_lineage") == expected.get("lineage")
+            and tracker.get("last_success_meaningful_sha256") == expected.get("meaningful_sha256")
+            and int(tracker.get("last_success_revision", -1)) >= int(expected.get("revision", 0))):
+        return True
+    started = time.perf_counter()
     ok = await backup_to_tg(bot, reason="automatic")
+    logger.info("remote_checkpoint_wait duration_ms=%.1f confirmed_upload=%s",
+                (time.perf_counter() - started) * 1000, ok)
     if not ok and _STARTED and _backup_tracking().get("retry_at") is None:
         await _schedule_backup_failure(application)
         return False
@@ -10412,6 +10425,17 @@ async def _log_resource_usage(context=None):
         rss_mb = process.memory_info().rss / (1024 * 1024)
         cpu_pct = process.cpu_percent(interval=None)
         logger.info("موارد التشغيل | ذاكرة=%.1fMB | معالج=%.1f%%", rss_mb, cpu_pct)
+        # Container usage includes other processes and native allocations, not
+        # just the bot RSS. Log it without changing the report memory limits.
+        try:
+            with open("/sys/fs/cgroup/memory.current", encoding="ascii") as stream:
+                used = int(stream.read().strip())
+            with open("/sys/fs/cgroup/memory.max", encoding="ascii") as stream:
+                limit = stream.read().strip()
+            logger.info("runtime_memory cgroup_used_mb=%.1f cgroup_limit_mb=%s",
+                        used / 1048576, "unlimited" if limit == "max" else round(int(limit) / 1048576, 1))
+        except (OSError, ValueError):
+            pass
     except Exception as exc:
         logger.warning("تعذر قياس موارد التشغيل | السبب=%s", type(exc).__name__)
 
