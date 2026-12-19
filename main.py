@@ -7996,20 +7996,13 @@ async def _refresh_owner_identities(bot):
 def _owner_display_role(uid):
     if not _is_bot_owner(uid):
         return ""
-    uid = int(uid)
-    director = os.getenv("OK_ADMIN_DIRECTOR_ID", "").strip()
-    technical = os.getenv("OK_TECHNICAL_DIRECTOR_ID", "").strip()
-    if director != technical:
-        if str(uid) == director:
-            return "الإدارة العليا"
-        if str(uid) == technical:
-            return "المدير التنفيذي"
-    return "مالك مسجل"
+    return {1543083749: "مالك النظام", 7300565709: "مدير تنفيذي"}.get(int(uid), "مالك مسجل")
 
 
 def _owner_display_name(uid):
-    role = _owner_display_role(uid)
-    return {"الإدارة العليا": "أبو ثامر الطيب", "المدير التنفيذي": "المهندس بدر"}.get(role, "")
+    if not _is_bot_owner(uid):
+        return ""
+    return {1543083749: "أبو ثامر الطيب", 7300565709: "المهندس بدر"}.get(int(uid), "")
 
 
 def _display_identity_html(uid, fallback):
