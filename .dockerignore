@@ -1,0 +1,15 @@
+*
+!Dockerfile
+!requirements.txt
+!main.py
+!group_protection.py
+!protection_console.py
+!protection_records.py
+!adaptive_protection.py
+!media_analysis.py
+!semantic_analysis.py
+!poll_options.py
+!telegram_state_files.py
+!bot_reports.py
+!nook.jpg
+!ok_support.jpg
