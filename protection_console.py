@@ -91,7 +91,7 @@ def render_card(values, *, central=False, protection="", logo=None):
         label((130, 316, 340, 355), "نسبة المعالجة", 19, "DFEDF8", False, "center")
         rows = [("إجمالي المرصود", detected, cyan), ("المعالج", processed, green)]
         if central:
-            rows += [("بانتظار المراجعة", values["pending"], orange), ("خارج المعالجة والمراجعة", values.get("unaccounted", 0), "9FBAD0")]
+            rows += [("بانتظار المراجعة والمطابقة", values["pending"], orange)]
         elif values.get("public"):
             rows.append(("مجموعات تحت الحماية", values["network_groups"], cyan))
         for i, (title, count, color) in enumerate(rows):
@@ -240,14 +240,23 @@ class ProtectionConsole:
         for row in latest.values():
             iid, cid, _, _, detected, processed, pending = row
             target = counts.setdefault(int(cid), [0, 0, 0, 0])
-            target[3] += int(bool(detected) and not processed and not pending)
-            for i, value in enumerate((detected, processed, pending)):
+            legacy_gap = int(bool(detected) and not processed and not pending)
+            # Old archive pages may contain a detected case that predates the
+            # current incident_pending() semantics. It is not allowed to vanish
+            # between counters: expose it as review/reconciliation work.
+            target[3] += legacy_gap
+            pending_bucket = int(bool(detected) and not bool(processed) and (bool(pending) or legacy_gap))
+            for i, value in enumerate((detected, processed, pending_bucket)):
                 target[i] += value
         return counts
 
     async def projection(self, bot, uid, counts=None):
         scope = await self.allowed(bot, uid, "live")
         central_scope = await self.central_scope(bot, uid)
+        # A scoped delegate with details-only permission must see a PRIVATE
+        # dashboard and its report entry, not the public statistics panel.
+        if not scope:
+            scope = await self.allowed(bot, uid, "details")
         if not scope:
             if not self.always_visible(uid) and not self.h.get("_support_allowed", lambda _: False)(uid):
                 admin_visible, public_visible = self.managers_enabled(), self.public_enabled()
@@ -273,10 +282,13 @@ class ProtectionConsole:
             data["central_groups"] = sorted(central_scope)
             enforcing = [cid for cid in central_scope if self.p.mode(cid) == "ENFORCE" and cid in self.p.armed]
             data["protection"] = "حماية فعلية" if len(enforcing) == len(central_scope) else "حماية جزئية" if enforcing else "مراقبة" if any(self.p.mode(cid) == "MONITOR" for cid in central_scope) else "متوقفة"
-        if central_scope:
+        if scope:
+            data["delegate_id"] = uid
             names = self.h.get("known_chats_admins", {})
             data["delegate_name"] = next((str(v.get(uid) or v.get(str(uid))) for v in names.values() if v.get(uid) or v.get(str(uid))), "حساب الإدارة")[:45]
-            data["delegate_role"] = self.h.get("_owner_display_role", lambda _: "الإدارة العليا")(uid) if self.h["_is_bot_owner"](uid) else "مفوض الرصد والحماية"
+            if self.h["_is_bot_owner"](uid):
+                data["delegate_name"] = self.p.actor_name(uid)
+            data["delegate_role"] = self.h.get("_owner_display_role", lambda _: "الإدارة العليا")(uid) if self.h["_is_bot_owner"](uid) else "مشرف تنفيذي"
         cutoff = time.time() - 86400
         recent = {}
         for row in self.p.records.summaries():
@@ -291,34 +303,37 @@ class ProtectionConsole:
 
     def caption(self, data):
         value = "🛡️ <b>OK | لوحة الرصد والحماية</b>"
-        if data.get("detected"):
-            ratio = data["processed"] / data["detected"] * 100
-            value += f"\n\n📈 <b>نسبة المعالجة: {ratio:.1f}%</b>\nالمرصود: {data['detected']:,} | المعالج: {data['processed']:,}"
+        if data.get("delegate_id"):
+            value += "\n" + self.p.account_link(data["delegate_id"], data.get("delegate_name"), role=True)
         if "recent24" in data:
-            value += f"\n📊 آخر 24 ساعة | {data['recent24']:,} حالة رصد"
-        if "pending" in data:
-            value += f"\n🟠 تتطلب تدخلاً: {data['pending']:,}" if data["pending"] else "\n✅ لا تدخل إداري مطلوب"
-        if data.get("unaccounted"):
-            value += f"\n📁 مرصودة خارج المعالجة والمراجعة: {data['unaccounted']:,} (تحتاج مطابقة السجل)"
+            value += f"\n\n📊 <b>ملخص آخر 24 ساعة</b>\nالمخالفات المرصودة: {data['recent24']:,}"
         return value
 
     async def buttons(self, bot, uid, data):
+        """Show only actions backed by the viewer's actual capabilities.
+
+        Reading the live summary alone must not expose decisions or reports;
+        holding details permission must reveal the calendar/PDF entry even
+        when the delegate has no central executive authority.
+        """
         rows = []
-        if not data.get("public") and "pending" in data:
-            rows = [[("🛡️ اعتماد المخالفات ومراجعة المشتبه بها", "protect:cases:r:0:0")],
-                    [(f"🟠 مراجعة الحالات المعلقة ({data['pending']})", "protect:cases:p:0:0")],
-                    [("📚 سجل إجراءات الحماية", "protect:cases:h:0:0")],
-                    [("📊 التقرير الأمني اليومي", "protect:live:report")]]
+        if not data.get("public"):
+            can_decide = bool(await self.allowed(bot, uid, "decide"))
+            can_execute = bool(await self.allowed(bot, uid, "execute"))
+            can_details = bool(await self.allowed(bot, uid, "details"))
+            central = bool(await self.central_scope(bot, uid))
+            if can_decide or can_execute:
+                count = int(data.get("pending", 0) or 0)
+                label = f"🛡️ مراجعة واعتماد المخالفات ({count})" if count else "🛡️ مراجعة واعتماد المخالفات"
+                rows.append([(label, "protect:cases:p:0:0")])
+            if can_details:
+                rows.append([("📚 سجل إجراءات الحماية", "protect:cases:h:0:0")])
+                rows.append([("📊 إصدار تقرير أمني 📅", "protect:live:report")])
             if self.h["_is_bot_owner"](uid):
-                rows.append([("👥 إدارة المفوضين والصلاحيات", "protect:live:delegates")])
-            else:
-                rows = [[("🛡️ مراجعة واعتماد المخالفات", "protect:cases:r:0:0")], [(f"🟠 الحالات المعلقة ({data['pending']})", "protect:cases:p:0:0")], [("📊 التقرير الأمني PDF", "protect:live:report")]]
-        elif not data.get("public") and await self.allowed(bot, uid, "details"):
-            rows = [[("📚 المخالفات المعالجة المصرح بها", "protect:cases:h:0:0")]]
+                rows.append([("👥 إدارة المشرفين", "protect:live:delegates")])
         if self.h.get("_support_allowed", lambda _: False)(uid):
             rows.append([("📨 إدارة طلبات الدعم التقني والاعتراض", "oks:staff")])
-        # A persisted nonce identifies this bot's panel after an uncertain send.
-        # The existing live:open callback still checks the viewer's permissions.
+        # Retain the stable token needed to recover an uncertain panel send.
         record = self.panels().setdefault(str(uid), {})
         token = record.setdefault("panel_key", secrets.token_hex(12))
         if not data.get("public"):
@@ -381,7 +396,7 @@ class ProtectionConsole:
         key = hashlib.sha256(json.dumps(visual, sort_keys=True).encode()).hexdigest()
         if key not in self.image_cache:
             self.image_cache[key] = await asyncio.to_thread(render_card, data, central="pending" in data, protection=data.get("protection", ""))
-            while len(self.image_cache) > 4:
+            while len(self.image_cache) > 2:
                 self.image_cache.popitem(last=False)
         self.image_cache.move_to_end(key)
         return key, self.image_cache[key]
@@ -553,7 +568,10 @@ class ProtectionConsole:
         fingerprint = hashlib.sha256(json.dumps({"identity": "monitoring_protection_ok_v2", "data": data}, sort_keys=True).encode()).hexdigest()
         unchanged = bool(record and record.get("message_id") and record.get("fingerprint") == fingerprint and not record.get("disabled"))
         if unchanged:
-            if not explicit and time.monotonic() - self.panel_checks.get(uid, float("-inf")) < 60:
+            # Telegram edit requests are not a health-check API. Limit passive
+            # verification to 5 minutes; keep explicit refresh capable of
+            # verifying the original card immediately.
+            if not explicit and time.monotonic() - self.panel_checks.get(uid, float("-inf")) < 300:
                 return True
         # A caption check verifies existence without rendering/uploading the card.
         raw = None if unchanged else (await self.image(data))[1]
@@ -845,7 +863,8 @@ class ProtectionConsole:
                         self.h["logger"].warning("security_panel_update type=%s", type(exc).__name__)
                     await asyncio.sleep(.25)
                 self.update_cursors[name] = start+2 if start+2<len(panels) else 0
-                if self.update_cursors[name]: self.dirty = True
+                # Pagination through existing panels is not a new incident.
+                # Do not re-archive protection records every worker cycle.
 
     async def access_page(self, query, bot, uid, target=0, page=0):
         if not self.h["_is_bot_owner"](uid):
@@ -860,7 +879,7 @@ class ProtectionConsole:
             if page: rows.append([("السابق", f"protect:access:list:{page-1}")])
             if (page+1)*8 < len(entries): rows.append([("التالي", f"protect:access:list:{page+1}")])
             rows.append([("رجوع إلى لوحة الحماية", "protect:home"), ("الأذونات", "panel:permissions")])
-            text = "🛡️ OK | مركز الرصد والحماية\nإدارة المفوضين والصلاحيات حسب المجموعة."
+            text = "🛡️ OK | مركز الرصد والحماية\nإدارة المشرفين حسب المجموعة."
         else:
             draft = getattr(self, "_grant_drafts", {}).get((uid, target))
             grant = draft[0] if draft else self.grants().get(str(target), {})
@@ -879,7 +898,7 @@ class ProtectionConsole:
             if page: nav.append(("السابق", f"protect:access:user:{target}:{page-1}"))
             if (page+1)*6 < len(groups): nav.append(("التالي", f"protect:access:user:{target}:{page+1}"))
             if nav: rows.append(nav)
-            rows += [[("منح جميع صلاحيات الحماية والدعم", f"protect:access:full:{target}")], [("الدعم التقني: " + ("✓" if str(target) in (draft[1] if draft else self.h["global_settings"].get("ok_support_staff", [])) else "○"), f"protect:access:support:{target}")], [("سحب جميع الصلاحيات", f"protect:access:revoke:{target}")], [("حفظ واعتماد الصلاحيات", f"protect:access:save:{target}")], [("رجوع إلى المفوضين", "protect:access:list:0")]]
+            rows += [[("منح جميع صلاحيات الحماية والدعم", f"protect:access:full:{target}")], [("الدعم التقني: " + ("✓" if str(target) in (draft[1] if draft else self.h["global_settings"].get("ok_support_staff", [])) else "○"), f"protect:access:support:{target}")], [("إنهاء التكليف", f"protect:access:revoke:{target}")], [("حفظ واعتماد الصلاحيات", f"protect:access:save:{target}")], [("رجوع إلى المشرفين", "protect:access:list:0")]]
             memberships = []
             async def membership(cid):
                 try:
@@ -1013,22 +1032,27 @@ class ProtectionConsole:
             enabled = bool(lines)
             rows = []
             if live_scope:
-                rows.append([("🛡️ فتح لوحة الرصد والحماية", "protect:live:invite")])
+                rows.append([("🛡️ فتح اللوحة الأمنية", "protect:live:invite")])
             if support:
                 rows.append([("📨 مركز الدعم التقني", "oks:staff")])
-            title = "تم اعتماد صلاحياتك الإدارية" if enabled else "تم سحب صلاحياتك الإدارية"
-            body = (f"🛡️ OK | {title}\n━━━━━━━━━━━━\nأهلاً بك، {name} 🌷\n\n"
-                    + ("يسعدنا انضمامك إلى فريق الإدارة.\nالصلاحيات المعتمدة:\n" + "\n".join(lines) if enabled else "تم تحديث نطاق تفويضك ولم تعد لديك صلاحيات إدارية في هذا المركز.")
-                    + "\n\nإدارة النشر وحماية المحتوى | OK")
+            title = "تم التعيين" if enabled else "إنهاء التكليف"
+            if enabled and old_grant.get("active"):
+                title = "تحديث الصلاحيات"
+            body = (f"🛡️ <b>OK | مركز إدارة النشر وحماية المحتوى</b>\n━━━━━━━━━━━━\n<b>{title}</b>\n"
+                    + self.p.account_link(target, name, role=True) + "\n"
+                    + "بقرار من: " + self.p.account_link(uid, role=True) + "\n\n"
+                    + ("● التصريح نشط\n" + html.escape("\n".join(lines)) if enabled else "تم إنهاء التكليف والصلاحيات المرتبطة به. نشكر لك جهودك."))
             delivered = False
             try:
-                await bot.send_message(chat_id=target, text=body, reply_markup=self.p.markup(rows) if rows else None)
+                await bot.send_message(chat_id=target, text=body, parse_mode="HTML", reply_markup=self.p.markup(rows) if rows else None)
                 delivered = True
             except Exception as exc:
                 self.h["logger"].warning("delegate_notice_failed type=%s", type(exc).__name__)
-            await bot.send_message(chat_id=uid, text=("🛡️ OK | تأكيد التفويض الإداري\n━━━━━━━━━━━━\n"
-                + f"✅ {title.replace('صلاحياتك', 'الصلاحيات')}\nالمفوض: {name}\nالحفظ: مؤكد\n"
-                + ("إشعار المفوض: تم الإرسال" if delivered else "إشعار المفوض: تعذر الإرسال؛ اطلب منه فتح البوت.")))
+            for recipient in {uid, 1543083749, 7300565709}:
+                try:
+                    await bot.send_message(chat_id=recipient, text=body + "\n\n" + ("تم إرسال الإشعار" if delivered else "تعذر إرسال الإشعار؛ اطلب من المشرف فتح البوت."), parse_mode="HTML")
+                except Exception as exc:
+                    self.h["logger"].warning("delegate_admin_notice_failed type=%s", type(exc).__name__)
             await self.remove_panel(bot, target, workspace=True)
             self.dirty = True
             if action != "revoke":
@@ -1046,7 +1070,7 @@ class ProtectionConsole:
         expires, query = self.inputs[uid]
         if expires < time.monotonic() or not self.h["_is_bot_owner"](uid):
             self.inputs.pop(uid, None)
-            await update.effective_message.reply_text("OK | انتهت جلسة إضافة المفوض؛ افتح إدارة المفوضين مجدداً.")
+            await update.effective_message.reply_text("OK | انتهت جلسة تعيين مشرف تنفيذي؛ افتح إدارة المشرفين مجدداً.")
             return True
         value = (getattr(update.effective_message, "text", "") or "").strip()
         if value in ("إلغاء", "الغاء", "cancel"):
@@ -1107,7 +1131,7 @@ class ProtectionConsole:
             label = f"{name[:25]} — {target} | " + ("، ".join(groups)[:65] if groups else "لم تتأكد العضوية")
             rows.append([(f"{name[:25]} — {target}", f"protect:access:user:{target}:0")])
             identity_lines.append(f"{name} ({target}): " + ("، ".join(groups) if groups else "لم تتأكد العضوية"))
-        rows.append([("بحث جديد", "protect:access:input"), ("رجوع إلى المفوضين", "protect:access:list:0")])
+        rows.append([("بحث جديد", "protect:access:input"), ("رجوع إلى المشرفين", "protect:access:list:0")])
         # A user message is not a callback: never reuse the obsolete query.
         text = "اختر الحساب لتأكيد هويته قبل منح الصلاحيات." if matches else "لم يُعثر على حساب معروف مطابق. أرسل الرقم أو حوّل رسالة بهوية ظاهرة، أو اطلب من العضو فتح البوت."
         if identity_lines:

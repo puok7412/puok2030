@@ -1348,7 +1348,13 @@ def human_confirmed_variant(profile, sample, models, knowledge_index=None):
                 continue
             shared = current_tokens & reference_tokens
             union = current_tokens | reference_tokens
-            if len(shared) >= 3 and len(shared) / max(1, len(union)) >= 0.65:
+            # A changed phone number, price, sentence order, or extra filler
+            # must not defeat a previously confirmed campaign.  Require at
+            # least three shared content words AND independent high-risk
+            # signals in both messages; never sanction on a lone keyword.
+            # The bounded ratio tolerates changed advertising copy but keeps
+            # unrelated discussions out of automatic enforcement.
+            if len(shared) >= 3 and len(shared) / max(1, len(union)) >= 0.40:
                 return category, key
     return None
 

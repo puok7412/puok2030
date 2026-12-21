@@ -6108,7 +6108,7 @@ async def auto_register_chat(update: Update, context: ContextTypes.DEFAULT_TYPE)
 def permissions_root_keyboard(user_id=None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            *([[InlineKeyboardButton("مشاهدة لوحة الأداء الأمني الحية", callback_data="protect:access:list:0")]] if _is_bot_owner(user_id) else []),
+            *([[InlineKeyboardButton("إدارة المشرفين", callback_data="protect:access:list:0")]] if _is_bot_owner(user_id) else []),
             [
                 InlineKeyboardButton(
                     "👑 الملاك العامون", callback_data="perm:list:owners:0"
@@ -6586,7 +6586,7 @@ def _admin_navigation_markup(route, markup, uid):
                     and button.callback_data == "panel:back"
                     and any(word in button.text for word in ("رجوع", "عودة"))):
                 button = InlineKeyboardButton(button.text, callback_data=parent)
-            if not _is_bot_owner(uid) and (button.callback_data or "").startswith(("panel:", "perm:")):
+            if not (_is_bot_owner(uid) or _has_active_admin_delegate(uid)) and (button.callback_data or "").startswith(("panel:", "perm:")):
                 continue
             navigation = any(word in button.text for word in ("رجوع", "عودة", "الرئيسية"))
             if navigation and button.callback_data in seen_navigation:
@@ -6599,13 +6599,13 @@ def _admin_navigation_markup(route, markup, uid):
     destinations = {button.callback_data for row in rows for button in row if button.callback_data}
     has_back = any("رجوع" in button.text or "عودة" in button.text for row in rows for button in row)
     has_home = any("الرئيسية" in button.text for row in rows for button in row)
-    if parent == "panel:back" and uid is not None and not _is_bot_owner(uid):
-        parent = None
+    if uid is not None and not (_is_bot_owner(uid) or _has_active_admin_delegate(uid)):
+        parent = "protect:home" if route.startswith("protect:") and route != "protect:home" else None
     if parent and not has_back and parent != route and parent not in destinations:
         rows.append([InlineKeyboardButton("◀️ رجوع", callback_data=parent)])
     # The main admin panel is access-controlled; group moderators must never
     # receive a misleading navigation shortcut to a panel they cannot enter.
-    if uid is not None and _is_bot_owner(uid) and not has_home and "panel:back" not in destinations and route != "panel:back":
+    if uid is not None and (_is_bot_owner(uid) or _has_active_admin_delegate(uid)) and not has_home and "panel:back" not in destinations and route.startswith(("panel:", "perm:")) and route != "panel:back":
         rows.append([InlineKeyboardButton("🏠 الرئيسية", callback_data="panel:back")])
     close_route = "protect:close_ui" if route.startswith("protect:") or (route.startswith("report:") and not _is_bot_owner(uid)) else "panel:exit"
     if not any(b.callback_data == close_route for row in rows for b in row):
@@ -6657,7 +6657,7 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
 async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = "panel:backup" if query.data == "panel:backup_now" else query.data
-    if not _is_bot_owner(query.from_user.id) or query.message.chat_id != query.from_user.id:
+    if query.message.chat_id != query.from_user.id or not await _can_use_admin_panel(context.bot, query.from_user.id):
         await query.answer(_ADMIN_DENIED, show_alert=True)
         return
     active = _ACTIVE_ADMIN_UI.get(query.from_user.id)
@@ -7971,23 +7971,7 @@ async def _refresh_owner_identities(bot):
 
 
 def _owner_display_role(uid):
-    if not _is_bot_owner(uid):
-        return ""
-    uid = int(uid)
-    director = os.getenv("OK_ADMIN_DIRECTOR_ID", "").strip()
-    technical = os.getenv("OK_TECHNICAL_DIRECTOR_ID", "").strip()
-    if director != technical:
-        if str(uid) == director:
-            return "الإدارة العليا"
-        if str(uid) == technical:
-            return "المدير التنفيذي"
-    directors = [i for i, (_, username) in _OWNER_IDENTITIES.items() if username.casefold() == "abu_thamer_altayeb"]
-    technicians = [i for i, (name, _) in _OWNER_IDENTITIES.items() if re.sub(r"\s+", "", name).casefold() == "eng.bader"]
-    if len(directors) == 1 and uid == directors[0] and uid not in technicians:
-        return "الإدارة العليا"
-    if len(technicians) == 1 and uid == technicians[0] and uid not in directors:
-        return "المدير التنفيذي"
-    return "الإدارة العليا"
+    return {1543083749: "مالك النظام", 7300565709: "مدير النظام"}.get(int(uid or 0), "")
 
 
 def _admin_delegates():
@@ -8010,8 +7994,21 @@ async def _is_current_group_admin(bot, uid):
     return False
 
 
+def _has_active_admin_delegate(uid):
+    try:
+        record = _admin_delegates().get(str(int(uid)))
+    except (TypeError, ValueError):
+        return False
+    return isinstance(record, dict) and record.get("active") is True
+
+
 async def _can_use_admin_panel(bot, uid, *, enter=False):
-    if _is_bot_owner(uid):
+    # Security-panel grants NEVER imply admin-panel access. Only the two system
+    # principals or an explicit, separately persisted admin_access_delegates
+    # grant may enter the administration panel.
+    if _is_bot_owner(uid) or _has_active_admin_delegate(uid):
+        if enter:
+            _ADMIN_PANEL_SESSIONS[uid] = time.monotonic() + 3600
         return True
     _ADMIN_PANEL_SESSIONS.pop(uid, None)
     return False
@@ -8106,8 +8103,22 @@ async def _admin_access_input(update, context):
         _ADMIN_PANEL_SESSIONS.pop(target, None)
         _ADMIN_ACCESS_PENDING.discard(uid)
         await update.effective_message.reply_text(
-            "تم منح التفويض وحفظه. يمكن للمفوض استخدام لوحة الإدارة عبر رمز الدخول المخصص؛ لم تتغير صلاحيات النشر."
+            "تم منح صلاحية لوحة الإدارة وحفظها بشكل مستقل عن صلاحيات اللوحة الأمنية."
         )
+        try:
+            role_link = protection.account_link(target, role=True)
+            actor_link = protection.account_link(uid, role=True)
+            live_scope = await protection.console.allowed(context.bot, target, "live")
+            rows = [[InlineKeyboardButton("🛡️ فتح اللوحة الأمنية", callback_data="protect:live:invite")]] if live_scope else []
+            await context.bot.send_message(
+                chat_id=target, parse_mode="HTML",
+                text=("🛡️ <b>OK | مركز إدارة النشر وحماية المحتوى</b>\n━━━━━━━━━━━━\n"
+                      "<b>تم منح صلاحية لوحة الإدارة</b>\n" + role_link +
+                      "\nبقرار من: " + actor_link +
+                      "\n\nهذه الصلاحية مستقلة عن صلاحيات اللوحة الأمنية."),
+                reply_markup=InlineKeyboardMarkup(rows) if rows else None)
+        except Exception as exc:
+            logger.warning("admin_delegate_notice_failed type=%s", type(exc).__name__)
     return True
 
 
@@ -8148,6 +8159,15 @@ async def _handle_admin_access(query, context, data):
             admin_access_delegates=updated,
         ):
             return
+        try:
+            await context.bot.send_message(
+                chat_id=target, parse_mode="HTML",
+                text=("🛡️ <b>OK | مركز إدارة النشر وحماية المحتوى</b>\n━━━━━━━━━━━━\n"
+                      "<b>إنهاء صلاحية لوحة الإدارة</b>\n" + protection.account_link(target, role=True) +
+                      "\nبقرار من: " + protection.account_link(user_id, role=True) +
+                      "\n\nتم إنهاء صلاحية الدخول إلى لوحة الإدارة، دون تغيير أي صلاحيات أمنية مستقلة."))
+        except Exception as exc:
+            logger.warning("admin_delegate_revoke_notice_failed type=%s", type(exc).__name__)
     page = int(data.rsplit(":", 1)[1]) if data.startswith("panel:access:list:") else 0
     await _panel_replace(
         query,
@@ -9758,11 +9778,303 @@ async def _contact_shortcut(update,context):
     await support_command(update,context)
     raise ApplicationHandlerStop
 
+# ── OK security report calendar (private / scoped / read-only) ───────────
+# Kept out of protection's moderation callbacks, so browsing a calendar
+# never waits for a protection checkpoint or edits live-case decisions.
+_SECURITY_REPORT_DRAFTS = {}
+_SECURITY_REPORT_MAX_DAYS = 14  # Each daily PDF is rendered; bound peak memory on 512-MB Render.
+_SECURITY_REPORT_TTL = 15 * 60
+_SECURITY_REPORT_MODES = {
+    "all": "📊 شامل مثل التقرير الليلي",
+    "detail": "📋 مفصل بالقرائن المتاحة",
+    "violations": "🚨 المخالفات فقط",
+}
+
+
+def _security_report_draft(uid, now=None):
+    from datetime import date
+    now = time.monotonic() if now is None else now
+    # Bounded transient per-user UI state; never put dates in persisted bot data.
+    for k, record in tuple(_SECURITY_REPORT_DRAFTS.items()):
+        if now - record["updated"] > _SECURITY_REPORT_TTL:
+            _SECURITY_REPORT_DRAFTS.pop(k, None)
+            lock = _SECURITY_REPORT_LOCKS.get(k)
+            if lock is not None and not lock.locked():
+                _SECURITY_REPORT_LOCKS.pop(k, None)
+    if len(_SECURITY_REPORT_DRAFTS) > 128:
+        oldest = min(_SECURITY_REPORT_DRAFTS, key=lambda k: _SECURITY_REPORT_DRAFTS[k]["updated"])
+        _SECURITY_REPORT_DRAFTS.pop(oldest, None)
+        lock = _SECURITY_REPORT_LOCKS.get(oldest)
+        if lock is not None and not lock.locked():
+            _SECURITY_REPORT_LOCKS.pop(oldest, None)
+    draft = _SECURITY_REPORT_DRAFTS.get(uid)
+    if draft is None:
+        yesterday = datetime.now(ZoneInfo("Asia/Riyadh")).date() - timedelta(days=1)
+        draft = {"start": yesterday, "end": yesterday, "mode": "all", "focus": "start",
+                 "month": yesterday.replace(day=1), "updated": now}
+        _SECURITY_REPORT_DRAFTS[uid] = draft
+    draft["updated"] = now
+    return draft
+
+
+def _security_report_markup(draft, *, calendar=False):
+    import calendar as _calendar
+    from datetime import date
+    rows = []
+    if calendar:
+        month = draft["month"]
+        prev = (month - timedelta(days=1)).replace(day=1)
+        next_month = (month.replace(day=28) + timedelta(days=4)).replace(day=1)
+        latest = datetime.now(ZoneInfo("Asia/Riyadh")).date() - timedelta(days=1)
+        rows.append([InlineKeyboardButton("◀️", callback_data="protect:rp:month:-1"),
+                     InlineKeyboardButton(f"📅 {month.year}/{month.month:02}", callback_data="protect:rp:noop"),
+                     InlineKeyboardButton("▶️", callback_data="protect:rp:month:1")])
+        rows.append([InlineKeyboardButton(x, callback_data="protect:rp:noop") for x in ("س", "ح", "ن", "ث", "ر", "خ", "ج")])
+        for week in _calendar.Calendar(firstweekday=5).monthdatescalendar(month.year, month.month):
+            buttons = []
+            for day in week:
+                usable = day.month == month.month and day <= latest
+                selected = day == draft["start"] or day == draft["end"]
+                label = ("✅" if selected else "") + str(day.day) if usable else "·"
+                buttons.append(InlineKeyboardButton(label, callback_data=f"protect:rp:day:{day:%Y%m%d}" if usable else "protect:rp:noop"))
+            rows.append(buttons)
+        rows.append([InlineKeyboardButton("↩️ رجوع للاختيارات", callback_data="protect:rp:home")])
+    else:
+        rows.extend([
+            [InlineKeyboardButton(f"📅 من: {draft['start']:%Y-%m-%d}", callback_data="protect:rp:focus:start")],
+            [InlineKeyboardButton(f"📅 إلى: {draft['end']:%Y-%m-%d}", callback_data="protect:rp:focus:end")],
+        ])
+        for mode, label in _SECURITY_REPORT_MODES.items():
+            rows.append([InlineKeyboardButton(("✅ " if mode == draft["mode"] else "")+label,
+                                              callback_data="protect:rp:mode:"+mode)])
+        rows.append([InlineKeyboardButton("📄 إصدار التقرير", callback_data="protect:rp:send")])
+    rows.append([InlineKeyboardButton("🏠 لوحة الحماية", callback_data="protect:home"),
+                 InlineKeyboardButton("✖️ إغلاق", callback_data="protect:close_ui")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _security_report_text(draft, *, calendar=False):
+    header = "🛡️ <b>OK | مركز إدارة النشر وحماية المحتوى</b>\n📊 <b>التقرير الأمني</b>"
+    if calendar:
+        target = "بداية الفترة" if draft["focus"] == "start" else "نهاية الفترة"
+        return header + f"\n\n📅 اختر {target} من التقويم (بتوقيت السعودية)."
+    days = (draft["end"]-draft["start"]).days + 1
+    return (header + f"\n\n📅 الفترة: {draft['start']} — {draft['end']} ({days} يوم)"
+            + f"\n🗂️ النوع: {_SECURITY_REPORT_MODES[draft['mode']]}"
+            + f"\n\nاختر التاريخ والنوع ثم اضغط «إصدار التقرير». الحد الأعلى { _SECURITY_REPORT_MAX_DAYS } يوماً في الطلب لحماية ذاكرة التشغيل.")
+
+
+def _security_report_render(data, mode):
+    # Operate only on a private copy of a read-only report projection.
+    from bot_reports import daily_protection_pdf
+    import copy as _copy
+    if mode == "all":
+        return daily_protection_pdf(data)
+    data = _copy.deepcopy(data)
+    if mode == "detail":
+        data["groups"] = []
+        data["staff_execution"] = []
+    elif mode == "violations":
+        def violation(row):
+            decision = str(row.get("decision", ""))
+            status = str(row.get("status", ""))
+            return ("مخالفة" in decision or "مؤكد" in status or "غير مكتمل" in status)
+        data["details"] = [r for r in data.get("details", ()) if violation(r)]
+        data["processing_details"] = [r for r in data.get("processing_details", ()) if violation(r)]
+        data["groups"] = []
+        data["staff_execution"] = []
+        data["omitted_summary"] = [r for r in data.get("omitted_summary", ())
+                                    if len(r) >= 4 and any(x in str(r[3]) for x in ("مؤكد", "غير مكتمل"))]
+    return daily_protection_pdf(data)
+
+
+def _security_report_pdf_series(protection_engine, state, scope, start, end, mode):
+    """Bounded sequential PDF generation with one accurate period cover.
+
+    A period is NOT a lifetime snapshot: sum independently dated daily metrics,
+    never the cumulative lifetime counters printed on each day's report.
+    """
+    import pymupdf
+    from bot_reports import daily_protection_data, daily_protection_pdf, pdf_bytes, checked_pdf
+    from collections import Counter
+
+    if mode not in _SECURITY_REPORT_MODES or end < start or (end - start).days + 1 > _SECURITY_REPORT_MAX_DAYS:
+        raise ValueError("invalid_security_report_range")
+    latest = datetime.now(ZoneInfo("Asia/Riyadh")).date() - timedelta(days=1)
+    if end > latest or start.year < 2020:
+        raise ValueError("invalid_security_report_date")
+
+    doc = pymupdf.open()
+    metrics = Counter()
+    rows = []
+    accumulated_pages = 0
+    accumulated_pdf_bytes = 0
+    try:
+        day = start
+        while day <= end:
+            # Only a specifically requested detailed report expands evidence cards.
+            report_data = daily_protection_data(
+                protection_engine, day, state=state, scope=scope,
+                detailed=(mode == "detail"),
+            )
+            daily = report_data.get("totals", {})
+            metrics.update({key: int(daily.get(key) or 0) for key in (
+                "detected", "paired", "deleted", "new_restrictions", "reviewed", "pending", "incomplete"
+            )})
+            rows.append((str(day), int(daily.get("detected") or 0), int(daily.get("paired") or 0)))
+            raw = _security_report_render(report_data, mode)
+            with pymupdf.open(stream=raw, filetype="pdf") as piece:
+                if not piece.page_count or piece.is_repaired:
+                    raise ValueError("report_pdf_validation_failed")
+                # Prevent oversized reports from exhausting the 512-MB Render worker.
+                accumulated_pages += piece.page_count
+                accumulated_pdf_bytes += len(raw)
+                if accumulated_pages > 180:
+                    raise ValueError("security_report_too_many_pages")
+                if accumulated_pdf_bytes > 24 * 1024 * 1024:
+                    raise ValueError("security_report_too_large")
+                doc.insert_pdf(piece)
+            day += timedelta(days=1)
+
+        cover_lines = [
+            "التقرير الأمني للفترة المحددة — سجل داخلي سري",
+            f"من {start} إلى {end} — بتوقيت السعودية",
+            f"نوع التقرير: {_SECURITY_REPORT_MODES[mode]}",
+            f"المخالفات المرصودة في الفترة: {metrics['detected']}",
+            f"المعالجات المكتملة خلال الفترة: {metrics['paired']}",
+            f"عمليات الحذف المسجلة خلال الفترة: {metrics['deleted']}",
+            f"حسابات قُيدت خلال الفترة: {metrics['new_restrictions']}",
+            f"المراجعات المؤرخة في الفترة: {metrics['reviewed']}",
+            "هذه أعداد أحداث يومية مؤرخة وليست إجماليات تاريخية مكررة.",
+            "ترد تفاصيل كل يوم بعد هذا الملخص وفق نوع التقرير المختار.",
+        ]
+        for date_text, detected, completed in rows:
+            cover_lines.append(f"{date_text}: رصد {detected} — اكتملت معالجة {completed}")
+        cover = pdf_bytes(cover_lines)
+        with pymupdf.open(stream=cover, filetype="pdf") as prefix:
+            # Insert the cover last to avoid shifting page offsets while rendering.
+            doc.insert_pdf(prefix, start_at=0)
+        result = doc.tobytes(garbage=4, deflate=True)
+        if len(result) > 22 * 1024 * 1024:
+            raise ValueError("security_report_too_large")
+        return checked_pdf(result)
+    finally:
+        doc.close()
+
+
+async def _security_report_calendar_callback(update, context):
+    from telegram.ext import ApplicationHandlerStop
+    query = update.callback_query
+    uid = query.from_user.id
+    route = str(query.data or "")
+    try:
+        await query.answer()  # Acknowledge before any network lookup / rendering.
+    except Exception:
+        pass
+    try:
+        if query.message is None or query.message.chat_id != uid or _release_locked():
+            return
+        # Report access is the 'details' capability, not the ability to run sanctions.
+        scope = await protection.console.allowed(context.bot, uid, "details")
+        if not scope:
+            await query.message.reply_text("🛡️ OK | ما عندك صلاحية التقرير الأمني لهذه المجموعات.")
+            return
+        draft = _security_report_draft(uid)
+        calendar = False
+        parts = route.split(":")
+        action = parts[2] if len(parts) > 2 else "home"
+        if action == "focus" and len(parts) == 4 and parts[3] in ("start", "end"):
+            draft["focus"] = parts[3]
+            draft["month"] = draft[parts[3]].replace(day=1)
+            calendar = True
+        elif action == "month" and len(parts) == 4:
+            movement = int(parts[3])
+            if movement not in (-1, 1):
+                return
+            month = draft["month"]
+            year, mon = month.year, month.month + movement
+            if mon == 0: year, mon = year-1, 12
+            if mon == 13: year, mon = year+1, 1
+            latest = datetime.now(ZoneInfo("Asia/Riyadh")).date() - timedelta(days=1)
+            if year < 2020 or (year, mon) > (latest.year, latest.month):
+                return
+            draft["month"] = month.replace(year=year, month=mon)
+            calendar = True
+        elif action == "day" and len(parts) == 4:
+            from datetime import datetime as _dt
+            chosen = _dt.strptime(parts[3], "%Y%m%d").date()
+            today = datetime.now(ZoneInfo("Asia/Riyadh")).date()
+            if chosen >= today or chosen.year < 2020:
+                return
+            focus = draft["focus"]
+            draft[focus] = chosen
+            if draft["start"] > draft["end"]:
+                # Keep range valid and intuitive as each endpoint changes.
+                draft["end" if focus == "start" else "start"] = chosen
+        elif action == "mode" and len(parts) == 4 and parts[3] in _SECURITY_REPORT_MODES:
+            draft["mode"] = parts[3]
+        elif action == "send":
+            days = (draft["end"] - draft["start"]).days + 1
+            if not 1 <= days <= _SECURITY_REPORT_MAX_DAYS:
+                await query.message.reply_text(f"🛡️ OK | اختر فترة من 1 إلى {_SECURITY_REPORT_MAX_DAYS} يوماً.")
+                return
+            lock = _SECURITY_REPORT_LOCKS.setdefault(uid, asyncio.Lock())
+            if lock.locked():
+                await query.message.reply_text("🛡️ OK | طلب التقرير السابق لا يزال قيد الإعداد.")
+                return
+            if _SECURITY_REPORT_RENDER_LIMIT.locked():
+                await query.message.reply_text("🛡️ OK | يوجد تقرير أمني آخر قيد الإعداد. حاول مرة ثانية بعد وصوله.")
+                return
+            async with lock, _SECURITY_REPORT_RENDER_LIMIT:
+                # Recheck scope after the requested dates are fixed.
+                allowed = await protection.console.allowed(context.bot, uid, "details")
+                if not allowed:
+                    return
+                state = await protection.records.report_state(context.bot, allowed)
+                central = await protection.console.central_scope(context.bot, uid)
+                from group_protection import incident_pending
+                state = {**state, "incidents": {iid: incident for iid, incident in state.get("incidents", {}).items()
+                         if incident.get("chat_id") in allowed and (incident.get("chat_id") in central or not incident_pending(incident))}}
+                start, end, mode = draft["start"], draft["end"], draft["mode"]
+                raw = await asyncio.to_thread(_security_report_pdf_series, protection, state, allowed, start, end, mode)
+                if not allowed <= await protection.console.allowed(context.bot, uid, "details"):
+                    return
+                if len(raw) > 45 * 1024 * 1024:
+                    await query.message.reply_text("🛡️ OK | التقرير كبير. اختر فترة أقصر.")
+                    return
+                stream = io.BytesIO(raw)
+                stream.name = f"OK_security_{mode}_{start:%Y%m%d}_{end:%Y%m%d}.pdf"
+                await context.bot.send_document(chat_id=uid, document=stream, filename=stream.name,
+                                                caption=f"🛡️ OK | تقرير أمني سري\n📅 {start} — {end}\n{_SECURITY_REPORT_MODES[mode]}\nالبيانات بحسب السجل المتاح والصلاحيات الممنوحة. لا يُنشر.")
+            return
+        elif action not in ("home", "noop") and route != "protect:live:report":
+            return
+        if action == "noop":
+            return
+        await _panel_replace(query, _security_report_text(draft, calendar=calendar),
+                             reply_markup=_security_report_markup(draft, calendar=calendar), parse_mode="HTML")
+    except Exception as exc:
+        logger.exception("security_report_calendar_failed type=%s", type(exc).__name__)
+        try:
+            message = ("🛡️ OK | التقرير أكبر من الحد الآمن للذاكرة. اختر فترة أقصر أو تقرير المخالفات فقط."
+                       if str(exc) in ("security_report_too_many_pages", "security_report_too_large")
+                       else "🛡️ OK | تعذر إعداد التقرير حالياً. تم تسجيل الخطأ، ولم يُصدر ملف غير مكتمل.")
+            await query.message.reply_text(message)
+        except Exception:
+            pass
+    finally:
+        # Stop the legacy protection handler from sending a second report.
+        raise ApplicationHandlerStop
+
+
+_SECURITY_REPORT_LOCKS = {}
+_SECURITY_REPORT_RENDER_LIMIT = asyncio.Semaphore(1)  # Bound parallel PDF generation under Render memory quota.
+
 def register_handlers():
     global _HANDLERS_REGISTERED
     if _HANDLERS_REGISTERED:
         return
-    application.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"(?i)^\s*cc\s*$") & (filters.ChatType.PRIVATE | filters.ChatType.GROUPS), _contact_shortcut), group=-6)
+    application.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"(?i)^\s*sc\s*$") & (filters.ChatType.PRIVATE | filters.ChatType.GROUPS), _contact_shortcut), group=-6)
     # ========= أوامر أساسية =========
     application.add_handler(CallbackQueryHandler(_support_callback, pattern=r"^oks:", block=True), group=0)
     application.add_handler(CommandHandler("start", start_with_token))
@@ -9772,11 +10084,14 @@ def register_handlers():
     application.add_handler(CommandHandler("ping", cmd_ping))
     application.add_handler(CommandHandler("protection", protection.menu))
     application.add_handler(CommandHandler("ck", protection.diagnose_group))
-    application.add_handler(CommandHandler(["cc", "support", "support_list", "support_view", "support_reply", "support_close", "support_reopen", "support_grant", "support_revoke"], support_command))
+    application.add_handler(CommandHandler(["support", "support_list", "support_view", "support_reply", "support_close", "support_reopen", "support_grant", "support_revoke"], support_command))
     application.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"(?i)^\s*ox\s*$"),
         protection.console.ox, block=True), group=-7)
     application.add_handler(CommandHandler("reports", reports.menu))
+    application.add_handler(CallbackQueryHandler(
+        _security_report_calendar_callback,
+        pattern=r"^(?:protect:live:report|protect:rp:)", block=True), group=-1)
     application.add_handler(CommandHandler("x", protection.spam_command))
     application.add_handler(CommandHandler("spam", protection.spam_command))
     application.add_handler(

@@ -455,6 +455,23 @@ def local_policy_category(text, profile, enabled):
         return None
     contact = has("خاص", "راسلني", "كلمني", "للحجز", "للطلب", "واتساب", "تواصل", "t.me/") or bool(re.search(r"@\w{3,}|\d{9,15}", body))
     offer = has("متوفر", "نوفر", "للبيع", "للطلب", "للحجز", "مين يبي", "اللي يبي", "عندي", "اصدار", "استخراج")
+    # Independent cues for obfuscated Arabic advertisements. Raw contact
+    # markers survive normalization; emojis are never sufficient evidence.
+    raw_contact = bool(re.search(r"https?://|@[A-Za-z0-9_]{3,}|(?<!\d)\d{9,15}(?!\d)", text))
+    contact = contact or raw_contact
+    medical_topic = has("سكليف", "اجازة مرضية", "اجازات مرضية", "عذر طبي", "اعذار طبية", "تقرير مرافق مريض")
+    medical_claim = has("معتمد بصحتي", "معتمد في صحتي", "معتمد صحتي", "تطبيق صحتي", "تنزل لك", "تنزل في", "ارتاح من العمل")
+    commercial = has("خصم", "سعر", "اطلب", "للبيع", "للطلب", "نوفر", "اصدار", "واتساب")
+    if enabled.get("medical", True) and medical_topic and ((medical_claim and (contact or commercial)) or (commercial and contact)):
+        return "medical"
+    if enabled.get("sexual", True):
+        request = has("ابيلي", "ابغى", "بغيت", "ممكن", "اريد", "مطلوب", "متوفر", "عندي", "للراغبين", "منسقة")
+        person = has("بنت", "بنات", "سورية", "لبنانية", "عشرينية", "نحيفة", "حرمة", "صبية")
+        intimate = has("مداعبات", "مداعبة", "شفشه", "شفشفه", "ممحونة", "لحس", "بوس", "سكس", "دعارة")
+        massage = has("تدليك", "تدليمك", "مساج")
+        body_cue = has("للجسم", "زيت مؤخرة", "زيت موخرة", "كل شي", "قبل الفجر", "للكبار")
+        if request and person and ((intimate and (contact or body_cue)) or (massage and body_cue and contact)):
+            return "sexual"
     if enabled.get("medical", True) and has("سكليف", "اجازة مرضية", "عذر طبي", "تقرير طبي") and (offer or has("بدون حضور", "بدون كشف")) and (contact or has("بدون حضور", "بدون كشف", "مقابل مبلغ")):
         return "medical"
     if enabled.get("financial", True) and has("ربح", "ارباح", "دخل يومي", "عائد") and has("مضمون", "بدون مخاطرة", "بدون شغل", "ضاعف", "يوميا", "كل يوم") and (contact or offer):
@@ -469,12 +486,20 @@ def local_policy_category(text, profile, enabled):
 
 def free_visual_overlay(flags, text, profile, reference_enabled):
     if (not flags or not reference_enabled.get("sexual", True)
-            or "sexual" not in flags or free_visual_child_hold(text)
-            or profile.get("protected")):
+            or "sexual" not in flags or free_visual_child_hold(text)):
         return None
     score = flags["sexual"]
-    # Group policy includes strong suggestive imagery, regardless of the
-    # provider's binary flag. Borderline images remain human-review only.
+    if profile.get("protected"):
+        # Safe text cannot erase an independent visual signal. Keep mixed
+        # technical, warning, or educational context review-only.
+        return ("suspect", "sexual", "free_ai_visual_protected_context_review")
+    # Group policy includes strong suggestive/intimate imagery even when it
+    # contains no explicit nudity. Automated enforcement still requires the
+    # provider's own sexual-category flag; an unflagged score alone can only
+    # request review. This protects ordinary family/wedding/heart imagery.
+    provider_sexual = flags.get("_sexual_flagged") is True
+    if provider_sexual and score >= .55:
+        return ("confirmed", "sexual", "free_ai_visual_group_policy_flagged")
     if score >= .90 or (score >= .70 and local_policy_category(text, profile, reference_enabled) == "sexual"):
         return ("confirmed", "sexual", "free_ai_visual_group_policy")
     return ("suspect", "sexual", "free_ai_visual_conservative_review")
