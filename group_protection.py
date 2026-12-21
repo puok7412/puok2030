@@ -246,6 +246,26 @@ def content(message):
         :8192
     ]
     attachments = []
+
+    # Telegram contact cards are structured messages, not ordinary text.  Feed
+    # their visible identity fields into the same moderation/learning path so a
+    # card advertising a prohibited service cannot bypass classification merely
+    # because message.text is empty.  Keep the raw vCard bounded and use only
+    # printable text; the original structured message remains the execution
+    # source for /x and authorized forwards.
+    contact = getattr(message, "contact", None)
+    if contact is not None:
+        first = str(getattr(contact, "first_name", None) or "").strip()
+        last = str(getattr(contact, "last_name", None) or "").strip()
+        phone = str(getattr(contact, "phone_number", None) or "").strip()
+        vcard = str(getattr(contact, "vcard", None) or "")[:2048]
+        vcard = vcard.replace("\r", " ").replace("\n", " ")
+        vcard = " ".join("".join(ch for ch in vcard if ch.isprintable()).split())
+        contact_text = " ".join(part for part in (first, last, phone, vcard) if part)
+        if contact_text:
+            text = (text + "\n" + contact_text).strip()[:8192]
+        contact_key = hashlib.sha256(json_bytes([first, last, phone, vcard])).hexdigest()
+        attachments.append(f"contact:{contact_key}")
     for kind in (
         "photo",
         "video",
@@ -491,7 +511,20 @@ def contextual_arabic_verdict(text, profile, enabled):
             return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
         if medical and service and (phone or account or invite):
             return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
+        # Explicit medical-document solicitation plus a direct contact path is
+        # sufficient under the group policy even when decoration splits every
+        # Arabic letter and removes the usual service verb.
+        if medical and (phone or account) and invite and not caution:
+            return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
         if medical and mixed_catalog and phone and invite:
+            return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
+        # Contact cards and heavily decorated ads often use a short service
+        # title such as "تطلع/ترفع إجازات ... بصحتي" plus a phone number.
+        # Treat the service-action + medical-document + direct-contact trio as
+        # explicit solicitation.  Questions/warnings remain protected above.
+        health_service = has("صحتي") and has("اجازة", "اجازات", "مرضية", "اعذار طبية")
+        service_action = has("تطلع", "نطلع", "ترفع", "نرفع", "اصدار", "نصدر", "مسجلة بصحتي", "مسجل بصحتي")
+        if health_service and service_action and (phone or account) and not caution:
             return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
     if enabled.get("financial", True):
         # Financial recruitment: independent offer, earnings claim and private
@@ -6681,6 +6714,8 @@ class GroupProtection:
             administratively_closed += 1
             self.queue_review_refresh(bot, item)
 
+        deferred = self.h.get("_REMOTE_CHECKPOINT_DEFERRED")
+        deferred_token = deferred.set(True) if deferred is not None else None
         try:
             try:
                 progress = await bot.send_message(chat_id, progress_text(0), parse_mode="HTML")
@@ -6787,6 +6822,10 @@ class GroupProtection:
                 "security_casebatch_finish total=%s completed=%s admin_closed=%s failed=%s remaining=%s",
                 total, completed, administratively_closed, failed, remaining)
         finally:
+            if deferred is not None and deferred_token is not None:
+                deferred.reset(deferred_token)
+                if not deferred.get():
+                    self.h["_request_remote_checkpoint"]()
             self.casebatch_jobs.pop(job_key, None)
 
     async def cases_page(self, query, bot, uid, bucket, page, scope=0, notice=""):
@@ -7418,11 +7457,13 @@ class GroupProtection:
                 return
             await answer()
             try:
-                workspace = await self.console.workspace(query, context.bot, uid)
-                if workspace:
-                    await self.cases_page(workspace, context.bot, uid, data[2], int(data[3]), int(data[4]))
-                else:
-                    await query.message.reply_text("تعذر فتح القائمة الآن. حاول مجدداً.")
+                # Send the final cases screen in one operation.  Using a
+                # placeholder workspace here made Telegram show the text first
+                # and the keyboard later (or only after a second press).
+                await self.cases_page(query, context.bot, uid, data[2], int(data[3]), int(data[4]))
+                active = self.h.get("_ACTIVE_ADMIN_UI", {}).get(uid)
+                if active and active[0] == uid and active[1] != panel.get("message_id"):
+                    panel["workspace_id"] = active[1]
             except Exception:
                 self.h["logger"].exception("security_panel_cases_failed bucket=%s", data[2])
                 label = {"p": "قائمة مراجعة المخالفات", "r": "حالات تدخل الإدارة", "h": "سجل إجراءات الحماية"}.get(data[2], "القائمة المطلوبة")

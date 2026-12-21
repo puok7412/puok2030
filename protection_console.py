@@ -265,11 +265,15 @@ class ProtectionConsole:
             iid, cid, _, _, detected, processed, pending = row
             target = counts.setdefault(int(cid), [0, 0, 0, 0])
             legacy_gap = int(bool(detected) and not processed and not pending)
-            # Old archive pages may contain a detected case that predates the
-            # current incident_pending() semantics. It is not allowed to vanish
-            # between counters: expose it as review/reconciliation work.
+            # IMPORTANT: archived legacy rows with detected=1/processed=0 but
+            # pending=0 are NOT review cases.  Older builds promoted these rows
+            # into the dashboard pending counter via legacy_gap, which created
+            # the persistent phantom count (e.g. 45) even though cases_page()
+            # correctly returned no such cases.  Keep the gap only as an
+            # internal diagnostic; the visible pending counter now has exactly
+            # the same semantic source as the review list: row.pending.
             target[3] += legacy_gap
-            pending_bucket = int(bool(detected) and not bool(processed) and (bool(pending) or legacy_gap))
+            pending_bucket = int(bool(detected) and not bool(processed) and bool(pending))
             for i, value in enumerate((detected, processed, pending_bucket)):
                 target[i] += value
         return counts
