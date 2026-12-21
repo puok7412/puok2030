@@ -3511,11 +3511,14 @@ class GroupProtection:
                     claim_generation=self.generation,
                     mode_at_decision=self.mode(cid),
                     manual_authorized=bool(actor),
-                    actor_name=verified_name if isinstance(verified_name, str) else None,
+                    actor_name=(verified_name if isinstance(verified_name, str) and verified_name.strip()
+                                else self.actor_name(actor) if actor else None),
                 )
             else:
                 incident.update(status="processing", claim_generation=self.generation,
-                                execution_actor_id=actor, execution_actor_name=verified_name)
+                                execution_actor_id=actor,
+                                execution_actor_name=(verified_name if isinstance(verified_name, str) and verified_name.strip()
+                                                      else self.actor_name(actor) if actor else None))
             incident.update(decision_saved=True, outcome_saved=False)
             for name in ("delete", "restrict", "command", "knowledge"):
                 results.setdefault(name, None)
@@ -3609,28 +3612,39 @@ class GroupProtection:
                             else bool(incident["model"])
                         )
                         results["knowledge"] = bool(learned)
-                if not incident.get("model") and not behavioral:
-                    incident["status"] = "model_capacity_no_action"
-                elif results.get("knowledge") is not True:
-                    incident["status"] = "learning_checkpoint_failed_no_action"
-                elif not await self.persist(bot, wait_remote=False):
-                    incident["status"] = "learning_checkpoint_failed_no_action"
-                elif actor and not await self.authorized(bot, actor, cid, capability="execute"):
+                # Enforcement authority is independent from learning capacity.
+                # A confirmed protection verdict or an authorized human decision must
+                # still execute even if the learning store is full/unavailable.
+                confirmed_authority = bool(actor) or bool(verdict and verdict.level == "confirmed")
+                checkpoint_ok = True
+                try:
+                    checkpoint_ok = await self.persist(bot, wait_remote=False)
+                except Exception as exc:
+                    checkpoint_ok = False
+                    incident["learning_checkpoint_error"] = api_failure(exc)
+                if results.get("knowledge") is not True:
+                    incident["learning_deferred"] = True
+                if not checkpoint_ok:
+                    incident["learning_checkpoint_deferred"] = True
+                if actor and not await self.authorized(bot, actor, cid, capability="execute"):
                     incident["status"] = "approved_pending_execution"
                 elif self.mode(cid) == "MONITOR" and not actor:
                     incident["status"] = "monitor_no_action"
-                else:
+                elif confirmed_authority:
                     await self.enforce_incident(
                         bot,
                         incident,
-                        verdict
-                        or Verdict(
+                        verdict or Verdict(
                             "confirmed",
                             "authorized moderator report",
-                            incident["model"],
+                            incident.get("model") or "human-authorized",
                         ),
                         incident["claim_generation"],
                     )
+                elif not incident.get("model") and not behavioral:
+                    incident["status"] = "model_capacity_no_action"
+                else:
+                    incident["status"] = "learning_checkpoint_failed_no_action"
             self.event(
                 cid,
                 incident["user_id"],
@@ -9288,10 +9302,10 @@ class GroupProtection:
             learned = self.learn_context(training_reference, "violation", uid)
             saved = bool(learned and await self.persist(context.bot, wait_remote=False))
             self.trace("forward_approved_reference", reference_cid, result="local_saved" if saved else "not_saved", actor=uid)
-            await receipt("✅ تم اعتماد المخالفة" if saved else "⚠️ لم يكتمل اعتماد المرجع",
-                          ("🧠 تم حفظ مثال المخالفة في المعرفة محلياً وجُدولت نسخه احتياطياً.\n"
-                           "📍 المصدر الأصلي غير موثق؛ لا توجد رسالة أو عضوية يمكن تنفيذ عقوبة عليها."
-                           if saved else "تعذر تثبيت المعرفة؛ لا تعتمد الحالة كمرجع حتى ينجح الحفظ."))
+            await receipt("✅ تم اعتماد المخالفة نهائياً" if saved else "⚠️ لم يكتمل اعتماد المرجع",
+                          ("✅ القرار الإداري نهائي وتم تثبيت المخالفة في المعرفة.\n"
+                           "📍 لم يرسل Telegram مرجعاً قابلاً للتنفيذ للرسالة الأصلية؛ لذلك لا يمكن حذف الأصل أو تقييد صاحبه من هذا التحويل وحده."
+                           if saved else "تعذر تثبيت المعرفة؛ لم يُسجل القرار كمرجع دائم."))
             return True
         if self.mode(cid) == "OFF":
             await receipt("🟡 الحماية متوقفة", "المجموعة محددة لكن وضع الحماية متوقف؛ لم يُنفذ حذف أو تقييد.")

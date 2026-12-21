@@ -39,7 +39,7 @@ from telegram import (
     ChatPermissions as ChatPermissions,
 )
 from telegram.constants import ParseMode, ChatType
-from telegram.error import BadRequest, RetryAfter, NetworkError
+from telegram.error import BadRequest, RetryAfter, NetworkError, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -9791,13 +9791,12 @@ async def _support_callback(update, context):
             if not _support_allowed(uid): return
         rows=[]
         unresolved = t.get('status') not in ('closed', 'resolved', 'cancelled')
-        if unresolved and _support_allowed(uid) and uid != t.get('uid'):
+        if unresolved and _support_allowed(uid):
             if t.get('incident_id'):
                 rows.append([('✅ قبول الاعتراض • سليمة ورفع التقييد','accept:'+key)])
                 rows.append([('⛔ رفض الاعتراض • مخالفة مؤكدة','reject:'+key)])
-                rows.append([('✍️ رد مخصص للعضو','replydecision:'+key)])
-            else:
-                rows.append([('✅ تمت المعالجة وإغلاق الطلب','resolve:'+key)])
+            rows.append([('✍️ رد مخصص للعضو','replydecision:'+key)])
+            rows.append([('✅ إنهاء الطلب وإغلاقه','resolve:'+key)])
         if _support_allowed(uid):
             # The ticket body already includes the linked incident, its evidence,
             # classification and local record. Keep only the member-wide history
@@ -10260,8 +10259,25 @@ async def _security_report_calendar_callback(update, context):
                     allowed = await protection.console.allowed(context.bot, uid, "details")
                     if not allowed:
                         raise PermissionError("report_scope_revoked")
-                    await stage("📊 OK | جاري إعداد التقرير… 30%\nجمع السجلات والقرائن")
-                    state = await protection.records.report_state(context.bot, allowed, incidents_only=True)
+                    await stage("📊 OK | جاري إعداد التقرير… 25%\nتهيئة السجلات والقرائن")
+                    # Telegram persistence and report archive reads share the same
+                    # connection pool. Never compete with an active checkpoint.
+                    waited = 0
+                    while _BACKUP_LOCK.locked() and waited < 90:
+                        await stage(f"📊 OK | جاري إعداد التقرير… 25%\nانتظار اكتمال حفظ آمن ({waited}s)")
+                        await asyncio.sleep(2)
+                        waited += 2
+                    await stage("📊 OK | جاري إعداد التقرير… 35%\nجمع السجلات والقرائن")
+                    try:
+                        state = await asyncio.wait_for(
+                            protection.records.report_state(context.bot, allowed, incidents_only=True), timeout=60
+                        )
+                    except (asyncio.TimeoutError, TimedOut):
+                        await stage("📊 OK | إعادة محاولة قراءة الأرشيف… 40%")
+                        await asyncio.sleep(2)
+                        state = await asyncio.wait_for(
+                            protection.records.report_state(context.bot, allowed, incidents_only=True), timeout=60
+                        )
                     central = await protection.console.central_scope(context.bot, uid)
                     from group_protection import incident_pending
                     state = {**state, "incidents": {iid: item for iid, item in state.get("incidents", {}).items()
@@ -10286,6 +10302,7 @@ async def _security_report_calendar_callback(update, context):
                             with open(path, "rb") as stream:
                                 await context.bot.send_document(
                                     chat_id=uid, document=stream, filename=filename,
+                                    read_timeout=60, write_timeout=90, connect_timeout=15, pool_timeout=15,
                                     caption=(f"🛡️ OK | تقرير أمني سري — رقم {part_no} من {total_parts}\n"
                                              f"📅 {start} — {end}\nالمصدر: {issuer} | {role}\nسري وليس للنشر."))
                             try: os.unlink(path)
@@ -10576,13 +10593,9 @@ async def _sync_bot_profile_description(bot, *, force=False):
     try:
         metrics = protection.console.global_metrics()
         description = (
-            "✨ خدمات النشر والحماية\n"
-            "📣 النشر  •  📦 الاستطلاعات\n"
-            "📊 الإحصائيات  •  🛡️ الحماية\n\n"
-            f"🛡️ مجموعات تحت الحماية: {metrics['network_groups']}\n"
-            f"🔎 مخالفات مرصودة: {metrics['detected']}\n"
-            f"✅ مخالفات تمت معالجتها: {metrics['processed']}\n"
-            f"📋 بانتظار المراجعة: {metrics['pending']}"
+            "🛡️ مركز إدارة النشر وحماية المحتوى\n"
+            f"المجموعات: {metrics['network_groups']}  •  المرصودة: {metrics['detected']}\n"
+            f"المعالجة: {metrics['processed']}  •  المراجعة: {metrics['pending']}"
         )
         if not force and description == _BOT_PROFILE_DESCRIPTION:
             return True
