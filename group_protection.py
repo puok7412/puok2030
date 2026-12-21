@@ -6828,8 +6828,12 @@ class GroupProtection:
             self.casebatch_jobs.pop(job_key, None)
 
     async def cases_page(self, query, bot, uid, bucket, page, scope=0, notice=""):
-        decide_scope = await self.pending_scope(bot, uid, "decide") if bucket == "p" else set()
-        execute_scope = await self.pending_scope(bot, uid, "execute") if bucket in ("p", "r") else set()
+        # UI opening must be local and immediate.  Do not perform live admin
+        # refreshes before drawing review/history lists; central/explicit grants
+        # are already persisted by ProtectionConsole.  Live authorization is
+        # checked only when a concrete case action is requested.
+        decide_scope = await self.console.allowed(bot, uid, "decide") if bucket == "p" else set()
+        execute_scope = await self.console.allowed(bot, uid, "execute") if bucket in ("p", "r") else set()
         allowed = decide_scope | execute_scope if bucket == "p" else execute_scope if bucket == "r" else await self.console.allowed(bot, uid, "details")
         if not allowed:
             await query.answer("لم تتأكد صلاحية الاعتماد أو التنفيذ المطلوبة لهذه الحالات", show_alert=True)
@@ -7527,7 +7531,10 @@ class GroupProtection:
         central = await self.central(context.bot, uid)
         if not self.h["_is_bot_owner"](uid):
             review_actions = {"home", "cases", "case", "ca", "casebatch", "casebatch_apply", "histbatch", "histbatch_apply", "export", "open", "ack", "decision", "resume"}
-            if action not in review_actions or (action == "cases" and (len(data) < 3 or data[2] not in ("p", "r"))) or (action == "case" and (len(data) < 4 or data[3] not in ("p", "r"))):
+            # p=review, r=intervention, h=processed history.  h is part of
+            # the security panel and must be available to authorized security
+            # staff just like the visible button that emits protect:cases:h.
+            if action not in review_actions or (action == "cases" and (len(data) < 3 or data[2] not in ("p", "r", "h"))) or (action == "case" and (len(data) < 4 or data[3] not in ("p", "r", "h"))):
                 return
         owner_only = {"access", "settingshub", "knowledge", "entry", "rules", "rule", "batch", "public", "managers", "central", "central_groups", "central_status", "bulk_prompt", "bulk_apply", "central_off", "central_off_confirm", "central_exclude", "central_default", "central_cross_confirm", "central_cross_apply", "stop", "cross_master", "targets", "daily_settings", "daily_toggle", "dv", "dd"}
         if action in owner_only and not self.h["_is_bot_owner"](uid):
