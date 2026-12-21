@@ -2134,6 +2134,92 @@ class GroupProtection:
         label = html.escape(str(name))
         return f'<a href="tg://user?id={uid}">{label}</a>' if uid > 0 else label
 
+    def execution_notice_html(self, incident, *, fresh=True):
+        """Unified executive notification: evidence + verified actions + clickable identities."""
+        if incident.get("context_resolved_by"):
+            parent = (self.state() or {}).get("incidents", {}).get(incident.get("context_resolved_by"))
+            if parent and not parent.get("context_resolved_by"):
+                incident = parent
+
+        decision = incident.get("corrected_decision") or incident.get("decision")
+        complete = self.review_complete(incident)
+        if decision == "safe":
+            status = "🟢 تم اعتماد المحتوى سليماً"
+        elif complete:
+            status = "🟢 تم تنفيذ المخالفة"
+        elif incident.get("status") == "processing":
+            status = "🟠 جاري تنفيذ المخالفة"
+        else:
+            status = "🟠 تم تسجيل قرار المخالفة"
+
+        sample = self.incident_sample(incident) or incident.get("review_evidence") or {}
+        evidence = str(sample.get("text") or "").strip()
+        if not evidence:
+            evidence = str(sample.get("analysis_text") or "").strip()
+        if not evidence and sample.get("attachments"):
+            evidence = "صورة أو وسائط — القرينة الأصلية محفوظة في السجل."
+        if not evidence:
+            evidence = "القرينة النصية غير متاحة، والمرجع محفوظ في سجل الحماية."
+        if len(evidence) > 1800:
+            evidence = evidence[:1800].rstrip() + "…"
+
+        offender = self.account_link(incident.get("user_id"), incident.get("sender_name") or "غير متاح")
+        group = html.escape(self.group_title(incident.get("chat_id")))
+        lines = [
+            "<b>🛡️ " + html.escape(OK_IDENTITY) + "</b>",
+            "",
+            "<b>" + status + "</b>",
+            "",
+            "👤 الحساب: " + offender,
+            "",
+            "📍 المجموعة: " + group,
+            "",
+            "📋 <b>محتوى المخالفة:</b>",
+            "<blockquote>" + html.escape(evidence) + "</blockquote>",
+        ]
+
+        if decision == "violation":
+            lines += ["", "<b>الإجراءات المتخذة:</b>"]
+            for action in self.verified_action_summary(incident):
+                lines.append(html.escape(action))
+        elif decision == "safe":
+            lines += ["", "✅ لم يُنفذ حذف أو تقييد بموجب قرار المحتوى السليم"]
+
+        actor_id = incident.get("execution_actor_id") or incident.get("actor_id") or 0
+        actor_name = incident.get("execution_actor_name") or incident.get("actor_name")
+        if actor_id:
+            lines += ["", "👤 صاحب القرار: " + self.account_link(actor_id, actor_name, role=True)]
+        else:
+            lines += ["", "🤖 صاحب القرار: نظام الحماية الآلي"]
+
+        def clock(stamp):
+            return time.strftime("%H:%M:%S", time.gmtime(float(stamp) + 10800))
+
+        source = incident.get("source") or {}
+        detected = source.get("date") or incident.get("at")
+        if isinstance(detected, (int, float)) and detected > 0:
+            lines.append("🕒 الرصد: " + clock(detected))
+
+        decided = incident.get("decided_at")
+        if isinstance(decided, (int, float)) and decided > 0:
+            lines.append("🕒 القرار: " + clock(decided))
+
+        action_times = incident.get("confirmed_action_at") or {}
+        deleted_at = action_times.get("delete")
+        if isinstance(deleted_at, (int, float)) and deleted_at > 0:
+            lines.append("🕒 الحذف: " + clock(deleted_at))
+        times = [stamp for stamp in action_times.values()
+                 if isinstance(stamp, (int, float)) and stamp > 0]
+        executed = max(times) if times else None
+        if executed:
+            lines.append("🕒 التنفيذ: " + clock(executed))
+
+        stamp = executed or (decided if isinstance(decided, (int, float)) and decided > 0 else detected) or time.time()
+        tm = time.gmtime(float(stamp) + 10800)
+        months = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+        lines += ["", f"{tm.tm_mday} {months[tm.tm_mon - 1]} {tm.tm_year} | توقيت السعودية"]
+        return "\n".join(lines)
+
     def actor_name(self, uid):
         if not uid:
             return "النظام الآلي"
@@ -4006,7 +4092,7 @@ class GroupProtection:
                             await bot.edit_message_text(
                                 chat_id=recipient,
                                 message_id=record["message_id"],
-                                text=html.escape(self.outcome(incident, fresh=False, moderator_view=True)),
+                                text=self.execution_notice_html(incident, fresh=False),
                                 reply_markup=self.review_controls(incident),
                                 parse_mode="HTML",
                             )
@@ -4090,18 +4176,13 @@ class GroupProtection:
 
         async def private_result(text):
             try:
-                await context.bot.send_message(chat_id=actor.id, text=(
-                    "<b>🛡️ " + html.escape(OK_IDENTITY) + "</b>\n\n" + text
-                    + "\n\n📍 المجموعة: " + html.escape(str(chat.title or self.group_title(chat.id)))
-                    + f"\n👤 صاحب القرار: <a href=\"tg://user?id={actor.id}\">" + html.escape(str(actor.full_name)) + "</a>"
-                    + "\n" + html.escape(self.h.get("_owner_display_role", lambda _: "")(actor.id) or "مشرف تنفيذي")
-                    + "\n📅 " + self.saudi_time(time.time())), parse_mode="HTML")
+                await context.bot.send_message(chat_id=actor.id, text=text, parse_mode="HTML", disable_web_page_preview=True)
             except Exception as exc:
                 self.trace("x_receipt", chat.id, result="failed", reason=api_diagnostic(exc))
 
         async def report_failure(reason):
             self.trace("x_execution", chat.id, result="not_completed", reason=str(reason)[:240])
-            await private_result("<b>🟠 لم يكتمل التنفيذ</b>\n" + html.escape(str(reason)))
+            await private_result("<b>🛡️ " + html.escape(OK_IDENTITY) + "</b>\n\n<b>🟠 لم يكتمل التنفيذ</b>\n" + html.escape(str(reason)))
 
         if self.mode(chat.id) == "OFF" or self.h["_release_locked"]():
             await report_failure(
@@ -4209,7 +4290,7 @@ class GroupProtection:
                         )
                     except Exception:
                         pass
-                await private_result("<b>🟢 تمت المعالجة سابقاً</b>\n" + html.escape(self.outcome(incident, False)))
+                await private_result(self.execution_notice_html(incident, fresh=False))
                 return
             if incident.get("decision") != "violation":
                 await report_failure("سبق إغلاق البلاغ دون اعتماد مخالفة؛ لم يكرر البوت الإجراء.")
@@ -4265,19 +4346,7 @@ class GroupProtection:
                    reason=incident.get("restriction_failure") or incident.get("failure_reason"))
         result = incident.get("results", {})
         complete = bool(fresh and self.review_complete(incident))
-        await private_result(
-            ("<b>🟢 تم التنفيذ</b>" if complete else "<b>🟠 نتيجة التنفيذ</b>")
-            + "\n\n👤 الحساب: " + (
-                '<a href="tg://user?id=' + str(int(incident["user_id"])) + '">' +
-                html.escape(str(incident.get("sender_name") or "الحساب المخالف")) + '</a>'
-                if incident.get("user_id") else html.escape(str(incident.get("sender_name") or "غير متاح"))
-            )
-            + "\n" + html.escape(self.outcome(incident, bool(fresh)))
-            + "\n🧠 المعرفة: " + (
-                "حُفظت محلياً وجُدولت للنسخ الاحتياطي" if result.get("knowledge") is True
-                else "تعذر حفظ المعرفة؛ الحالة تستدعي مراجعة سجل الحفظ"
-            )
-        )
+        await private_result(self.execution_notice_html(incident, fresh=bool(fresh)))
 
     def appeal_authorized(self, actor, parent, ticket):
         return bool(ticket and ticket.get("status") == "processing"
@@ -6976,11 +7045,9 @@ class GroupProtection:
                 recorded = bool(await self.decide(bot, item, decision, uid))
             fresh = (self.state() or {}).get("incidents", {}).get(iid, item)
             if recorded or (fresh.get("decision") and fresh.get("decision_saved") is not False):
-                receipt = self.moderator_outcome(fresh, fresh=recorded)
-                if fresh.get("decision") == "violation":
-                    receipt += "\n📌 القرار محفوظ؛ لا تحتاج الضغط على اعتماد مرة ثانية."
+                receipt = self.execution_notice_html(fresh, fresh=recorded)
                 await self.h["_panel_replace"](
-                    query, html.escape(receipt),
+                    query, receipt,
                     reply_markup=self.markup([[ ("↩️ رجوع للمراجعات", f"protect:cases:{origin['bucket']}:{origin['page']}:{origin['scope']}") ]]),
                 )
             else:
@@ -7920,11 +7987,11 @@ class GroupProtection:
             if not incident or not await self.authorized(context.bot, uid, incident["chat_id"], group_only=True):
                 return
             if self.review_result_ready(incident):
-                text, keyboard = html.escape(self.outcome(incident, fresh=fresh, moderator_view=True)), self.review_controls(incident)
+                text, keyboard = self.execution_notice_html(incident, fresh=fresh), self.review_controls(incident)
             else:
                 text, keyboard = self.review_message([incident["id"]])
                 if not fresh and incident.get("decision"):
-                    text = html.escape(self.outcome(incident, fresh=False, moderator_view=True))
+                    text = self.execution_notice_html(incident, fresh=False)
             previous_result = incident.setdefault("notices", {}).setdefault(
                 str(uid), {"message_id": query.message.message_id, "ids": [incident["id"]]})
             target_id = previous_result.get("message_id", query.message.message_id)
@@ -9232,22 +9299,23 @@ class GroupProtection:
             await receipt("⚠️ مصدر غير مطابق", "اختلفت بصمة الدليل عن الأصل المحفوظ؛ لم يُنفذ إجراء.")
             return True
         if incident.get("decision"):
-            summary = self.verified_action_summary(incident)
-            await receipt("✅ سبق تسجيل القرار", "\n".join(map(html.escape, summary)) +
-                          "\n🧠 المعرفة: " + ("محفوظة" if incident.get("results", {}).get("knowledge") is True else "تحتاج تحققاً"))
+            await message.reply_text(
+                self.execution_notice_html(incident, fresh=False),
+                parse_mode="HTML", disable_web_page_preview=True,
+            )
             return True
         if decision_scope:
             incident["moderator_review"] = True
+            self.remember_actor(user, cid)
             # An administrator's explicit forwarded decision bypasses classify;
             # the execution engine still validates source, membership and rights.
             success = await self.decide(context.bot, incident, "violation", uid,
                                         verdict=Verdict("confirmed", "authorized moderator report"))
-            summary = self.verified_action_summary(incident)
-            saved = incident.get("results", {}).get("knowledge") is True
-            await receipt("✅ تم اعتماد المخالفة" if incident.get("decision") == "violation" else "⚠️ لم يُحفظ القرار",
-                          "\n".join(map(html.escape, summary)) +
-                          "\n🧠 المعرفة: " + ("حُفظت محلياً وجُدولت للنسخ" if saved else "تحتاج تحققاً من الحفظ") +
-                          "\n📍 المجموعة: " + html.escape(self.group_title(cid)))
+            incident = (self.state() or {}).get("incidents", {}).get(incident["id"], incident)
+            await message.reply_text(
+                self.execution_notice_html(incident, fresh=bool(success)),
+                parse_mode="HTML", disable_web_page_preview=True,
+            )
             return True
         # Group supervisors do not acquire the ability to approve content just
         # by forwarding it. A confirmed independent detection may act in ENFORCE.
