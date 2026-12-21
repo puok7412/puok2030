@@ -6616,15 +6616,14 @@ class GroupProtection:
         for row in self.records.summaries():
             if (scope and row[1] != scope) or row[1] not in allowed:
                 continue
-            item = await self.records.incident(bot, row[0], activate=False)
-            if not item or item.get("corrected_decision") == "safe":
+            # The archive index already stores the durable pending bit.  Never
+            # resurrect detected=1/processed=0/pending=0 legacy rows here: that
+            # was the source of the phantom review count (e.g. the recurring 45)
+            # and it also forced a remote archive download for every old record.
+            if not bool(row[6]):
                 continue
-            closure = item.get("administrative_closure") or {}
-            committed_closed = (closure.get("kind") == "historical_verdict_only"
-                                and closure.get("phase") == "committed"
-                                and closure.get("remote_confirmed") is True)
-            legacy_gap = bool(row[4]) and not bool(row[5]) and not bool(row[6]) and not committed_closed
-            if not incident_pending(item) and not legacy_gap:
+            item = await self.records.incident(bot, row[0], activate=False)
+            if not item or item.get("corrected_decision") == "safe" or not incident_pending(item):
                 continue
             saved = bool(item.get("decision") or item.get("corrected_decision"))
             if saved and row[1] not in execute_scope:
@@ -6835,33 +6834,47 @@ class GroupProtection:
         if not allowed:
             await query.answer("لم تتأكد صلاحية الاعتماد أو التنفيذ المطلوبة لهذه الحالات", show_alert=True)
             return
-        if bucket in ("p", "r"):
+
+        # Fast index-first rendering.  Opening a list must never wait for cold
+        # Telegram archive bodies.  The archive summary contains the durable
+        # pending/processed flags and is enough to draw the list immediately;
+        # the full incident body is fetched only after a specific case is opened.
+        if bucket == "p":
+            records = [row for row in self.records.summaries()
+                       if row[1] in allowed and (not scope or row[1] == scope) and bool(row[6])]
+            records.sort(key=lambda row: (row[2], row[0]), reverse=True)
+        elif bucket == "r":
+            # Intervention cases need the saved-decision distinction which is
+            # not encoded in the compact archive index, so retain the strict
+            # verifier for this less common queue.
             review_entries = await self.review_case_rows(bot, uid, scope, bucket)
             records = [row for row, _item, _saved in review_entries]
         else:
             records = [row for row in self.records.summaries()
                        if row[1] in allowed and (not scope or row[1] == scope) and not bool(row[6])]
             records.sort(key=lambda row: (row[2], row[0]), reverse=True)
+
         page = min(max(0, page), max(0, (len(records)-1)//8))
         rows = []
         for row in records[page*8:page*8+8]:
             iid = row[0]
-            item = await self.records.incident(bot, iid, activate=False)
-            if not item: continue
-            label = "تحتاج تدخلاً إدارياً" if item.get("decision") and incident_pending(item) else "مراجعة المحتوى" if not item.get("decision") else human(item["decision"])
-            if item.get("administrative_closure", {}).get("phase") == "checkpoint_pending":
-                label = "الاعتماد التاريخي بانتظار حفظ مؤكد"
-            elif (item.get("decision") == "violation" and incident_pending(item)
-                  and (item.get("status") in self.HISTORICAL_UNEXECUTABLE or
-                       item.get("source", {}).get("generation") != self.generation)):
-                label = "قرار مخالف محفوظ · التنفيذ غير متاح"
-            if item.get("corrected_decision") == "safe":
-                label = "تحقق من رفع القيد" if incident_pending(item) else "صُححت إلى سليمة"
-            rows.append([(f"{self.group_title(item['chat_id'])[:25]} · {label}", f"protect:case:{iid}:{bucket}:{page}:{scope}")])
-        if bucket in ("p", "r"):
+            if bucket == "p":
+                label = "بانتظار المراجعة"
+            elif bucket == "h":
+                label = "معالجة مكتملة" if bool(row[5]) else "سجل محفوظ"
+            else:
+                # r has already been strictly verified above; a detailed label
+                # is not worth another remote fetch while drawing the menu.
+                label = "تحتاج تدخلاً إدارياً"
+            rows.append([(f"{self.group_title(row[1])[:25]} · {label}", f"protect:case:{iid}:{bucket}:{page}:{scope}")])
+
+        if bucket == "p" and records:
+            rows.insert(0, [(f"✅ اعتماد ومعالجة الجميع ({len(records)})", f"protect:casebatch:{bucket}:{scope}")])
+        elif bucket == "r":
             ready = await self.all_review_cases(bot, uid, scope, bucket)
             if ready:
                 rows.insert(0, [(f"✅ اعتماد ومعالجة الجميع ({len(ready)})", f"protect:casebatch:{bucket}:{scope}")])
+
         nav = []
         if page:
             nav.append(("السابق", f"protect:cases:{bucket}:{page-1}:{scope}"))
