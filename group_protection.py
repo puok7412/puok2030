@@ -7435,12 +7435,12 @@ class GroupProtection:
         if query.message.chat_id != uid or (self.h["_release_locked"]() and data[1] != "close_ui"):
             await answer("غير متاح هنا", show_alert=True)
             return
-        # The confidential security dashboard is owner-only. BOT_OWNER_IDS also
-        # contains the system manager for other duties, so do not use
-        # _is_bot_owner() as the security-panel authority test.
-        if not self.h.get("_is_security_panel_owner", self.h["_is_bot_owner"])(uid):
-            await answer("اللوحة الأمنية ومعالجة المخالفات والسجل مخصصة لمالك النظام فقط.")
-            return
+        # Security-panel access is capability based.  Do not place a global
+        # owner-only gate here: the owner/system manager are trusted through
+        # BOT_OWNER_IDS, while executive supervisors are admitted only to the
+        # security capabilities explicitly granted to them.  Individual routes
+        # below enforce live/details/decide/execute, and owner-only management
+        # functions remain protected inside _callback().
         panel = self.console.panels().get(str(uid), {})
         if data[1] == "close_ui":
             # Unified Close semantics across protection menus: this is never Back.
