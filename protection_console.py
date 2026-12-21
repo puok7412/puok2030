@@ -20,6 +20,30 @@ CAPABILITIES = {
     "decide": "اعتماد المخالفات واتخاذ القرارات",
     "execute": "تنفيذ الإجراءات ورفع القيود",
 }
+
+
+class _WorkspaceMessage:
+    def __init__(self, bot, uid, message_id, record):
+        self._bot, self.chat_id, self.message_id, self._record = bot, uid, message_id, record
+    async def reply_text(self, text, **kwargs):
+        sent = await self._bot.send_message(chat_id=self.chat_id, text=text, **kwargs)
+        self.message_id = sent.message_id
+        self._record["workspace_id"] = sent.message_id
+        return sent
+
+class _WorkspaceQuery:
+    def __init__(self, source, bot, uid, message_id, record):
+        self.from_user = source.from_user
+        self.data = source.data
+        self.message = _WorkspaceMessage(bot, uid, message_id, record)
+        self._bot, self._uid, self._record = bot, uid, record
+    async def answer(self, *args, **kwargs):
+        return None
+    async def edit_message_text(self, text, **kwargs):
+        return await self._bot.edit_message_text(chat_id=self._uid, message_id=self.message.message_id, text=text, **kwargs)
+    async def edit_message_reply_markup(self, **kwargs):
+        return await self._bot.edit_message_reply_markup(chat_id=self._uid, message_id=self.message.message_id, **kwargs)
+
 BATCH_LABELS = {"approve": "اعتماد جميع المخالفات", "examples": "اعتماد جميع المخالفات المؤكدة للرصد", "rules": "اعتماد جميع القواعد المشتركة المؤكدة",
                 "resume": "إعادة محاولة المعالجة غير المكتملة", "close": "إغلاق الحالات التي انتهت مراجعتها"}
 
@@ -464,6 +488,29 @@ class ProtectionConsole:
         # Repeated /start or OX requests must not cancel a failure cooldown.
         if record.get("rate_limit_until", 0) > time.time():
             record["retry_at"] = max(record.get("retry_at", 0), record["rate_limit_until"])
+
+
+    async def workspace(self, query, bot, uid):
+        """Return one reusable text workspace beneath the visual security panel.
+
+        The photo dashboard stays intact; operational menus edit this single text
+        message in place so buttons never disappear from the dashboard and chats
+        do not fill with one message per click.
+        """
+        record = self.panels().setdefault(str(uid), {})
+        wid = record.get("workspace_id")
+        if not wid:
+            sent = await self.panel_request(
+                bot, uid, "workspace_send", bot.send_message, chat_id=uid,
+                text="🛡️ OK | جاري فتح مساحة العمل…"
+            )
+            if not sent:
+                return None
+            wid = sent.message_id
+            record["workspace_id"] = wid
+            await self.save_panel(bot, uid)
+        self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (uid, wid)
+        return _WorkspaceQuery(query, bot, uid, wid, record)
 
     async def remove_panel(self, bot, uid, *, workspace=False):
         record = self.panels().get(str(uid), {})

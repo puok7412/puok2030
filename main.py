@@ -6895,14 +6895,13 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if data == "panel:release_prepare":
+        await _panel_replace(query, "🔐 OK | جاري القفل قبل التحديث… 15%\nانتظار العمليات الجارية ثم حفظ نسخة موثقة.\nلا تضغط الزر مرة أخرى.", reply_markup=None)
         ready = await _prepare_release_backup(context.bot)
-        await query.message.reply_text(
-            "🔐 تم حفظ نسخة التحويل في مجموعة النسخ. تظل الحالة مقفلة حتى الاستئناف."
-            if ready
-            else (("⚠️ بقي القفل فعالاً؛ استخدم الاستئناف بعد التحقق.\n" if _release_locked()
-                   else "↩️ لم يُعتمد قفل جديد؛ عادت حالة التشغيل السابقة.\n")
-                  + _LAST_RELEASE_RESULT.get("message", "تعذر تحديد نتيجة التحضير؛ راجع سجل release_prepare."))
-        )
+        text = ("✅ 🔐 تم القفل وحفظ نسخة التحويل بنجاح. تظل الحالة مقفلة حتى الاستئناف."
+                if ready else (("⚠️ بقي القفل فعالاً؛ استخدم الاستئناف بعد التحقق.\n" if _release_locked()
+                                else "↩️ لم يُعتمد قفل جديد؛ عادت حالة التشغيل السابقة.\n")
+                               + _LAST_RELEASE_RESULT.get("message", "تعذر تحديد نتيجة التحضير؛ راجع سجل release_prepare.")))
+        await _panel_replace(query, text, reply_markup=_service_keyboard())
         return
     if data == "panel:release_resume":
         await _resume_after_release()
@@ -7782,83 +7781,30 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
 
     # ====== النسخ الاحتياطي اليدوي ======
     if data == "panel:backup":
+        await _panel_replace(query, "💾 OK | جاري إنشاء النسخة الاحتياطية… 10%\nحفظ الحالة المحلية", reply_markup=None)
         try:
             if not save_state(sync=True):
-                await query.message.reply_text("⚠️ تعذّر حفظ النسخة محليًا.")
+                await _panel_replace(query, "⚠️ OK | تعذّر حفظ الحالة المحلية؛ لم تبدأ عملية الرفع.", reply_markup=_service_keyboard())
                 return
-        except Exception:
-            pass
-
-        # التحقق من وجود قناة/مجموعة النسخ الاحتياطي
-        if not TG_BACKUP_CHAT_ID:
-            try:
-                await query.answer(
-                    "💾 تم الحفظ محليًا فقط.\nاضبط TG_BACKUP_CHAT_ID لإرسال النسخة إلى مجموعة النسخ.",
-                    show_alert=True,
-                )
-            except Exception:
-                pass
-            try:
-                await query.message.reply_text(
-                    "ℹ️ لن يتم الإرسال لعدم ضبط TG_BACKUP_CHAT_ID."
-                )
-            except Exception:
-                pass
+        except Exception as exc:
+            logger.warning("manual_backup_local_failed type=%s", type(exc).__name__)
+            await _panel_replace(query, "⚠️ OK | تعذّر حفظ الحالة المحلية؛ تم تسجيل الخطأ.", reply_markup=_service_keyboard())
             return
-
-        # إرسال النسخة إلى تيليجرام مع محاولة التثبيت
+        if not TG_BACKUP_CHAT_ID:
+            await _panel_replace(query, "💾 OK | تم الحفظ محلياً فقط.\n⚠️ مجموعة النسخ الاحتياطي غير مهيأة.", reply_markup=_service_keyboard())
+            return
+        await _panel_replace(query, "💾 OK | جاري إنشاء النسخة الاحتياطية… 45%\nإعداد ورفع نسخة تيليجرام\nلا تضغط الزر مرة أخرى حتى تظهر النتيجة.", reply_markup=None)
         res = await backup_to_tg(context.bot, reason="panel")
-
-        # دعم شكلين للنتيجة: bool أو dict
         ok = (res is True) or (isinstance(res, dict) and bool(res.get("ok", True)))
         pinned = _LAST_BACKUP_RESULT.get("pinned")
         size_b = _LAST_BACKUP_RESULT.get("bytes")
-
-        # Alert فوري
-        try:
-            await query.answer(
-                (
-                    "✅ تم حفظ نسخة احتياطية وربطها للاسترجاع. عند الإقلاع تُقارن بالحالة المحلية لمنع الرجوع إلى حالة أقدم."
-                    if ok
-                    else "⚠️ تعذّر إنشاء النسخة الاحتياطية. تأكّد من TG_BACKUP_CHAT_ID وصلاحية التثبيت (Pin)."
-                ),
-                show_alert=True,
-            )
-        except Exception:
-            pass
-
-        # رسالة دائمة مفصّلة (اختياري لكنها مفيدة)
-        try:
-            from datetime import datetime as _dt
-
-            when = _dt.utcnow().strftime("%Y-%m-%d %H:%M:%SZ")
-            if ok:
-                lines = [
-                    "💾 **تم إنشاء نسخة احتياطية الآن.**",
-                    f"🕒 الوقت (UTC): `{when}`",
-                ]
-                if size_b:
-                    lines.append(f"📦 الحجم التقريبي: ~`{size_b}` بايت")
-                if pinned is True:
-                    lines.append("📌 تم تثبيت آخر نسخة في مجموعة النسخ.")
-                elif pinned is False:
-                    lines.append("📌 تعذّر التثبيت — سيُستخدم آخر مرجع متاح.")
-                lines.append(
-                    "✅ سيُختار أحدث إصدار موثوق عند الإقلاع؛ لن تُستبدل حالة محلية أحدث."
-                )
-            else:
-                lines = [
-                    "⚠️ **تعذّر إنشاء نسخة احتياطية.**",
-                    "تحقّق من: `TG_BACKUP_CHAT_ID` وصلاحية التثبيت (Pin) للبوت.",
-                ]
-            await query.message.reply_text(
-                "\n".join(lines),
-                parse_mode="Markdown",
-                disable_web_page_preview=True,
-            )
-        except Exception:
-            pass
-
+        if ok:
+            size_line = f"\n📦 الحجم: {size_b:,} بايت" if isinstance(size_b, int) else ""
+            pin_line = "\n📌 تم تثبيت مرجع النسخة." if pinned is True else "\n📌 تم حفظ المرجع للاسترجاع."
+            text = "✅ OK | اكتملت النسخة الاحتياطية بنجاح." + size_line + pin_line
+        else:
+            text = "⚠️ OK | تعذّر إكمال النسخة الاحتياطية. تم تسجيل مرحلة الفشل؛ لم يبدأ طلب ثانٍ تلقائياً."
+        await _panel_replace(query, text, reply_markup=_service_keyboard())
         return
 
     # ====== وضع الصيانة ======
@@ -10116,43 +10062,61 @@ async def _security_report_calendar_callback(update, context):
             draft["mode"] = parts[3]
         elif action == "send":
             days = (draft["end"] - draft["start"]).days + 1
+            workspace = await protection.console.workspace(query, context.bot, uid)
+            target = workspace or query
             if not 1 <= days <= _SECURITY_REPORT_MAX_DAYS:
-                await query.message.reply_text(f"🛡️ OK | اختر فترة من 1 إلى {_SECURITY_REPORT_MAX_DAYS} يوماً.")
+                await _panel_replace(target, f"🛡️ OK | اختر فترة من 1 إلى {_SECURITY_REPORT_MAX_DAYS} يوماً.",
+                                     reply_markup=_security_report_markup(draft, calendar=False))
                 return
             lock = _SECURITY_REPORT_LOCKS.setdefault(uid, asyncio.Lock())
-            if lock.locked():
-                await query.message.reply_text("🛡️ OK | طلب التقرير السابق لا يزال قيد الإعداد.")
+            if lock.locked() or _SECURITY_REPORT_RENDER_LIMIT.locked():
+                await _panel_replace(target, "⏳ OK | يوجد تقرير أمني قيد الإعداد بالفعل. انتظر اكتماله؛ لن يبدأ طلب ثانٍ.",
+                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ حسناً", callback_data="protect:close_ui")]]))
                 return
-            if _SECURITY_REPORT_RENDER_LIMIT.locked():
-                await query.message.reply_text("🛡️ OK | يوجد تقرير أمني آخر قيد الإعداد. حاول مرة ثانية بعد وصوله.")
-                return
+            await _panel_replace(target, "📊 OK | جاري إعداد التقرير… 10%\nتثبيت الفترة والصلاحيات", reply_markup=None)
             async with lock, _SECURITY_REPORT_RENDER_LIMIT:
-                # Recheck scope after the requested dates are fixed.
                 allowed = await protection.console.allowed(context.bot, uid, "details")
                 if not allowed:
                     return
-                state = await protection.records.report_state(context.bot, allowed)
+                await _panel_replace(target, "📊 OK | جاري إعداد التقرير… 30%\nجمع السجلات والقرائن", reply_markup=None)
+                state = await protection.records.report_state(context.bot, allowed, incidents_only=True)
                 central = await protection.console.central_scope(context.bot, uid)
                 from group_protection import incident_pending
                 state = {**state, "incidents": {iid: incident for iid, incident in state.get("incidents", {}).items()
                          if incident.get("chat_id") in allowed and (incident.get("chat_id") in central or not incident_pending(incident))}}
                 start, end, mode = draft["start"], draft["end"], draft["mode"]
+                await _panel_replace(target, "📊 OK | جاري إعداد التقرير… 55%\nتنسيق الصفحات والهوية", reply_markup=None)
                 raw = await asyncio.to_thread(_security_report_pdf_series, protection, state, allowed, start, end, mode)
                 if not allowed <= await protection.console.allowed(context.bot, uid, "details"):
                     return
                 if len(raw) > 45 * 1024 * 1024:
-                    await query.message.reply_text("🛡️ OK | التقرير كبير. اختر فترة أقصر.")
+                    await _panel_replace(target, "⚠️ OK | التقرير كبير. اختر فترة أقصر.",
+                                         reply_markup=_security_report_markup(draft, calendar=False))
                     return
+                await _panel_replace(target, "📊 OK | جاري إعداد التقرير… 85%\nإرسال الملف الأمني", reply_markup=None)
                 stream = io.BytesIO(raw)
                 stream.name = f"OK_security_{mode}_{start:%Y%m%d}_{end:%Y%m%d}.pdf"
                 await context.bot.send_document(chat_id=uid, document=stream, filename=stream.name,
                                                 caption=f"🛡️ OK | تقرير أمني سري\n📅 {start} — {end}\n{_SECURITY_REPORT_MODES[mode]}\nالبيانات بحسب السجل المتاح والصلاحيات الممنوحة. لا يُنشر.")
+                stream.close()
+                del raw, state
+                try:
+                    import gc
+                    gc.collect()
+                except Exception:
+                    pass
+                await _panel_replace(target, "✅ OK | اكتمل إعداد التقرير وإرساله بنجاح.",
+                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📊 تقرير آخر", callback_data="protect:rp:home")], [InlineKeyboardButton("✅ حسناً", callback_data="protect:close_ui")]]))
             return
         elif action not in ("home", "noop") and route != "protect:live:report":
             return
         if action == "noop":
             return
-        await _panel_replace(query, _security_report_text(draft, calendar=calendar),
+        workspace = await protection.console.workspace(query, context.bot, uid)
+        if not workspace:
+            await query.message.reply_text("⚠️ OK | تعذر فتح لوحة التقارير الآن.")
+            return
+        await _panel_replace(workspace, _security_report_text(draft, calendar=calendar),
                              reply_markup=_security_report_markup(draft, calendar=calendar), parse_mode="HTML")
     except Exception as exc:
         logger.exception("security_report_calendar_failed type=%s", type(exc).__name__)
@@ -10545,9 +10509,17 @@ async def _startup():
         if application.job_queue:
             try:
                 daily_reports.install(application)
-                protection.console.install(application)
             except Exception as exc:
                 logger.warning("daily_protection_schedule_failed type=%s", type(exc).__name__)
+            # ProtectionConsole has no scheduler installer in this runtime.
+            # Do not let an optional console hook raise AttributeError or mask
+            # successful installation of the daily protection report jobs.
+            console_install = getattr(protection.console, "install", None)
+            if callable(console_install):
+                try:
+                    console_install(application)
+                except Exception as exc:
+                    logger.warning("security_console_schedule_failed type=%s", type(exc).__name__)
         _background_task(_auto_setup_and_warmup(), service=True)
         _background_task(_webhook_watchdog(), service=True)
         _background_task(autosave_loop(), service=True)

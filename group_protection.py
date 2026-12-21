@@ -7364,8 +7364,9 @@ class GroupProtection:
                 else:
                     await query.message.reply_text("تعذر فتح القائمة الآن. حاول مجدداً.")
             except Exception:
-                self.h["logger"].exception("security_panel_cases_failed")
-                await query.message.reply_text("تعذر فتح قائمة المخالفات. تم تسجيل الخطأ.")
+                self.h["logger"].exception("security_panel_cases_failed bucket=%s", data[2])
+                label = {"p": "قائمة مراجعة المخالفات", "r": "حالات تدخل الإدارة", "h": "سجل إجراءات الحماية"}.get(data[2], "القائمة المطلوبة")
+                await query.message.reply_text(f"⚠️ OK | تعذر فتح {label}. تم تسجيل الخطأ.")
             return
         if data[1] in ("daily_open", "daily_mute"):
             if not await self.h["daily_reports"].eligible(context.bot, uid) or not await self.h["_can_use_admin_panel"](context.bot, uid, enter=True):
