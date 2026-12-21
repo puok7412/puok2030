@@ -289,6 +289,8 @@ class ProtectionConsole:
         detected = sum(counts.get(cid, [0, 0, 0])[0] for cid in scope)
         processed = sum(counts.get(cid, [0, 0, 0])[1] for cid in scope)
         data = {"detected": detected, "processed": processed, "groups": sorted(scope)}
+        # One live source for every dashboard/report group count.
+        data["network_groups"] = self.network_groups()
         data["unaccounted"] = sum(counts.get(cid, [0, 0, 0, 0])[3] for cid in scope if len(counts.get(cid, [])) > 3)
         if central_scope:
             data["pending"] = sum(counts.get(cid, [0, 0, 0])[2] for cid in central_scope)
@@ -298,7 +300,7 @@ class ProtectionConsole:
         if scope:
             data["delegate_id"] = uid
             names = self.h.get("known_chats_admins", {})
-            data["delegate_name"] = next((str(v.get(uid) or v.get(str(uid))) for v in names.values() if v.get(uid) or v.get(str(uid))), "حساب الإدارة")[:45]
+            data["delegate_name"] = self.p.actor_name(uid)[:45]
             if self.h["_is_bot_owner"](uid):
                 data["delegate_name"] = self.p.actor_name(uid)
             data["delegate_role"] = self.h.get("_owner_display_role", lambda _: "الإدارة العليا")(uid) if self.h["_is_bot_owner"](uid) else "مشرف تنفيذي"
@@ -499,6 +501,8 @@ class ProtectionConsole:
         """
         record = self.panels().setdefault(str(uid), {})
         wid = record.get("workspace_id")
+        if wid == record.get("message_id"):
+            wid = None
         if not wid:
             sent = await self.panel_request(
                 bot, uid, "workspace_send", bot.send_message, chat_id=uid,
@@ -536,6 +540,11 @@ class ProtectionConsole:
             except Exception:
                 pass
         await self.p.persist(bot, wait_remote=False)
+
+    @staticmethod
+    def scope_changed(old, new):
+        # Counters may change during rendering; only authorization changes invalidate delivery.
+        return not new or any(old.get(k) != new.get(k) for k in ("groups", "central_groups", "public", "delegate_id"))
 
     async def update_panel(self, bot, uid, *, explicit=False, counts=None):
         try:
@@ -612,7 +621,7 @@ class ProtectionConsole:
         # A caption check verifies existence without rendering/uploading the card.
         raw = None if unchanged else (await self.image(data))[1]
         # Revalidate immediately after CPU work, including scope changes/revocation.
-        if await self.projection(bot, uid, counts) != data:
+        if self.scope_changed(data, await self.projection(bot, uid, counts)):
             self.panel_status(uid, "view_changed_during_preparation")
             return False
         keyboard = await self.buttons(bot, uid, data)
@@ -646,7 +655,7 @@ class ProtectionConsole:
             if not await self.save_panel(bot, uid):
                 record.pop("send_uncertain", None)
                 return False
-            if await self.projection(bot, uid, counts) != data:
+            if self.scope_changed(data, await self.projection(bot, uid, counts)):
                 record.pop("send_uncertain", None)
                 await self.save_panel(bot, uid)
                 return False
@@ -661,7 +670,7 @@ class ProtectionConsole:
             record.pop("send_uncertain", None)
             if not await self.save_panel(bot, uid):
                 return False
-        if await self.projection(bot, uid, counts) != data:
+        if self.scope_changed(data, await self.projection(bot, uid, counts)):
             await self.remove_panel(bot, uid)
             return False
         before = dict(record)
@@ -709,6 +718,8 @@ class ProtectionConsole:
                 or update.effective_chat.type != "private"):
             return
         uid = update.effective_user.id
+        if await self.allowed(context.bot, uid, "live"):
+            self.h["global_settings"].setdefault("security_actor_names", {})[str(uid)] = str(update.effective_user.full_name)[:80]
 
         async def _open_latest():
             async with self.lock:
@@ -719,7 +730,7 @@ class ProtectionConsole:
                 # keep an old panel in its original chat position, which looks like
                 # a silent command. Retire the previous panel and recreate exactly
                 # one active panel at the bottom of the private chat.
-                if (getattr(update.effective_message, "text", "") or "").strip().casefold() == "ox":
+                if (getattr(update.effective_message, "text", "") or "").strip().casefold() in ("ox", "/ox"):
                     if record.get("message_id"):
                         await self.remove_panel(context.bot, uid, workspace=True)
                         record = self.panels().setdefault(str(uid), {})
@@ -825,10 +836,10 @@ class ProtectionConsole:
         rows = []
         if not target:
             rows.append([("منح صلاحية أو تعديل نطاقها", "protect:access:input")])
-            entries = sorted((int(key), value) for key, value in {**self.grants(), **self.h["_admin_delegates"]()}.items() if str(key).isdigit() and value.get("active"))
+            entries = sorted((int(key), value) for key, value in {**self.grants(), **self.h["_admin_delegates"]()}.items() if str(key).isdigit() and isinstance(value, dict) and value.get("active"))
             page = min(max(0, page), max(0, (len(entries)-1)//8))
             for user, _ in entries[page*8:page*8+8]:
-                rows.append([(self.p.actor_name(user), f"protect:access:user:{user}:0")])
+                rows.append([(f"{self.p.actor_name(user)} · {user}", f"protect:access:user:{user}:0")])
             if page: rows.append([("السابق", f"protect:access:list:{page-1}")])
             if (page+1)*8 < len(entries): rows.append([("التالي", f"protect:access:list:{page+1}")])
             rows.append([("رجوع إلى لوحة الحماية", "protect:home"), ("الأذونات", "panel:permissions")])

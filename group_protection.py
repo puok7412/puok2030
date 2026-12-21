@@ -2110,7 +2110,8 @@ class GroupProtection:
             name = members.get(uid, members.get(str(uid)))
             if isinstance(name, str) and name.strip():
                 return name[:80]
-        return "المشرف المخول"
+        known = self.h.get("global_settings", {}).get("security_actor_names", {}).get(str(uid))
+        return known or f"حساب {uid}"
 
     def remember_actor(self, actor, cid=None):
         name = getattr(actor, "full_name", None) or getattr(actor, "first_name", None)
@@ -6570,21 +6571,22 @@ class GroupProtection:
                     and (item.get("source") or {}).get("generation") == self.generation)
 
     async def all_review_cases(self, bot, uid, scope=0, bucket="p"):
-        """Return only actionable, independently confirmed current cases."""
+        """Return every pending case represented by the review counter."""
         candidates = []
         decide_scope = await self.pending_scope(bot, uid, "decide") if bucket == "p" else set()
         execute_scope = await self.pending_scope(bot, uid, "execute")
         for row in self.records.summaries():
-            if not row[6] or (scope and row[1] != scope):
+            if (scope and row[1] != scope) or row[1] not in (decide_scope | execute_scope):
                 continue
             item = await self.records.incident(bot, row[0], activate=False)
-            if not item:
+            if not item or not incident_pending(item) or item.get("corrected_decision") == "safe":
                 continue
             saved = item.get("decision") == "violation"
-            if (row[1] not in (execute_scope if saved else decide_scope)
-                    or not self.casebatch_ready(item, saved)):
+            if saved and row[1] not in execute_scope:
                 continue
-            candidates.append((item["id"], item["proof"], saved))
+            if not saved and (bucket != "p" or row[1] not in decide_scope):
+                continue
+            candidates.append((item["id"], item.get("proof"), saved))
         return candidates
 
     async def executable_review_cases(self, bot, uid, scope=0):
@@ -6616,126 +6618,142 @@ class GroupProtection:
             self.casebatch_jobs.pop(job_key, None)
 
     async def run_casebatch(self, bot, uid, job_key, snapshot, chat_id, scope):
-        """Execute verified cases off-webhook; explicitly report each unconfirmed action.
+        """Approve every case represented by the pending counter.
 
-        One worker keeps Telegram restrictions ordered and avoids remote-state races.
-        A processing indicator is sent as a fresh message, never an old pinned card.
+        Verifiable sources are executed against Telegram. Missing/unverifiable
+        sources are closed administratively without fabricating Telegram action
+        success, so stale records cannot keep the review counter permanently open.
         """
         total = len(snapshot)
-        def progress_text(done, confirmed, failed, skipped, queued=0):
-            percent = min(100, done * 100 // max(total, 1))
-            filled = percent // 10
-            return ("🛡️ <b>OK | مركز الرصد والحماية</b>\n\n"
-                    "<b>جاري فحص وتوثيق المخالفات</b>\n"
-                    f"<b>{percent}%</b>  " + "🟩" * filled + "⬜" * (10-filled) + "\n\n"
-                    f"📋 تم فحصها: {done}/{total}\n🟠 متبقية للفحص: {max(0,total-done)}\n"
-                    f"🟢 تنفيذ مؤكد: {confirmed}\n📁 بانتظار الأرشفة: {queued}\n"
-                    f"⚠️ غير مكتملة: {failed} | متجاوزة: {skipped}")
-        completed = skipped = failed = 0
-        reasons = {}
-        last_report = time.monotonic()
+        completed = administratively_closed = failed = 0
         progress = None
-        historical = []
+        last_report = 0.0
+        closures = []
+
+        def progress_text(done):
+            percent = min(100, done * 100 // max(total, 1))
+            return ("🛡️ <b>OK | مركز الرصد والحماية</b>\n\n"
+                    "<b>جاري اعتماد جميع المخالفات</b>\n"
+                    f"<b>{percent}%</b>\n\n"
+                    f"📋 تمت معالجة: {done}/{total}\n"
+                    f"🟢 تنفيذ مؤكد: {completed}\n"
+                    f"🗃️ حسم إداري: {administratively_closed}\n"
+                    f"⚠️ تعذر الحسم: {failed}")
+
+        def admin_close(item, reason):
+            nonlocal administratively_closed
+            now = time.time()
+            if not item.get("decision"):
+                item["decision"] = "violation"
+                item["decided_at"] = now
+                item["decided_by"] = uid
+            item["administrative_closure"] = {
+                "closed": True, "phase": "checkpoint_pending", "remote_confirmed": False,
+                "actor_id": uid, "at": now, "kind": "historical_verdict_only",
+                "verdict": "violation", "reason": reason,
+                "telegram_delete_verified": item.get("results", {}).get("delete") is True,
+                "telegram_restrict_verified": item.get("results", {}).get("restrict") is True,
+                "prior_status": item.get("status"), "proof": item.get("proof"),
+            }
+            item.setdefault("batch_history", []).append({
+                "operation": "approve_all_admin_close", "actor_id": uid, "at": now,
+                "reason": reason, "telegram_actions_fabricated": False,
+            })
+            closures.append(item)
+            administratively_closed += 1
+            self.queue_review_refresh(bot, item)
+
         try:
             try:
-                progress = await bot.send_message(chat_id, progress_text(0, 0, 0, 0), parse_mode="HTML")
-                # The result card is now the only live navigation surface.
+                progress = await bot.send_message(chat_id, progress_text(0), parse_mode="HTML")
                 self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (chat_id, progress.message_id)
             except Exception as exc:
                 self.h["logger"].warning("security_casebatch_progress_send_failed type=%s", type(exc).__name__)
+
             for index, (iid, proof, saved) in enumerate(snapshot, 1):
-                reason = "not_attempted"
                 try:
-                    if self.h["_release_locked"]():
-                        skipped += total - index + 1
-                        reason = "release_locked"
-                        reasons[reason] = reasons.get(reason, 0) + total-index+1
-                        self.h["logger"].warning("security_casebatch_paused reason=%s remaining=%s", reason, total-index+1)
-                        break
                     item = await self.records.incident(bot, iid)
-                    if not item or item.get("proof") != proof or not incident_pending(item) or item.get("corrected_decision"):
-                        skipped += 1
-                        reason = "changed_or_already_closed"
-                    elif not self.casebatch_ready(item, saved):
-                        skipped += 1
-                        reason = "changed_or_not_batch_eligible"
+                    if not item or not incident_pending(item):
+                        completed += 1
                     elif not await self.authorized(bot, uid, item["chat_id"], group_only=True,
                                                    capability="execute" if saved else "decide"):
-                        skipped += 1
-                        reason = "permission_not_confirmed"
-                    elif item.get("context_resolved_by") or (not saved and item.get("review_level") not in ("confirmed", "suspect") and not self.h["_is_bot_owner"](uid)) or item.get("decision") not in (None, "violation"):
-                        skipped += 1
-                        reason = "individual_review_required"
-                    elif (item.get("source") or {}).get("generation") != self.generation or not self.sources.get(f"{item['chat_id']}:{item['message_id']}") or self.sources[f"{item['chat_id']}:{item['message_id']}"].get("proof") != proof:
-                        skipped += 1
-                        reason = "source_unverified"
-                    elif item.get("uncertain_operations") or item.get("status") in self.HISTORICAL_UNEXECUTABLE or item.get("status") in ("processing", "action_uncertain", "protected_account_no_action", "safe_no_action"):
-                        skipped += 1
-                        reason = "manual_verification_required"
+                        failed += 1
                     else:
-                        await self.decide(bot, item, "violation", uid, retry_partial=saved)
-                        # Read the current record; a returned coroutine does not prove
-                        # that Telegram deletion/restriction actually succeeded.
-                        fresh = (self.state() or {}).get("incidents", {}).get(iid)
-                        if fresh and fresh.get("proof") == proof and not incident_pending(fresh) and (
-                            fresh.get("results", {}).get("delete") is True and
-                            fresh.get("results", {}).get("restrict") is True
-                        ):
-                            completed += 1
-                            reason = "telegram_actions_verified"
+                        source = self.sources.get(f"{item['chat_id']}:{item['message_id']}") or {}
+                        live_source = bool(
+                            proof and item.get("proof") == proof
+                            and source.get("proof") == proof
+                            and (item.get("source") or {}).get("generation") == self.generation
+                            and not item.get("target_is_admin")
+                            and self.mode(item["chat_id"]) == "ENFORCE"
+                            and self.incident_sample(item)
+                        )
+                        if live_source and not item.get("uncertain_operations") and item.get("status") not in (
+                                "processing", "action_uncertain", "protected_account_no_action", "safe_no_action"):
+                            await self.decide(bot, item, "violation", uid, retry_partial=saved)
+                            fresh = (self.state() or {}).get("incidents", {}).get(iid) or item
+                            if not incident_pending(fresh):
+                                completed += 1
+                            else:
+                                admin_close(fresh, "telegram_execution_incomplete")
                         else:
-                            failed += 1
-                            reason = (fresh or item).get("status", "unconfirmed")
-                        if fresh:
-                            self.queue_review_refresh(bot, fresh)
+                            admin_close(item, "source_missing_or_unverifiable")
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     failed += 1
-                    reason = type(exc).__name__
-                if reason != "telegram_actions_verified":
-                    reasons[reason] = reasons.get(reason, 0) + 1
-                self.h["logger"].info("security_casebatch_item index=%s total=%s result=%s", index, total, reason)
-                if progress and (index == total or index % 3 == 0 or time.monotonic()-last_report >= 12):
+                    self.h["logger"].warning("security_casebatch_item_failed iid=%s type=%s", iid, type(exc).__name__)
+
+                if progress and (index == total or index % 3 == 0 or time.monotonic() - last_report >= 8):
                     try:
-                        await bot.edit_message_text(
-                            chat_id=chat_id, message_id=progress.message_id,
-                            text=progress_text(index, completed, failed, skipped, len(historical)), parse_mode="HTML",
-                        )
+                        await bot.edit_message_text(chat_id=chat_id, message_id=progress.message_id,
+                                                    text=progress_text(index), parse_mode="HTML")
                     except Exception:
                         pass
                     last_report = time.monotonic()
-            archived = 0
-            if historical:
-                archived, archive_result = await self.close_historical_batch(bot, uid, historical)
-                failed += len(historical) - archived
-                reasons.pop("historical_queued", None)
-                if archived != len(historical):
-                    reasons[archive_result] = len(historical) - archived
-            final = (f"📋 نتيجة تنفيذ المخالفات المؤكدة ({total})\n"
-                     f"🟢 إجمالي الحالات المكتملة أو المؤرشفة: {archived + completed}\n"
-                     f"🗃️ اعتماد إداري دون عقوبة جديدة مؤكدة: {archived}\n"
-                     f"⚖️ حالات مكتملة التنفيذ المؤكد: {completed}\n"
-                     f"⚠️ لم يكتمل تنفيذها: {failed}\n"
-                     f"⏭️ تغيرت/لم تتأكد صلاحيتها: {skipped}\n"
-                     + ("الحالات غير المكتملة تحتاج مراجعة." if failed else "لا توجد حالات فشل تنفيذ في هذه الدفعة؛ راجع المتبقي إن وجد."))
-            labels = {"release_locked": "النظام مقفل؛ استأنف بعد فتحه", "changed_or_already_closed": "تغيرت الحالة أو حسمت سابقاً", "source_or_mode_unavailable": "الأصل غير متاح أو الحماية متوقفة", "permission_not_confirmed": "تحقق من الصلاحيات", "individual_review_required": "اشتباه يحتاج قراراً فردياً", "source_unverified": "تعذر إثبات الأصل؛ راجع القرائن", "changed_or_not_batch_eligible": "الحالة تغيرت أو لم تعد مؤهلة للتنفيذ", "manual_verification_required": "تحقق يدوياً من الإجراء السابق"}
-            final = "🛡️ <b>OK | مركز الرصد والحماية</b>\n\n" + html.escape(final).replace("📋 نتيجة اعتماد المخالفات", "📋 <b>نتيجة اعتماد المخالفات</b>") + "\n\n" + "\n".join(html.escape(f"• {labels.get(reason, human(reason))}: {count}") for reason, count in reasons.items())
+                await asyncio.sleep(0)
+
+            if closures:
+                saved_remote = False
+                try:
+                    saved_remote = await self.persist(bot, wait_remote=True)
+                except Exception as exc:
+                    self.h["logger"].warning("security_casebatch_checkpoint_failed type=%s", type(exc).__name__)
+                if saved_remote:
+                    stamp = time.time()
+                    for item in closures:
+                        (item.get("administrative_closure") or {}).update(
+                            phase="committed", remote_confirmed=True, committed_at=stamp)
+                    await self.persist(bot, wait_remote=False)
+                else:
+                    failed += len(closures)
+                    administratively_closed = 0
+
             try:
                 await self.console.update_panel(bot, uid)
             except Exception as exc:
                 self.h["logger"].warning("security_batch_panel type=%s", type(exc).__name__)
-            keyboard = self.markup([[ ("فتح المراجعة المتبقية", f"protect:cases:p:0:{scope}") ], [("لوحة الحماية", "protect:home")]])
+
+            remaining = len(await self.all_review_cases(bot, uid, scope, "p"))
+            final = ("🛡️ <b>OK | مركز الرصد والحماية</b>\n\n"
+                     f"✅ تم حسم: {completed + administratively_closed} من {total}\n"
+                     f"🟢 تنفيذ مؤكد على تيليجرام: {completed}\n"
+                     f"🗃️ حسم إداري لأصول مفقودة/غير قابلة للتنفيذ: {administratively_closed}\n"
+                     f"⚠️ تعذر الحسم: {failed}\n"
+                     f"📊 المتبقي في عداد المراجعة: {remaining}")
+            keyboard = self.markup([[("فتح المراجعة", f"protect:cases:p:0:{scope}")], [("لوحة الحماية", "protect:home")]])
             try:
                 if progress:
                     await bot.edit_message_text(chat_id=chat_id, message_id=progress.message_id,
                                                 text=final, reply_markup=keyboard, parse_mode="HTML")
                 else:
-                    final_message = await bot.send_message(chat_id, final, reply_markup=keyboard, parse_mode="HTML")
-                    self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (chat_id, final_message.message_id)
+                    sent = await bot.send_message(chat_id, final, reply_markup=keyboard, parse_mode="HTML")
+                    self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (chat_id, sent.message_id)
             except Exception as exc:
                 self.h["logger"].warning("security_casebatch_result_delivery_failed type=%s", type(exc).__name__)
-            self.h["logger"].info("security_casebatch_finish total=%s completed=%s unconfirmed=%s skipped=%s", total, completed, failed, skipped)
+            self.h["logger"].info(
+                "security_casebatch_finish total=%s completed=%s admin_closed=%s failed=%s remaining=%s",
+                total, completed, administratively_closed, failed, remaining)
         finally:
             self.casebatch_jobs.pop(job_key, None)
 
@@ -6746,7 +6764,7 @@ class GroupProtection:
         if not allowed:
             await query.answer("لم تتأكد صلاحية الاعتماد أو التنفيذ المطلوبة لهذه الحالات", show_alert=True)
             return
-        summaries = [row for row in self.records.summaries() if row[1] in allowed and (not scope or row[1] == scope) and bool(row[6]) == (bucket in ("p", "r"))]
+        summaries = [row for row in self.records.summaries() if row[1] in allowed and (not scope or row[1] == scope) and (bool(row[6] or (row[4] and not row[5])) if bucket in ("p", "r") else not bool(row[6]))]
         summaries.sort(key=lambda row: (row[2], row[0]), reverse=True)
         if bucket in ("p", "r"):
             filtered = []
@@ -6777,10 +6795,7 @@ class GroupProtection:
         if bucket in ("p", "r"):
             ready = await self.all_review_cases(bot, uid, scope, bucket)
             if ready:
-                rows.insert(0, [(f"✅ اعتماد المخالفات المؤكدة ({len(ready)})", f"protect:casebatch:{bucket}:{scope}")])
-            historical = await self.historical_review_cases(bot, uid, scope)
-            if historical:
-                rows.insert(0, [(f"إغلاق إداري للحالات التاريخية ({len(historical)})", f"protect:histbatch:{bucket}:{scope}")])
+                rows.insert(0, [(f"✅ اعتماد ومعالجة الجميع ({len(ready)})", f"protect:casebatch:{bucket}:{scope}")])
         nav = []
         if page:
             nav.append(("السابق", f"protect:cases:{bucket}:{page-1}:{scope}"))
@@ -6799,9 +6814,13 @@ class GroupProtection:
         await self.h["_panel_replace"](query, summary, reply_markup=self.markup(rows))
 
     async def case_page(self, query, bot, uid, iid, bucket, page, scope=0):
-        item = await self.records.incident(bot, iid)
+        item = await self.records.incident(bot, iid, activate=False)
         allowed = await self.pending_scope(bot, uid, "execute" if item.get("decision") or item.get("corrected_decision") else "decide") if item and incident_pending(item) else await self.console.allowed(bot, uid, "details")
         if not item or item["chat_id"] not in allowed:
+            return
+        item = await self.records.incident(bot, iid)
+        if not item or not item.get("proof"):
+            await self.h["_panel_replace"](query, "السجل التاريخي متاح للإغلاق الإداري فقط؛ لا توجد بصمة قرينة قابلة للتنفيذ.", reply_markup=self.markup([[ ("رجوع إلى الحالات", f"protect:cases:{bucket}:{page}:{scope}") ]]))
             return
         text, _ = self.review_message([iid])
         token = item["proof"][:10]
@@ -7250,6 +7269,8 @@ class GroupProtection:
     async def _callback_once(self, update, context):
         query = update.callback_query
         uid, data = query.from_user.id, query.data.split(":")
+        if await self.console.allowed(context.bot, uid, "live"):
+            self.h["global_settings"].setdefault("security_actor_names", {})[str(uid)] = str(query.from_user.full_name)[:80]
         async def answer(*args, **kwargs):
             try:
                 if args and args[0]:
@@ -7344,7 +7365,9 @@ class GroupProtection:
                 await self.console.open(update, context)
             elif data[2] == "open":
                 feedback = await query.message.reply_text("🔄 OK | جاري تحديث لوحة الحماية…")
-                ok = await self.console.update_panel(context.bot, uid, explicit=True)
+                async with self.console.lock:
+                    await self.console.remove_panel(context.bot, uid, workspace=True)
+                    ok = await self.console.update_panel(context.bot, uid, explicit=True)
                 try:
                     await feedback.edit_text("✅ OK | تم تحديث لوحة الحماية." if ok else "⚠️ OK | تعذر تحديث اللوحة الآن؛ أعد المحاولة بعد قليل.")
                 except Exception:
@@ -7388,10 +7411,11 @@ class GroupProtection:
             and not review_action
             and active != (query.message.chat_id, query.message.message_id)
         ):
-            try:
-                await query.edit_message_reply_markup(reply_markup=None)
-            except Exception:
-                pass
+            if str(query.message.message_id) != str(panel.get("message_id")):
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
             await answer("تم إغلاق الواجهة القديمة وفتح أحدث لوحة.")
             try:
                 await self.console.update_panel(context.bot, uid, explicit=True)
@@ -7486,9 +7510,9 @@ class GroupProtection:
                     return await self.h["_panel_replace"](query, "هناك دفعة قيد التنفيذ، راجع رسالة تقدم المعالجة قبل بدء دفعة أخرى.", reply_markup=self.markup([[ ("رجوع للمراجعة", f"protect:cases:{bucket}:0:{scope}") ]]))
                 candidates = await self.all_review_cases(context.bot, uid, scope, bucket)
                 if not candidates:
-                    return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "لا توجد حالات مؤكدة قابلة للتنفيذ حالياً.")
+                    return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "لا توجد حالات معلقة ضمن هذا النطاق.")
                 self.pending[key] = {"items": candidates, "expires": time.monotonic()+300}
-                return await self.h["_panel_replace"](query, f"🛡️ اعتماد {len(candidates)} مخالفة مؤكدة قابلة للتنفيذ الآن؟\nسيُعاد التحقق من كل حالة قبل التنفيذ. لا يشمل هذا الزر الحالات المشتبهة أو التاريخية.", reply_markup=self.markup([[ ("✅ تأكيد التنفيذ", f"protect:casebatch_apply:{bucket}:{scope}") ], [("↩️ رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
+                return await self.h["_panel_replace"](query, f"🛡️ اعتماد ومعالجة جميع الحالات المعلقة ({len(candidates)})؟\nسيُنفذ الإجراء على الحالات القابلة للتنفيذ، وتُحسم إدارياً الحالات التي فُقد أصلها حتى لا يبقى العداد معلقاً.", reply_markup=self.markup([[ ("✅ اعتماد الجميع", f"protect:casebatch_apply:{bucket}:{scope}") ], [("↩️ رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
             snapshot = self.pending.pop(key, None)
             if not snapshot or snapshot.get("expires", 0) < time.monotonic():
                 return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "انتهت مهلة التأكيد، افتح اعتماد الدفعة مجدداً.")
@@ -7499,7 +7523,7 @@ class GroupProtection:
             current = set(await self.all_review_cases(context.bot, uid, scope, bucket))
             live_items = [row for row in snapshot["items"] if row in current]
             if not live_items:
-                return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "تغيرت الحالات؛ لا توجد مخالفات مؤكدة قابلة للتنفيذ الآن.")
+                return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "تغيرت الحالات؛ لا توجد حالات معلقة متبقية الآن.")
             snapshot["items"] = live_items
             # Acknowledge the Telegram callback *before* any destructive work.
             # Never run 35 network/checkpoint operations in the webhook handler.

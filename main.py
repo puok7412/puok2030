@@ -3004,7 +3004,7 @@ async def start_publishing_keyword(update: Update, context: ContextTypes.DEFAULT
         await send_maintenance_notice(context.bot, user_id)
         return
 
-    if _user_has_active_grant(user_id):
+    if _is_bot_owner(user_id) or _user_has_active_grant(user_id) or await _executive_publish_scope(context.bot, user_id):
         await start_publishing_session(user, context)
         return
     admin_ids = await chats_where_user_is_admin(context, user_id)
@@ -3160,14 +3160,14 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Authorization must be checked before showing publishing controls.
         authorized = _is_bot_owner(user.id) or _user_has_active_grant(user.id)
         if not authorized:
-            authorized = bool(await chats_where_user_is_admin(context, user.id))
+            authorized = bool(await _executive_publish_scope(context.bot, user.id)) or bool(await chats_where_user_is_admin(context, user.id))
         if not authorized:
             delegate = _admin_delegates().get(str(user.id))
             if isinstance(delegate, dict) and delegate.get("active") is True:
                 authorized = await _is_current_group_admin(context.bot, user.id)
         if authorized:
             await start_publishing_session(user, context, from_start=True)
-            await protection.console.public_message(update, context)
+            _background_task(protection.console.public_message(update, context), service=True)
             return
 
         name = html.escape(user.full_name or "مرحباً بك")
@@ -3186,7 +3186,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "<i>✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦</i>"
         )
         await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
-        await protection.console.public_message(update, context)
+        _background_task(protection.console.public_message(update, context), service=True)
         return
 
     token = args[0]
@@ -3212,7 +3212,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     start_tokens.pop(token, None)
     save_state()
-    await protection.console.public_message(update, context)
+    _background_task(protection.console.public_message(update, context), service=True)
 
 
 # =============================
@@ -5087,7 +5087,7 @@ async def publish_to_chats(
             allowed_by_grant = globals().get("_grant_active_for", lambda a, b: False)(
                 user_id, cid
             )
-            if is_admin or allowed_by_grant:
+            if is_admin or allowed_by_grant or cid in await _executive_publish_scope(context.bot, user_id):
                 checked.append(cid)
             else:
                 title = known_chats.get(cid, {}).get("title", str(cid))
@@ -6385,6 +6385,14 @@ async def _permissions_search_input(update, context):
 
 
 # --- مساعدات إدارة الوجهات/المشرفين (مطابقة للمنطق القديم) ---
+async def _executive_publish_scope(bot, uid):
+    # Permanent publishing permission follows the explicitly granted central scope.
+    # Destination blocks and global publishing controls still apply.
+    if _is_bot_owner(uid):
+        return set()
+    return await protection.console.central_scope(bot, uid)
+
+
 async def list_authorized_chats(
     context: ContextTypes.DEFAULT_TYPE, user_id: int
 ) -> List[int]:
@@ -6396,7 +6404,7 @@ async def list_authorized_chats(
                 if str(cid).lstrip("-").isdigit()
             }
         )
-    admin_chats: List[int] = []
+    admin_chats: List[int] = [cid for cid in await _executive_publish_scope(context.bot, user_id) if user_id not in group_permissions.get(cid, {}).get("blocked_admins", set())]
     for cid in set(known_chats) | set(known_chats_admins):
         try:
             member = await context.bot.get_chat_member(cid, user_id)
@@ -6626,7 +6634,7 @@ def _admin_navigation_markup(route, markup, uid):
                     and button.callback_data == "panel:back"
                     and any(word in button.text for word in ("رجوع", "عودة"))):
                 button = InlineKeyboardButton(button.text, callback_data=parent)
-            if not (_is_bot_owner(uid) or _has_active_admin_delegate(uid)) and (button.callback_data or "").startswith(("panel:", "perm:")):
+            if not (_is_bot_owner(uid)) and (button.callback_data or "").startswith(("panel:", "perm:")):
                 continue
             navigation = any(word in button.text for word in ("رجوع", "عودة", "الرئيسية"))
             if navigation and button.callback_data in seen_navigation:
@@ -6639,13 +6647,13 @@ def _admin_navigation_markup(route, markup, uid):
     destinations = {button.callback_data for row in rows for button in row if button.callback_data}
     has_back = any("رجوع" in button.text or "عودة" in button.text for row in rows for button in row)
     has_home = any("الرئيسية" in button.text for row in rows for button in row)
-    if uid is not None and not (_is_bot_owner(uid) or _has_active_admin_delegate(uid)):
+    if uid is not None and not (_is_bot_owner(uid)):
         parent = "protect:home" if route.startswith("protect:") and route != "protect:home" else None
     if parent and not has_back and parent != route and parent not in destinations:
         rows.append([InlineKeyboardButton("◀️ رجوع", callback_data=parent)])
     # The main admin panel is access-controlled; group moderators must never
     # receive a misleading navigation shortcut to a panel they cannot enter.
-    if uid is not None and (_is_bot_owner(uid) or _has_active_admin_delegate(uid)) and not has_home and "panel:back" not in destinations and route.startswith(("panel:", "perm:")) and route != "panel:back":
+    if uid is not None and (_is_bot_owner(uid)) and not has_home and "panel:back" not in destinations and route.startswith(("panel:", "perm:")) and route != "panel:back":
         rows.append([InlineKeyboardButton("🏠 الرئيسية", callback_data="panel:back")])
     close_route = "protect:close_ui" if route.startswith("protect:") or (route.startswith("report:") and not _is_bot_owner(uid)) else "panel:exit"
     if not any(b.callback_data == close_route for row in rows for b in row):
@@ -6659,10 +6667,11 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
     current = (query.message.chat_id, query.message.message_id)
     active = _ACTIVE_ADMIN_UI.get(uid) if uid is not None else None
     if active and active != current:
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        if uid is None or protection.console.panels().get(str(uid), {}).get("message_id") != current[1]:
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
         return False
 
     # Consistent text-only brand header. The actual OK artwork remains in the
@@ -6693,10 +6702,11 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
         return False
     if uid is not None:
         _ACTIVE_ADMIN_UI[uid] = (sent.chat_id, sent.message_id)
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    if uid is None or protection.console.panels().get(str(uid), {}).get("message_id") != current[1]:
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
     return True
 
 
@@ -7998,7 +8008,7 @@ async def _can_use_admin_panel(bot, uid, *, enter=False):
     # Security-panel grants NEVER imply admin-panel access. Only the two system
     # principals or an explicit, separately persisted admin_access_delegates
     # grant may enter the administration panel.
-    if _is_bot_owner(uid) or _has_active_admin_delegate(uid):
+    if _is_bot_owner(uid):
         if enter:
             _ADMIN_PANEL_SESSIONS[uid] = time.monotonic() + 3600
         return True
@@ -9556,7 +9566,7 @@ def _support_home(uid):
 async def _support_screen(update, context, body, keyboard, *, photo=False):
     text = _support_header(update.effective_user.id)+'\n\n'+body
     q = update.callback_query
-    if q:
+    if q and protection.console.panels().get(str(update.effective_user.id), {}).get("message_id") != q.message.message_id:
         try:
             await q.edit_message_reply_markup(reply_markup=None)
         except TelegramError:
@@ -9686,6 +9696,22 @@ async def _support_callback(update, context):
         context.user_data.pop('ok_support_candidates',None)
         context.user_data['ok_support_draft']={'op':op,'until':time.time()+600}
         return await screen(tr('أرسل الاسم أو اسم المستخدم أو الرقم التعريفي','Send name, username or user ID'),[])
+    if op == 'historycase' and _support_allowed(uid) and len(parts) >= 3:
+        ticket = tickets.get(key)
+        iid = parts[2]
+        if not ticket or not (ticket.get('uid') == uid or _support_allowed(uid)):
+            return await screen(tr('الطلب غير متاح','Request unavailable'),[])
+        item = await protection.records.incident(context.bot, iid, activate=False) or {}
+        if not item or item.get('user_id') != ticket.get('uid'):
+            return await screen('المخالفة غير متاحة في السجل الحالي',[])
+        sample = (protection.incident_sample(item) if item.get('proof') else None) or {}
+        text = (sample.get('text') or sample.get('analysis_text') or 'المحتوى الأصلي غير متاح')[:1400]
+        verdict = 'مخالفة مؤكدة' if item.get('decision') == 'violation' and item.get('corrected_decision') != 'safe' else 'سليمة' if item.get('corrected_decision') == 'safe' or item.get('decision') == 'safe' else 'قيد المراجعة'
+        body = (f"🚨 تفاصيل المخالفة\n👤 {item.get('sender_name') or ticket.get('member_name') or 'غير متاح'}\n"
+                f"👥 {protection.group_title(item.get('chat_id'))}\n📅 {protection.saudi_time(item.get('at') or 0)}\n"
+                f"📌 التصنيف: {decision_explanation(item.get('reason') or '')}\n⚖️ الحالة: {verdict}\n\n📝 القرينة المحفوظة:\n{text}")
+        await context.bot.send_message(uid, body, reply_markup=_support_keyboard([[('↩ سجل العضو','history:'+key)],[('↩ الاعتراض','view:'+key)]]))
+        return
     t=tickets.get(key)
     if not t or not (t['uid']==uid or _support_allowed(uid)): return await screen(tr('الطلب غير متاح','Request unavailable'),[])
     if op=='view':
@@ -9717,8 +9743,16 @@ async def _support_callback(update, context):
         await context.bot.send_message(uid, body, reply_markup=_support_keyboard([[('↩ رجوع','view:'+key)]]))
         return
     if op=='history' and _support_allowed(uid):
-        body = await _support_member_history(context.bot, t)
-        await context.bot.send_message(uid, body, reply_markup=_support_keyboard([[('↩ رجوع','view:'+key)]]))
+        state = protection.state() or {}
+        history = [v for v in state.get("incidents", {}).values() if v.get("user_id") == t.get("uid")]
+        history.sort(key=lambda v: max(v.get("at",0) or 0, v.get("decided_at",0) or 0), reverse=True)
+        rows = []
+        for item in history[:20]:
+            verdict = "مخالفة مؤكدة" if item.get("decision") == "violation" and item.get("corrected_decision") != "safe" else "سليمة" if item.get("corrected_decision") == "safe" or item.get("decision") == "safe" else "قيد المراجعة"
+            stamp = protection.saudi_time(item.get("at") or item.get("decided_at") or 0)
+            rows.append([(f"🚨 {stamp} · {verdict}", f"historycase:{key}:{item.get('id')}")])
+        rows.append([('↩ رجوع','view:'+key)])
+        await context.bot.send_message(uid, f"📚 سجل مخالفات العضو | {len(history)} حالة\n👇 كل مخالفة زر مستقل لعرض نوعها وقرائنها.", reply_markup=_support_keyboard(rows))
         return
     if op=='evidence' and _support_allowed(uid):
         details = await _appeal_details(context.bot,t)
@@ -9829,7 +9863,8 @@ async def _contact_shortcut(update,context):
 # Kept out of protection's moderation callbacks, so browsing a calendar
 # never waits for a protection checkpoint or edits live-case decisions.
 _SECURITY_REPORT_DRAFTS = {}
-_SECURITY_REPORT_MAX_DAYS = 14  # Each daily PDF is rendered; bound peak memory on 512-MB Render.
+_SECURITY_REPORT_MAX_DAYS = 7  # R13: daily/weekly review reports only.
+_SECURITY_REPORT_MAX_PAGES_PER_FILE = 30
 _SECURITY_REPORT_TTL = 15 * 60
 _SECURITY_REPORT_MODES = {
     "all": "📊 شامل مثل التقرير الليلي",
@@ -9864,7 +9899,7 @@ def _security_report_draft(uid, now=None):
     return draft
 
 
-def _security_report_markup(draft, *, calendar=False):
+def _security_report_markup(draft, *, calendar=False, supervisor=False):
     import calendar as _calendar
     from datetime import date
     rows = []
@@ -9892,6 +9927,8 @@ def _security_report_markup(draft, *, calendar=False):
             [InlineKeyboardButton(f"📅 إلى: {draft['end']:%Y-%m-%d}", callback_data="protect:rp:focus:end")],
         ])
         for mode, label in _SECURITY_REPORT_MODES.items():
+            if supervisor and mode != "violations":
+                continue
             rows.append([InlineKeyboardButton(("✅ " if mode == draft["mode"] else "")+label,
                                               callback_data="protect:rp:mode:"+mode)])
         rows.append([InlineKeyboardButton("📄 إصدار التقرير", callback_data="protect:rp:send")])
@@ -9935,78 +9972,104 @@ def _security_report_render(data, mode):
     return daily_protection_pdf(data)
 
 
-def _security_report_pdf_series(protection_engine, state, scope, start, end, mode):
-    """Bounded sequential PDF generation with one accurate period cover.
-
-    A period is NOT a lifetime snapshot: sum independently dated daily metrics,
-    never the cumulative lifetime counters printed on each day's report.
-    """
+def _security_report_pdf_series(protection_engine, state, scope, start, end, mode, issuer_name, issuer_role, supervisor=False):
+    """Render <=7 days into temporary PDF parts of at most 30 pages each."""
+    import os
+    import tempfile
     import pymupdf
-    from bot_reports import daily_protection_data, daily_protection_pdf, pdf_bytes, checked_pdf
+    from bot_reports import daily_protection_data, daily_protection_pdf, checked_pdf
     from collections import Counter
 
-    if mode not in _SECURITY_REPORT_MODES or end < start or (end - start).days + 1 > _SECURITY_REPORT_MAX_DAYS:
+    days = (end - start).days + 1
+    if mode not in _SECURITY_REPORT_MODES or end < start or not 1 <= days <= _SECURITY_REPORT_MAX_DAYS:
         raise ValueError("invalid_security_report_range")
     latest = datetime.now(ZoneInfo("Asia/Riyadh")).date() - timedelta(days=1)
     if end > latest or start.year < 2020:
         raise ValueError("invalid_security_report_date")
 
-    doc = pymupdf.open()
     metrics = Counter()
     rows = []
-    accumulated_pages = 0
-    accumulated_pdf_bytes = 0
+    day = start
+    while day <= end:
+        data = daily_protection_data(protection_engine, day, state=state, scope=scope, detailed=False)
+        totals = data.get("totals", {})
+        metrics.update({key: int(totals.get(key) or 0) for key in (
+            "detected", "paired", "deleted", "new_restrictions", "reviewed", "pending", "incomplete")})
+        rows.append((str(day), int(totals.get("detected") or 0), int(totals.get("paired") or 0)))
+        day += timedelta(days=1)
+
+    cover_lines = [
+        f"الفترة: {start} إلى {end} — توقيت السعودية",
+        f"نوع التقرير: {_SECURITY_REPORT_MODES[mode]}",
+        f"مصدر التقرير: {issuer_name} | {issuer_role}",
+        f"المخالفات المرصودة: {metrics['detected']}",
+        f"المعالجات المكتملة: {metrics['paired']}",
+        f"عمليات الحذف المسجلة: {metrics['deleted']}",
+        f"الحسابات المقيدة: {metrics['new_restrictions']}",
+        f"المراجعات: {metrics['reviewed']}",
+        "سري — للمراجعة التشغيلية فقط وغير مخصص للنشر.",
+    ] + [f"{d}: رصد {detected} — معالجة {paired}" for d, detected, paired in rows]
+    cover_raw = daily_protection_pdf({
+        "date": f"{start} — {end}", "period_cover": cover_lines,
+        "issuer_name": issuer_name, "issuer_role": issuer_role,
+    })
+
+    paths = []
+    current = pymupdf.open()
+
+    def flush_current():
+        nonlocal current
+        if not current.page_count:
+            return
+        raw = checked_pdf(current.tobytes(garbage=4, deflate=True))
+        if len(raw) > 18 * 1024 * 1024:
+            raise ValueError("security_report_too_large")
+        handle = tempfile.NamedTemporaryFile(prefix="ok_security_", suffix=".pdf", delete=False)
+        try:
+            handle.write(raw)
+            paths.append(handle.name)
+        finally:
+            handle.close()
+        current.close()
+        current = pymupdf.open()
+
     try:
+        with pymupdf.open(stream=cover_raw, filetype="pdf") as cover_doc:
+            current.insert_pdf(cover_doc)
+        del cover_raw
         day = start
         while day <= end:
-            # Only a specifically requested detailed report expands evidence cards.
             report_data = daily_protection_data(
-                protection_engine, day, state=state, scope=scope,
-                detailed=(mode == "detail"),
-            )
-            daily = report_data.get("totals", {})
-            metrics.update({key: int(daily.get(key) or 0) for key in (
-                "detected", "paired", "deleted", "new_restrictions", "reviewed", "pending", "incomplete"
-            )})
-            rows.append((str(day), int(daily.get("detected") or 0), int(daily.get("paired") or 0)))
+                protection_engine, day, state=state, scope=scope, detailed=(mode == "detail"))
+            report_data["issuer_name"] = issuer_name
+            report_data["issuer_role"] = issuer_role
+            report_data["supervisor_mode"] = supervisor
             raw = _security_report_render(report_data, mode)
             with pymupdf.open(stream=raw, filetype="pdf") as piece:
                 if not piece.page_count or piece.is_repaired:
                     raise ValueError("report_pdf_validation_failed")
-                # Prevent oversized reports from exhausting the 512-MB Render worker.
-                accumulated_pages += piece.page_count
-                accumulated_pdf_bytes += len(raw)
-                if accumulated_pages > 180:
-                    raise ValueError("security_report_too_many_pages")
-                if accumulated_pdf_bytes > 24 * 1024 * 1024:
-                    raise ValueError("security_report_too_large")
-                doc.insert_pdf(piece)
+                src = 0
+                while src < piece.page_count:
+                    room = _SECURITY_REPORT_MAX_PAGES_PER_FILE - current.page_count
+                    if room <= 0:
+                        flush_current()
+                        room = _SECURITY_REPORT_MAX_PAGES_PER_FILE
+                    take = min(room, piece.page_count - src)
+                    current.insert_pdf(piece, from_page=src, to_page=src + take - 1)
+                    src += take
+                    if current.page_count >= _SECURITY_REPORT_MAX_PAGES_PER_FILE:
+                        flush_current()
+            del raw, report_data
             day += timedelta(days=1)
-
-        cover_lines = [
-            "التقرير الأمني للفترة المحددة — سجل داخلي سري",
-            f"من {start} إلى {end} — بتوقيت السعودية",
-            f"نوع التقرير: {_SECURITY_REPORT_MODES[mode]}",
-            f"المخالفات المرصودة في الفترة: {metrics['detected']}",
-            f"المعالجات المكتملة خلال الفترة: {metrics['paired']}",
-            f"عمليات الحذف المسجلة خلال الفترة: {metrics['deleted']}",
-            f"حسابات قُيدت خلال الفترة: {metrics['new_restrictions']}",
-            f"المراجعات المؤرخة في الفترة: {metrics['reviewed']}",
-            "هذه أعداد أحداث يومية مؤرخة وليست إجماليات تاريخية مكررة.",
-            "ترد تفاصيل كل يوم بعد هذا الملخص وفق نوع التقرير المختار.",
-        ]
-        for date_text, detected, completed in rows:
-            cover_lines.append(f"{date_text}: رصد {detected} — اكتملت معالجة {completed}")
-        cover = pdf_bytes(cover_lines)
-        with pymupdf.open(stream=cover, filetype="pdf") as prefix:
-            # Insert the cover last to avoid shifting page offsets while rendering.
-            doc.insert_pdf(prefix, start_at=0)
-        result = doc.tobytes(garbage=4, deflate=True)
-        if len(result) > 22 * 1024 * 1024:
-            raise ValueError("security_report_too_large")
-        return checked_pdf(result)
+        flush_current()
+        return paths
+    except Exception:
+        for path in paths:
+            try: os.unlink(path)
+            except OSError: pass
+        raise
     finally:
-        doc.close()
+        current.close()
 
 
 async def _security_report_calendar_callback(update, context):
@@ -10027,6 +10090,9 @@ async def _security_report_calendar_callback(update, context):
             await query.message.reply_text("🛡️ OK | ما عندك صلاحية التقرير الأمني لهذه المجموعات.")
             return
         draft = _security_report_draft(uid)
+        supervisor = not _is_bot_owner(uid)
+        if supervisor:
+            draft["mode"] = "violations"
         calendar = False
         parts = route.split(":")
         action = parts[2] if len(parts) > 2 else "home"
@@ -10059,56 +10125,91 @@ async def _security_report_calendar_callback(update, context):
                 # Keep range valid and intuitive as each endpoint changes.
                 draft["end" if focus == "start" else "start"] = chosen
         elif action == "mode" and len(parts) == 4 and parts[3] in _SECURITY_REPORT_MODES:
-            draft["mode"] = parts[3]
+            draft["mode"] = "violations" if supervisor else parts[3]
         elif action == "send":
             days = (draft["end"] - draft["start"]).days + 1
             workspace = await protection.console.workspace(query, context.bot, uid)
-            target = workspace or query
+            if not workspace:
+                await query.message.reply_text("⚠️ OK | تعذر فتح مساحة التقرير.")
+                return
+            target = workspace
             if not 1 <= days <= _SECURITY_REPORT_MAX_DAYS:
                 await _panel_replace(target, f"🛡️ OK | اختر فترة من 1 إلى {_SECURITY_REPORT_MAX_DAYS} يوماً.",
-                                     reply_markup=_security_report_markup(draft, calendar=False))
+                                     reply_markup=_security_report_markup(draft, calendar=False, supervisor=supervisor))
                 return
-            lock = _SECURITY_REPORT_LOCKS.setdefault(uid, asyncio.Lock())
-            if lock.locked() or _SECURITY_REPORT_RENDER_LIMIT.locked():
-                await _panel_replace(target, "⏳ OK | يوجد تقرير أمني قيد الإعداد بالفعل. انتظر اكتماله؛ لن يبدأ طلب ثانٍ.",
-                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ حسناً", callback_data="protect:close_ui")]]))
+            if _SECURITY_REPORT_JOBS:
+                await query.message.reply_text("⏳ OK | يوجد تقرير قيد الإعداد. حاول بعد اكتماله.")
                 return
-            await _panel_replace(target, "📊 OK | جاري إعداد التقرير… 10%\nتثبيت الفترة والصلاحيات", reply_markup=None)
-            async with lock, _SECURITY_REPORT_RENDER_LIMIT:
-                allowed = await protection.console.allowed(context.bot, uid, "details")
-                if not allowed:
-                    return
-                await _panel_replace(target, "📊 OK | جاري إعداد التقرير… 30%\nجمع السجلات والقرائن", reply_markup=None)
-                state = await protection.records.report_state(context.bot, allowed, incidents_only=True)
-                central = await protection.console.central_scope(context.bot, uid)
-                from group_protection import incident_pending
-                state = {**state, "incidents": {iid: incident for iid, incident in state.get("incidents", {}).items()
-                         if incident.get("chat_id") in allowed and (incident.get("chat_id") in central or not incident_pending(incident))}}
-                start, end, mode = draft["start"], draft["end"], draft["mode"]
-                await _panel_replace(target, "📊 OK | جاري إعداد التقرير… 55%\nتنسيق الصفحات والهوية", reply_markup=None)
-                raw = await asyncio.to_thread(_security_report_pdf_series, protection, state, allowed, start, end, mode)
-                if not allowed <= await protection.console.allowed(context.bot, uid, "details"):
-                    return
-                if len(raw) > 45 * 1024 * 1024:
-                    await _panel_replace(target, "⚠️ OK | التقرير كبير. اختر فترة أقصر.",
-                                         reply_markup=_security_report_markup(draft, calendar=False))
-                    return
-                await _panel_replace(target, "📊 OK | جاري إعداد التقرير… 85%\nإرسال الملف الأمني", reply_markup=None)
-                stream = io.BytesIO(raw)
-                stream.name = f"OK_security_{mode}_{start:%Y%m%d}_{end:%Y%m%d}.pdf"
-                await context.bot.send_document(chat_id=uid, document=stream, filename=stream.name,
-                                                caption=f"🛡️ OK | تقرير أمني سري\n📅 {start} — {end}\n{_SECURITY_REPORT_MODES[mode]}\nالبيانات بحسب السجل المتاح والصلاحيات الممنوحة. لا يُنشر.")
-                stream.close()
-                del raw, state
+            start, end, mode = draft["start"], draft["end"], draft["mode"]
+            issuer = protection.actor_name(uid) if not supervisor else query.from_user.full_name
+            from bot_reports import _pdf_role
+            role = _pdf_role(uid)
+            _SECURITY_REPORT_JOBS.add(uid)
+            async def build_report():
+                progress = None
                 try:
-                    import gc
-                    gc.collect()
+                    progress = await context.bot.send_message(chat_id=uid, text="📊 OK | جاري إعداد التقرير… 10%")
+                    async def stage(text):
+                        try:
+                            await asyncio.wait_for(progress.edit_text(text), timeout=8)
+                        except Exception:
+                            logger.warning("security_report_progress_failed uid=%s", uid)
+                    allowed = await protection.console.allowed(context.bot, uid, "details")
+                    if not allowed:
+                        raise PermissionError("report_scope_revoked")
+                    await stage("📊 OK | جاري إعداد التقرير… 30%\nجمع السجلات والقرائن")
+                    state = await protection.records.report_state(context.bot, allowed, incidents_only=True)
+                    central = await protection.console.central_scope(context.bot, uid)
+                    from group_protection import incident_pending
+                    state = {**state, "incidents": {iid: item for iid, item in state.get("incidents", {}).items()
+                             if item.get("chat_id") in allowed and (item.get("chat_id") in central or not incident_pending(item))}}
+                    await stage("📊 OK | جاري إعداد التقرير… 55%\nتقسيمه إلى ملفات آمنة — 30 صفحة لكل ملف")
+                    async with _SECURITY_REPORT_RENDER_LIMIT:
+                        paths = await asyncio.to_thread(
+                            _security_report_pdf_series, protection, state, allowed, start, end, mode, issuer, role, supervisor)
+                    if not allowed <= await protection.console.allowed(context.bot, uid, "details"):
+                        import os
+                        for path in paths:
+                            try: os.unlink(path)
+                            except OSError: pass
+                        raise PermissionError("report_scope_revoked")
+                    import os
+                    total_parts = len(paths)
+                    try:
+                        for part_no, path in enumerate(paths, 1):
+                            pct = 70 + int(25 * part_no / max(total_parts, 1))
+                            await stage(f"📊 OK | جاري إرسال التقرير… {pct}%\nالجزء {part_no} من {total_parts}")
+                            filename = f"OK_security_{mode}_{start:%Y%m%d}_{end:%Y%m%d}_report_{part_no}.pdf"
+                            with open(path, "rb") as stream:
+                                await context.bot.send_document(
+                                    chat_id=uid, document=stream, filename=filename,
+                                    caption=(f"🛡️ OK | تقرير أمني سري — رقم {part_no} من {total_parts}\n"
+                                             f"📅 {start} — {end}\nالمصدر: {issuer} | {role}\nسري وليس للنشر."))
+                            try: os.unlink(path)
+                            except OSError: pass
+                    finally:
+                        for path in paths:
+                            try: os.unlink(path)
+                            except OSError: pass
+                    del paths, state
+                    try:
+                        import gc
+                        gc.collect()
+                    except Exception:
+                        pass
+                    await stage(f"✅ OK | اكتمل إعداد وإرسال التقرير ({total_parts} ملف) — 100%")
                 except Exception:
-                    pass
-                await _panel_replace(target, "✅ OK | اكتمل إعداد التقرير وإرساله بنجاح.",
-                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📊 تقرير آخر", callback_data="protect:rp:home")], [InlineKeyboardButton("✅ حسناً", callback_data="protect:close_ui")]]))
+                    logger.exception("security_report_background_failed uid=%s", uid)
+                    if progress:
+                        try:
+                            await progress.edit_text("⚠️ OK | تعذر إعداد التقرير. تم تسجيل الخطأ.")
+                        except Exception:
+                            pass
+                finally:
+                    _SECURITY_REPORT_JOBS.discard(uid)
+            _background_task(build_report(), service=True)
             return
-        elif action not in ("home", "noop") and route != "protect:live:report":
+        elif action not in ("home", "noop") and route not in ("protect:live:report", "protect:export"):
             return
         if action == "noop":
             return
@@ -10117,7 +10218,7 @@ async def _security_report_calendar_callback(update, context):
             await query.message.reply_text("⚠️ OK | تعذر فتح لوحة التقارير الآن.")
             return
         await _panel_replace(workspace, _security_report_text(draft, calendar=calendar),
-                             reply_markup=_security_report_markup(draft, calendar=calendar), parse_mode="HTML")
+                             reply_markup=_security_report_markup(draft, calendar=calendar, supervisor=supervisor), parse_mode="HTML")
     except Exception as exc:
         logger.exception("security_report_calendar_failed type=%s", type(exc).__name__)
         try:
@@ -10132,7 +10233,7 @@ async def _security_report_calendar_callback(update, context):
         raise ApplicationHandlerStop
 
 
-_SECURITY_REPORT_LOCKS = {}
+_SECURITY_REPORT_JOBS = set()
 _SECURITY_REPORT_RENDER_LIMIT = asyncio.Semaphore(1)  # Bound parallel PDF generation under Render memory quota.
 
 def register_handlers():
@@ -10156,7 +10257,7 @@ def register_handlers():
     application.add_handler(CommandHandler("reports", reports.menu))
     application.add_handler(CallbackQueryHandler(
         _security_report_calendar_callback,
-        pattern=r"^(?:protect:live:report|protect:rp:)", block=True), group=-1)
+        pattern=r"^(?:protect:live:report|protect:export(?:$|:)|protect:rp:)", block=True), group=-1)
     application.add_handler(CommandHandler("x", protection.spam_command))
     application.add_handler(CommandHandler("spam", protection.spam_command))
     application.add_handler(
@@ -10562,6 +10663,16 @@ async def _log_resource_usage(context=None):
             except Exception:
                 pass
             collected = gc.collect()
+            # On Linux/glibc, return free allocator arenas to the OS when possible.
+            # This touches only released process memory; durable protection state is untouched.
+            try:
+                import ctypes
+                libc = ctypes.CDLL("libc.so.6")
+                trim = getattr(libc, "malloc_trim", None)
+                if trim is not None:
+                    trim(0)
+            except Exception:
+                pass
             after = process.memory_info().rss / (1024 * 1024)
             logger.warning("memory_high_water before=%.1fMB after_gc=%.1fMB collected=%s incidents=%s tickets=%s panels=%s",
                            before, after, collected,

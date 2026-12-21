@@ -513,7 +513,8 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
         violation = item.get("decision") != "safe" and item.get("corrected_decision") != "safe"
         complete = fully_processed(item) and not incident_pending(item)
         lifetime["detected"] += int(violation)
-        lifetime["paired"] += int(complete)
+        from protection_console import case_facts
+        lifetime["paired"] += case_facts(item)[1]
 
         completions, action_times, notices, reviewers = [], defaultdict(list), [], set()
         review_signal = review_dated = False
@@ -842,6 +843,13 @@ def daily_protection_pdf(data):
         page.draw_line(pymupdf.Point(28,height-36),pymupdf.Point(567,height-36),color=rgb("C2D5E1"))
         label(page,(28,height-31,567,height-7),f"سري · {issuer_name} | {issuer_role} · {archive_ref} · صفحة {len(doc)}",9,"597488")
         return page
+    if data.get("period_cover"):
+        page = new("ملخص التقرير الأمني للفترة المحددة")
+        for i, line in enumerate(data["period_cover"][:20]):
+            label(page, (28, 150+i*30, 567, 180+i*30), line, 11, ink)
+        raw = doc.tobytes(garbage=4, deflate=True)
+        doc.close()
+        return checked_pdf(raw)
     m=data["totals"]
     daily = data.get("report_scope") == "day"
     supervisor_mode = bool(data.get("supervisor_mode")) and not daily
@@ -852,7 +860,7 @@ def daily_protection_pdf(data):
         sections = [
             ("أ — إجمالي المنظومة منذ بدء التشغيل", 145, 174,
              [("المخالفات المرصودة", historical["detected"], "light"),
-              ("المخالفات المكتملة المعالجة", historical["paired"], "green"),
+              ("المخالفات المعالجة أو المغلقة إدارياً", historical["paired"], "green"),
               ("المجموعات تحت الحماية الفعلية", historical["network_groups"], "light")]),
             ("ب — حصيلة اليوم السابق بتوقيت السعودية", 334, 365,
              [("المخالفات المرصودة خلال اليوم", m["detected"], "light"),
