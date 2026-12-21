@@ -269,17 +269,23 @@ def _configured_owner_ids():
 # Global authority is intentionally fixed to the two owner accounts approved
 # for this deployment; environment additions never grant a third identity.
 BOT_OWNER_IDS = frozenset({1543083749, 7300565709})
-# The security/protection dashboard is owner-only. Keep BOT_OWNER_IDS intact for
-# other administrative/publishing duties; do not silently promote the system
-# manager or delegates into the confidential security dashboard.
-SECURITY_PANEL_OWNER_IDS = frozenset({1543083749})
+# The two system principals have identical authority; only the displayed role
+# differs (owner vs system manager).  Security delegates may also enter the
+# security dashboard when they have an active protection_access grant; their
+# actual groups/capabilities are still enforced by ProtectionConsole.allowed().
+SECURITY_PANEL_OWNER_IDS = BOT_OWNER_IDS
 
 
 def _is_security_panel_owner(user_id):
     try:
-        return int(user_id) in SECURITY_PANEL_OWNER_IDS
+        uid = int(user_id)
     except (TypeError, ValueError):
         return False
+    if uid in SECURITY_PANEL_OWNER_IDS:
+        return True
+    grants = global_settings.get("protection_access", {})
+    grant = grants.get(str(uid), {}) if isinstance(grants, dict) else {}
+    return isinstance(grant, dict) and grant.get("active") is True
 _SAVE_DEBOUNCE = float(
     os.getenv("SAVE_DEBOUNCE_SEC", "1.0")
 )  # يمكنك ضبطها مثلاً إلى 0.3
