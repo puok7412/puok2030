@@ -6570,24 +6570,35 @@ class GroupProtection:
         return bool(source.get("proof") == item.get("proof")
                     and (item.get("source") or {}).get("generation") == self.generation)
 
-    async def all_review_cases(self, bot, uid, scope=0, bucket="p"):
-        """Return every pending case represented by the review counter."""
-        candidates = []
+    async def review_case_rows(self, bot, uid, scope=0, bucket="p"):
+        """Single source of truth for the review counter, page and bulk action.
+
+        Anything shown as pending to this actor is returned here.  This prevents
+        the panel from saying e.g. 49 while the bulk button sees only 1.
+        """
         decide_scope = await self.pending_scope(bot, uid, "decide") if bucket == "p" else set()
-        execute_scope = await self.pending_scope(bot, uid, "execute")
+        execute_scope = await self.pending_scope(bot, uid, "execute") if bucket in ("p", "r") else set()
+        allowed = decide_scope | execute_scope if bucket == "p" else execute_scope
+        rows = []
         for row in self.records.summaries():
-            if (scope and row[1] != scope) or row[1] not in (decide_scope | execute_scope):
+            if (scope and row[1] != scope) or row[1] not in allowed:
                 continue
             item = await self.records.incident(bot, row[0], activate=False)
             if not item or not incident_pending(item) or item.get("corrected_decision") == "safe":
                 continue
-            saved = item.get("decision") == "violation"
+            saved = bool(item.get("decision") or item.get("corrected_decision"))
             if saved and row[1] not in execute_scope:
                 continue
             if not saved and (bucket != "p" or row[1] not in decide_scope):
                 continue
-            candidates.append((item["id"], item.get("proof"), saved))
-        return candidates
+            rows.append((row, item, saved))
+        rows.sort(key=lambda entry: (entry[0][2], entry[0][0]), reverse=True)
+        return rows
+
+    async def all_review_cases(self, bot, uid, scope=0, bucket="p"):
+        """Return exactly the same pending cases represented by the review page."""
+        rows = await self.review_case_rows(bot, uid, scope, bucket)
+        return [(item["id"], item.get("proof"), saved) for _row, item, saved in rows]
 
     async def executable_review_cases(self, bot, uid, scope=0):
         # Preserve the existing API while using the same exact eligibility.
@@ -6764,18 +6775,13 @@ class GroupProtection:
         if not allowed:
             await query.answer("لم تتأكد صلاحية الاعتماد أو التنفيذ المطلوبة لهذه الحالات", show_alert=True)
             return
-        summaries = [row for row in self.records.summaries() if row[1] in allowed and (not scope or row[1] == scope) and (bool(row[6] or (row[4] and not row[5])) if bucket in ("p", "r") else not bool(row[6]))]
-        summaries.sort(key=lambda row: (row[2], row[0]), reverse=True)
         if bucket in ("p", "r"):
-            filtered = []
-            for row in summaries:
-                item = await self.records.incident(bot, row[0], activate=False)
-                if item:
-                    saved = bool(item.get("decision") or item.get("corrected_decision"))
-                    if (saved and row[1] in execute_scope) or (not saved and bucket == "p" and row[1] in decide_scope):
-                        filtered.append(row)
-            summaries = filtered
-        records = summaries
+            review_entries = await self.review_case_rows(bot, uid, scope, bucket)
+            records = [row for row, _item, _saved in review_entries]
+        else:
+            records = [row for row in self.records.summaries()
+                       if row[1] in allowed and (not scope or row[1] == scope) and not bool(row[6])]
+            records.sort(key=lambda row: (row[2], row[0]), reverse=True)
         page = min(max(0, page), max(0, (len(records)-1)//8))
         rows = []
         for row in records[page*8:page*8+8]:
@@ -7287,16 +7293,26 @@ class GroupProtection:
             return
         panel = self.console.panels().get(str(uid), {})
         if data[1] == "close_ui":
-            # Close only this menu, never stop protection or remove the canonical pin.
-            if query.message.message_id == panel.get("message_id"):
-                return
+            # Unified Close semantics across protection menus: this is never Back.
+            # Retire the current workspace/canonical panel and recreate exactly one
+            # fresh security panel at the bottom of the private chat.
             try:
-                await query.edit_message_reply_markup(reply_markup=None)
+                if query.message.message_id != panel.get("message_id"):
+                    try:
+                        await query.message.delete()
+                    except Exception:
+                        try:
+                            await query.edit_message_reply_markup(reply_markup=None)
+                        except Exception:
+                            pass
+                async with self.console.lock:
+                    await self.console.remove_panel(context.bot, uid, workspace=True)
+                    self.console.resume_delivery(uid)
+                    ok = await self.console.update_panel(context.bot, uid, explicit=True)
+                if not ok:
+                    await query.message.reply_text("⚠️ OK | تعذر إعادة فتح اللوحة الأمنية الآن. اكتب ox.")
             except Exception:
-                pass
-            active = self.h.get("_ACTIVE_ADMIN_UI", {})
-            if active.get(uid) == (uid, query.message.message_id):
-                active.pop(uid, None)
+                self.h["logger"].exception("security_close_reopen_failed uid=%s", uid)
             return
         if data[1] == "live":
             if len(data) < 3 or not await self.console.allowed(context.bot, uid, "live"):
@@ -7321,7 +7337,7 @@ class GroupProtection:
                         await answer("تعذر فتح الخيارات الآن؛ حاول بعد قليل.")
                         return
                     try:
-                        await workspace.edit_message_text(text="🎨 OK | خيارات اللوحة", reply_markup=self.markup([[ ("⚪ كلاسيكي", "protect:live:layout:classic"), ("🟣 مطور", "protect:live:layout:modern") ]] + [[(label, "protect:live:style:" + key)] for key, label in (("original", "🟠 المظهر الأصلي"), ("night", "🌙 الأمني الليلي"), ("blue", "🔵 الأزرق التقني"), ("emerald", "🟢 الزمردي"))] + [[("❌ إغلاق القائمة", "protect:close_ui")]]))
+                        await workspace.edit_message_text(text="🎨 OK | خيارات اللوحة", reply_markup=self.markup([[ ("⚪ كلاسيكي", "protect:live:layout:classic"), ("🟣 مطور", "protect:live:layout:modern") ]] + [[(label, "protect:live:style:" + key)] for key, label in (("original", "🟠 المظهر الأصلي"), ("night", "🌙 الأمني الليلي"), ("blue", "🔵 الأزرق التقني"), ("emerald", "🟢 الزمردي"))] + [[("❌ إغلاق", "protect:close_ui")]]))
                     except Exception as exc:
                         if "not modified" not in str(exc).lower():
                             raise
@@ -7509,6 +7525,7 @@ class GroupProtection:
                 if any(not job.done() for job in self.casebatch_jobs.values()):
                     return await self.h["_panel_replace"](query, "هناك دفعة قيد التنفيذ، راجع رسالة تقدم المعالجة قبل بدء دفعة أخرى.", reply_markup=self.markup([[ ("رجوع للمراجعة", f"protect:cases:{bucket}:0:{scope}") ]]))
                 candidates = await self.all_review_cases(context.bot, uid, scope, bucket)
+                self.h["logger"].info("security_casebatch_prepare actor=%s bucket=%s scope=%s total=%s", uid, bucket, scope, len(candidates))
                 if not candidates:
                     return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "لا توجد حالات معلقة ضمن هذا النطاق.")
                 self.pending[key] = {"items": candidates, "expires": time.monotonic()+300}

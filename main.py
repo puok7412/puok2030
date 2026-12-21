@@ -6657,7 +6657,7 @@ def _admin_navigation_markup(route, markup, uid):
         rows.append([InlineKeyboardButton("🏠 الرئيسية", callback_data="panel:back")])
     close_route = "protect:close_ui" if route.startswith("protect:") or (route.startswith("report:") and not _is_bot_owner(uid)) else "panel:exit"
     if not any(b.callback_data == close_route for row in rows for b in row):
-        rows.append([InlineKeyboardButton("✅ حسناً" if close_route == "protect:close_ui" else "✖️ إغلاق القائمة", callback_data=close_route)])
+        rows.append([InlineKeyboardButton("❌ إغلاق", callback_data=close_route)])
     return InlineKeyboardMarkup(rows)
 
 
@@ -9553,7 +9553,7 @@ def _support_header(uid=None):
     return '📨 OK | '+{'ar':'مركز الدعم التقني','en':'Technical Support Center','zh':'技术支持中心','ru':'Центр технической поддержки'}.get(_support_lang(uid),'مركز الدعم التقني')
 
 def _support_keyboard(rows):
-    rows = list(rows) + [[("✖️ إغلاق / Close", "close")]]
+    rows = list(rows) + [[("❌ إغلاق", "close")]]
     return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data='oks:'+action) for label, action in row] for row in rows])
 
 def _support_home(uid):
@@ -9617,22 +9617,40 @@ async def _support_callback(update, context):
     uid=update.effective_user.id
     tr=lambda a,b:_support_tr(uid,a,b)
     action=q.data[4:]; parts=action.split(':'); op=parts[0]; key=parts[1] if len(parts)>1 else ''
+    logger.info('support_callback uid=%s op=%s key=%s', uid, op, key[:16])
     if op == 'security' and _is_bot_owner(uid):
         workspace = await protection.console.workspace(q, context.bot, uid)
         if workspace:
             await protection.console.access_page(workspace, context.bot, uid)
         return
     if op == 'close':
+        # Unified Close semantics: end the current support/menu view and place a
+        # fresh security panel at the bottom of the private chat. This is not a
+        # Back action; Back remains one navigation step only.
         context.user_data.pop('ok_support_draft', None)
         context.user_data.pop('ok_support_candidates', None)
         try:
             await q.message.delete()
         except TelegramError:
-            await q.edit_message_reply_markup(reply_markup=None)
+            try:
+                await q.edit_message_reply_markup(reply_markup=None)
+            except TelegramError:
+                pass
+        if await protection.console.allowed(context.bot, uid, 'live'):
+            try:
+                async with protection.console.lock:
+                    await protection.console.remove_panel(context.bot, uid, workspace=True)
+                    protection.console.resume_delivery(uid)
+                    await protection.console.update_panel(context.bot, uid, explicit=True)
+            except Exception:
+                logger.exception('support_close_security_panel_failed uid=%s', uid)
+                try:
+                    await context.bot.send_message(uid, '⚠️ OK | تعذر إعادة فتح اللوحة الأمنية الآن. اكتب ox.')
+                except Exception:
+                    pass
         return
     context.user_data.pop('ok_support_draft',None)
-    back=[(tr('↩ الرئيسية','↩ Home'),'home')]
-    if _is_bot_owner(uid): back.append((tr('إدارة الحماية','Protection access'),'security'))
+    back=[(tr('↩ رجوع','↩ Back'),'home')]
     async def screen(body,rows): await _support_screen(update,context,body,_support_keyboard(rows+[back]))
     if _release_locked(): return await screen(tr('الخدمة متوقفة مؤقتاً','Temporarily unavailable'),[])
     tickets=global_settings.setdefault('ok_support_tickets',{})
@@ -9719,23 +9737,29 @@ async def _support_callback(update, context):
             details = await _appeal_details(context.bot,t)
             if not _support_allowed(uid): return
         rows=[]
-        if t['status']=='open':
+        unresolved = t.get('status') in ('open', 'processing', 'review_required')
+        if unresolved:
             if t.get('incident_id') and await _support_can_decide(context.bot, uid, t, accept=True):
-                rows.append([(tr('قبول الاعتراض وتصحيح الإجراء','Accept and correct'),'accept:'+key)])
+                rows.append([('✅ قبول الاعتراض • سليمة ورفع التقييد','accept:'+key)])
             if await _support_can_decide(context.bot, uid, t):
                 if t.get('incident_id'):
-                    rows.append([(tr('رفض وإغلاق','Reject and close'),'reject:'+key)])
+                    rows.append([('⛔ رفض الاعتراض • مخالفة مؤكدة','reject:'+key)])
+                    rows.append([('✍️ رد مخصص للعضو','replydecision:'+key)])
                 else:
                     rows.append([('✅ تمت المعالجة وإغلاق الطلب','resolve:'+key)])
         if _support_allowed(uid):
-            if t.get('incident_id'):
-                rows.append([('🚨 عرض المخالفة المرتبطة','incident:'+key)])
-                rows.append([(tr('القرائن والسجل','Evidence and history'),'evidence:'+key)])
+            # The ticket body already includes the linked incident, its evidence,
+            # classification and local record. Keep only the member-wide history
+            # as a separate drill-down to avoid three buttons showing the same data.
             rows.append([('📚 سجل مخالفات العضو','history:'+key)])
         if t.get('photo'): rows.append([(tr('المرفقات','Attachments'),'photos:'+key)])
         title=_support_header()+' | طلب رقم '+_ticket_number(t)+'\n📅 '+protection.saudi_time(t['time'])+'\n'+({'open':'🟠 بانتظار القرار','closed':'⚪ مغلق','processing':'قيد التنفيذ','review_required':'يتطلب مراجعة'}.get(t['status'],'غير متاح'))
         if _support_allowed(uid) and t.get('incident_id'):
-            await context.bot.send_message(uid,html.escape(title)+'\n\n'+details,parse_mode='HTML',reply_markup=_support_keyboard(rows+[back]))
+            # A staff member arrived here from the support/appeals list, so Back
+            # returns one step to that list. Close is separately provided by
+            # _support_keyboard and always reopens the security panel.
+            return_row=[('↩ رجوع','staff')]
+            await context.bot.send_message(uid,html.escape(title)+'\n\n'+details,parse_mode='HTML',reply_markup=_support_keyboard(rows+[return_row]))
             return
         return await screen(title+'\n'+t['body'][:500],rows)
     if op=='incident' and _support_allowed(uid):
@@ -9760,11 +9784,13 @@ async def _support_callback(update, context):
         await context.bot.send_message(uid,details,parse_mode='HTML',reply_markup=_support_keyboard([[('↩ رجوع','view:'+key)]]))
         return
     if op in ('accept','reject','resolve'):
-        if not await _support_can_decide(context.bot, uid, t, accept=(op=='accept')) or t['status']!='open': return await screen(tr('غير متاح أو غير مصرح','Unavailable or access denied'),[])
+        if not await _support_can_decide(context.bot, uid, t, accept=(op=='accept')) or t.get('status') not in ('open','processing','review_required'):
+            return await screen(tr('غير متاح أو غير مصرح','Unavailable or access denied'),[])
         if op=='accept':
             if not t.get('incident_id'): return await screen(tr('الإجراء غير متاح','Restriction unavailable'),[])
             state=protection.state() or {}; i=await protection.records.incident(context.bot,t['incident_id']); r=state.get('restrictions',{}).get(f"{t.get('chat_id')}:{t['uid']}")
-            if not await _support_can_decide(context.bot, uid, t, accept=True) or t['status']!='open': return await screen(tr('غير متاح','Unavailable'),[])
+            if not await _support_can_decide(context.bot, uid, t, accept=True) or t.get('status') not in ('open','processing','review_required'):
+                return await screen(tr('غير متاح','Unavailable'),[])
             if not i or not r or r.get('incident_id')!=i['id'] or i.get('user_id')!=t['uid'] or i.get('chat_id')!=t.get('chat_id'):
                 return await screen(tr('الإجراء تغير أو القرائن غير متاحة','Restriction changed or evidence unavailable'),[])
             t['status']='processing'
@@ -9797,6 +9823,11 @@ async def _support_callback(update, context):
                 await context.bot.send_message(t['uid'], _support_resolution(t) + ('\n\n' + evidence if evidence else ''))
         except TelegramError: logger.warning('support_delivery_failed')
         return
+    if op=='replydecision' and _support_allowed(uid):
+        if t.get('status') not in ('open','processing','review_required'):
+            return await screen('الاعتراض مغلق ولا يقبل رداً جديداً',[])
+        context.user_data['ok_support_draft']={'op':'decisionreply','key':key,'until':time.time()+600}
+        return await screen('✍️ أرسل الرد الذي تريد إرساله للعضو. لن يظهر اسم المسؤول في الرسالة.',[])
     if op=='photos':
         for f in ([t.get('photo')]+[r.get('photo') for r in t.get('replies',[])])[-10:]:
             if not (t['uid']==uid or _support_allowed(uid)): return
@@ -9837,6 +9868,27 @@ async def _support_input(update,context):
         tickets[key].update(member_name=update.effective_user.full_name,member_username=update.effective_user.username)
         _ticket_number(tickets[key])
         tickets[key].update({k:d[k] for k in ('incident_id','chat_id','restriction_at','reason') if k in d})
+    elif op=='decisionreply':
+        ticket=tickets.get(key)
+        if not ticket or not _support_allowed(uid) or ticket.get('status') not in ('open','processing','review_required'):
+            context.user_data.pop('ok_support_draft',None)
+            await msg.reply_text('الاعتراض غير متاح أو أُغلق بالفعل')
+            return True
+        if not body:
+            await msg.reply_text('أرسل نص الرد')
+            return True
+        ticket.setdefault('replies',[]).append({'body':body,'time':time.time(),'staff_id':uid})
+        if not save_state(sync=True):
+            await msg.reply_text('تعذر حفظ الرد، حاول مجدداً')
+            return True
+        context.user_data.pop('ok_support_draft',None)
+        try:
+            member_name=ticket.get('member_name') or 'العضو'
+            await context.bot.send_message(ticket['uid'], f"📨 OK | تحديث الاعتراض رقم {_ticket_number(ticket)}\n👤 {member_name}\n\n{body}")
+        except TelegramError:
+            logger.warning('support_custom_reply_delivery_failed')
+        await msg.reply_text('✅ تم حفظ وإرسال الرد للعضو دون إظهار اسم المسؤول.')
+        return True
     elif op=='reply':
         context.user_data.pop('ok_support_draft',None)
         return True

@@ -834,12 +834,30 @@ class ProtectionConsole:
         if not self.h["_is_bot_owner"](uid):
             return
         rows = []
+
+        async def resolved_name(account_id):
+            name = self.p.actor_name(account_id)
+            if name and not name.startswith("حساب "):
+                return name
+            try:
+                account = await asyncio.wait_for(bot.get_chat(account_id), timeout=3)
+                fetched = getattr(account, "full_name", None) or getattr(account, "first_name", None)
+                if fetched:
+                    fetched = str(fetched)[:80]
+                    self.h["global_settings"].setdefault("security_actor_names", {})[str(account_id)] = fetched
+                    self.h["save_state"](sync=True)
+                    return fetched
+            except Exception:
+                pass
+            return name or f"حساب {account_id}"
+
         if not target:
             rows.append([("منح صلاحية أو تعديل نطاقها", "protect:access:input")])
             entries = sorted((int(key), value) for key, value in {**self.grants(), **self.h["_admin_delegates"]()}.items() if str(key).isdigit() and isinstance(value, dict) and value.get("active"))
             page = min(max(0, page), max(0, (len(entries)-1)//8))
             for user, _ in entries[page*8:page*8+8]:
-                rows.append([(f"{self.p.actor_name(user)} · {user}", f"protect:access:user:{user}:0")])
+                display_name = await resolved_name(user)
+                rows.append([(f"{display_name} · {user}", f"protect:access:user:{user}:0")])
             if page: rows.append([("السابق", f"protect:access:list:{page-1}")])
             if (page+1)*8 < len(entries): rows.append([("التالي", f"protect:access:list:{page+1}")])
             rows.append([("رجوع إلى لوحة الحماية", "protect:home"), ("الأذونات", "panel:permissions")])
@@ -873,9 +891,14 @@ class ProtectionConsole:
                     pass
             if getattr(query, "data", "").startswith("protect:access:user:"):
                 memberships = [v for v in await asyncio.gather(*(membership(cid) for cid in groups[:32])) if v]
-            text = f"تفويض {self.p.actor_name(target)}\nاختر صلاحيات كل مجموعة. المشاهدة لا تمنح التنفيذ."
+            display_name = await resolved_name(target)
+            configured = [self.p.group_title(cid) for cid in groups if grant.get("groups", {}).get(str(cid))]
+            text = (f"🛡️ تفويض المشرف\n👤 {display_name}\n🆔 {target}\n"
+                    f"👥 مجموعات بصلاحيات محفوظة: {len(configured)}\nاختر صلاحيات كل مجموعة. المشاهدة لا تمنح التنفيذ.")
+            if configured:
+                text += "\n📌 النطاق المحفوظ: " + "، ".join(configured)[:650]
             if memberships:
-                text += "\nعضوية مؤكدة: " + "، ".join(memberships)[:700]
+                text += "\n✅ عضوية مؤكدة حالياً: " + "، ".join(memberships)[:650]
         await self.h["_panel_replace"](query, text, reply_markup=self.p.markup(rows))
 
     async def access_callback(self, query, bot, uid, data):
