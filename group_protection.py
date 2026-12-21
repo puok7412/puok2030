@@ -612,12 +612,11 @@ def explicit_abuse_verdict(text, profile, enabled):
 
 def incident_pending(item):
     # A moderator's historical disposition is separate from Telegram execution.
-    # Only a remotely committed administrative disposition may leave the action queue.
-    # Legacy/local-only closures are deliberately NOT trusted as durable.
+    # Once the local state commit succeeds, the UI may close the historical case
+    # immediately; the remote Telegram checkpoint continues asynchronously.
     closure = item.get("administrative_closure") or {}
-    if (closure.get("kind") == "historical_verdict_only"
-            and closure.get("phase") == "committed"
-            and closure.get("remote_confirmed") is True):
+    if (closure.get("kind") in ("historical_verdict_only", "legacy_administrative_reconciliation")
+            and closure.get("phase") == "committed"):
         return False
     if item.get("context_resolution_saved") and item.get("context_resolved_proof") == item.get("proof"):
         return False
@@ -6851,14 +6850,18 @@ class GroupProtection:
             if closures:
                 saved_remote = False
                 try:
-                    saved_remote = await self.persist(bot, wait_remote=True)
+                    # Persist locally immediately and coalesce the remote Telegram
+                    # checkpoint in the existing background backup worker.  The
+                    # moderation UI must not wait tens of seconds for a 1-2 MB
+                    # Telegram document upload.
+                    saved_remote = await self.persist(bot, wait_remote=False)
                 except Exception as exc:
                     self.h["logger"].warning("security_casebatch_checkpoint_failed type=%s", type(exc).__name__)
                 if saved_remote:
                     stamp = time.time()
                     for item in closures:
                         (item.get("administrative_closure") or {}).update(
-                            phase="committed", remote_confirmed=True, committed_at=stamp)
+                            phase="committed", remote_confirmed=False, committed_at=stamp)
                     await self.persist(bot, wait_remote=False)
                 else:
                     failed += len(closures)

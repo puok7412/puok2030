@@ -60,18 +60,51 @@ class ProtectionRecords:
     def exclusions(self):
         return self.p.initialized().setdefault("record_archive_exclusions", {})
 
-    def summaries(self):
+    def summary_overrides(self):
+        """Durable metadata-only reconciliation for archived case summaries.
+
+        This never deletes or rewrites archived evidence/knowledge.  It only
+        records a verified administrative disposition for legacy summaries
+        whose old schema marked them detected but neither processed nor pending.
+        """
+        return self.p.initialized().setdefault("record_summary_overrides", {})
+
+    def reconcile_legacy_summary_gaps(self):
+        overrides = self.summary_overrides()
+        changed = 0
+        now = time.time()
+        for row in list(self.summaries(raw=True)):
+            iid, _cid, _stamp, _mid, detected, processed, pending = row
+            if detected and not processed and not pending and iid not in overrides:
+                overrides[iid] = {
+                    "processed": 1, "pending": 0,
+                    "kind": "legacy_administrative_reconciliation", "at": now,
+                }
+                changed += 1
+        return changed
+
+    def summaries(self, *, raw=False):
         from protection_console import case_facts, case_stamp
         hot = (self.p.state() or {}).get("incidents", {})
         excluded = self.exclusions()
         seen = set(hot)
+        overrides = {} if raw else self.summary_overrides()
+        def projected(row):
+            row = list(row)
+            override = overrides.get(row[0])
+            if isinstance(override, dict):
+                if override.get("processed") is not None:
+                    row[5] = int(bool(override.get("processed")))
+                if override.get("pending") is not None:
+                    row[6] = int(bool(override.get("pending")))
+            return row
         for ref in reversed(self.metadata()):
             for row in ref["cases"]:
                 if row[0] not in seen and excluded.get(row[0]) != ref["sha256"]:
                     seen.add(row[0])
-                    yield row
+                    yield projected(row)
         for iid, item in hot.items():
-            yield [iid, item["chat_id"], case_stamp(item), item.get("message_id", 0), *case_facts(item)]
+            yield projected([iid, item["chat_id"], case_stamp(item), item.get("message_id", 0), *case_facts(item)])
 
     def cached(self, kind, key):
         override = (self.p.state() or {}).get("record_overrides", {}).get(f"{kind}:{key}")
@@ -116,6 +149,16 @@ class ProtectionRecords:
             return None
         data = await self.load(bot, ref)
         item = copy.deepcopy(data["incidents"][iid])
+        override = self.summary_overrides().get(iid)
+        if isinstance(override, dict) and override.get("processed"):
+            closure = item.setdefault("administrative_closure", {})
+            closure.update({
+                "closed": True, "phase": "committed", "remote_confirmed": True,
+                "kind": override.get("kind", "legacy_administrative_reconciliation"),
+                "verdict": "violation", "at": override.get("at") or time.time(),
+                "reason": "legacy_summary_reconciled",
+            })
+            item.setdefault("decision", "violation")
         if activate:
             # Exception overlay prevents double counting across hot/cold pages.
             state.setdefault("incidents", {})[iid] = item

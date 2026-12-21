@@ -58,7 +58,7 @@ def fully_processed(item):
 def case_facts(item):
     from group_protection import incident_pending
     return (int(item.get("corrected_decision") != "safe" and item.get("decision") != "safe"),
-            int(fully_processed(item) or ((item.get("administrative_closure") or {}).get("verdict") == "violation" and (item.get("administrative_closure") or {}).get("phase") == "committed" and (item.get("administrative_closure") or {}).get("remote_confirmed") is True)), int(incident_pending(item)))
+            int(fully_processed(item) or ((item.get("administrative_closure") or {}).get("verdict") == "violation" and (item.get("administrative_closure") or {}).get("phase") == "committed")), int(incident_pending(item)))
 
 
 def case_stamp(item):
@@ -263,15 +263,24 @@ class ProtectionConsole:
         for row in latest.values():
             iid, cid, _, _, detected, processed, pending = row
             target = counts.setdefault(int(cid), [0, 0, 0, 0])
-            legacy_gap = int(bool(detected) and not processed and not pending)
-            # Keep legacy gaps as an internal reconciliation diagnostic only.
-            # They are NOT actionable pending reviews and must never inflate the
-            # dashboard review counter or reappear after a restart.
-            target[3] += legacy_gap
+            # Legacy detected/unprocessed/non-pending summaries are reconciled
+            # durably by ProtectionRecords before presentation.  The dashboard
+            # therefore has one invariant source: detected = processed + pending.
+            target[3] += int(bool(detected) and not processed and not pending)
             pending_bucket = int(bool(detected) and not bool(processed) and bool(pending))
             for i, value in enumerate((detected, processed, pending_bucket)):
                 target[i] += value
         return counts
+
+    def global_metrics(self):
+        counts = self.stats()
+        scope = self.groups()
+        return {
+            "detected": sum(counts.get(cid, [0, 0, 0])[0] for cid in scope),
+            "processed": sum(counts.get(cid, [0, 0, 0])[1] for cid in scope),
+            "pending": sum(counts.get(cid, [0, 0, 0])[2] for cid in scope),
+            "network_groups": self.network_groups(),
+        }
 
     async def projection(self, bot, uid, counts=None):
         scope = await self.allowed(bot, uid, "live")
@@ -660,7 +669,7 @@ class ProtectionConsole:
                 return False
             sent = await self.panel_request(bot, uid, "send_photo", bot.send_photo,
                 chat_id=uid, photo=io.BytesIO(raw), caption=self.caption(data), parse_mode="HTML",
-                reply_markup=keyboard, disable_notification=True)
+                reply_markup=keyboard, disable_notification=False)
             mid = getattr(sent, "message_id", None)
             if not (isinstance(mid, int) and not isinstance(mid, bool) and mid > 0):
                 self.panel_status(uid, "send_response_missing_valid_message_id")
@@ -702,7 +711,7 @@ class ProtectionConsole:
             # Pin only our message, without unpinning or deleting any other one.
             if not record["pin_confirmed"]:
                 confirmed = await self.panel_request(bot, uid, "pin", bot.pin_chat_message,
-                    chat_id=uid, message_id=mid, disable_notification=True)
+                    chat_id=uid, message_id=mid, disable_notification=False)
                 record["pin_confirmed"] = confirmed is True
                 if not record["pin_confirmed"]:
                     record["pin_blocked"] = True

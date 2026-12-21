@@ -5158,7 +5158,7 @@ async def publish_to_chats(
             ):
                 try:
                     await context.bot.pin_chat_message(
-                        chat_id=cid, message_id=mid, disable_notification=True
+                        chat_id=cid, message_id=mid, disable_notification=False
                     )
                 except Exception:
                     pass
@@ -8955,7 +8955,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
             try:
                 pinned = bool(
                     await bot.pin_chat_message(
-                        TG_BACKUP_CHAT_ID, sent["message_id"], disable_notification=True, read_timeout=45, connect_timeout=15, pool_timeout=15
+                        TG_BACKUP_CHAT_ID, sent["message_id"], disable_notification=False, read_timeout=45, connect_timeout=15, pool_timeout=15
                     )
                 )
             except TelegramError:
@@ -10568,6 +10568,31 @@ async def _retry_webhook_soon():
 
 
 # ======= استبدل حدث الإقلاع الحالي بهذا الإصدار المحسّن =======
+_BOT_PROFILE_DESCRIPTION = None
+
+async def _sync_bot_profile_description(bot, *, force=False):
+    """Keep Telegram's bot profile statistics on the same source as the security panel."""
+    global _BOT_PROFILE_DESCRIPTION
+    try:
+        metrics = protection.console.global_metrics()
+        description = (
+            "✨ خدمات النشر والحماية\n"
+            "📣 النشر  •  📦 الاستطلاعات\n"
+            "📊 الإحصائيات  •  🛡️ الحماية\n\n"
+            f"🛡️ مجموعات تحت الحماية: {metrics['network_groups']}\n"
+            f"🔎 مخالفات مرصودة: {metrics['detected']}\n"
+            f"✅ مخالفات تمت معالجتها: {metrics['processed']}\n"
+            f"📋 بانتظار المراجعة: {metrics['pending']}"
+        )
+        if not force and description == _BOT_PROFILE_DESCRIPTION:
+            return True
+        await bot.set_my_description(description=description)
+        _BOT_PROFILE_DESCRIPTION = description
+        return True
+    except Exception as exc:
+        logger.warning("bot_profile_description_sync_failed type=%s", type(exc).__name__)
+        return False
+
 async def _notify_persistent_state_gate(bot, reason):
     """Best-effort private alert; never include backup contents or credentials."""
     safe_reason = reason if reason in ("restore_conflict", "restore_unavailable", "knowledge_invalid", "knowledge_checkpoint_failed") else "state_unverified"
@@ -10646,6 +10671,11 @@ async def _startup():
                 "Diskless startup requires a verified Telegram backup reference"
             )
         globals().pop("_NEED_TG_RESTORE", None)
+        reconciled_legacy = protection.records.reconcile_legacy_summary_gaps()
+        if reconciled_legacy:
+            if not save_state(sync=True):
+                raise RuntimeError("Legacy security summary reconciliation could not be persisted")
+            logger.info("security_legacy_summary_reconciled count=%s", reconciled_legacy)
         try:
             knowledge_migrated = protection.prepare_permanent_knowledge()
             for ref in protection.records.metadata():
@@ -10694,6 +10724,7 @@ async def _startup():
                 application.job_queue.run_repeating(
                     _log_resource_usage, interval=300, first=60,
                     name="resource_usage_summary",
+                    job_kwargs={"misfire_grace_time": 15, "coalesce": True, "max_instances": 1},
                 )
         protection.restore_pending_notices()
         # Reconcile live permissions continuously; startup is not the only
@@ -10702,14 +10733,19 @@ async def _startup():
             async def _protection_rearm_tick(context):
                 try:
                     await protection.restore_configured_protection(context.bot)
+                    await _sync_bot_profile_description(context.bot)
                 except Exception as exc:
                     logger.warning("protection_rearm_tick_failed type=%s", type(exc).__name__)
             application.job_queue.run_repeating(
                 _protection_rearm_tick, interval=30, first=30,
                 name="ok_protection_rearm",
+                job_kwargs={"misfire_grace_time": 15, "coalesce": True, "max_instances": 1},
             )
         _STARTED = True
-        _background_task(protection.restore_configured_protection(application.bot), service=True)
+        async def _initial_protection_restore_and_profile():
+            await protection.restore_configured_protection(application.bot)
+            await _sync_bot_profile_description(application.bot, force=True)
+        _background_task(_initial_protection_restore_and_profile(), service=True)
         if application.job_queue:
             try:
                 daily_reports.install(application)

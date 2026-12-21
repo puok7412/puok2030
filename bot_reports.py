@@ -1049,7 +1049,10 @@ class DailyProtectionReports:
         if not jq.get_jobs_by_name("ok_protection_daily_midnight"):
             jq.run_daily(self.run, time=clock_time(0,0,tzinfo=RIYADH), name="ok_protection_daily_midnight")
         if not jq.get_jobs_by_name("ok_protection_daily_catchup"):
-            jq.run_repeating(self.run, interval=120, first=10, name="ok_protection_daily_catchup")
+            jq.run_repeating(
+                self.run, interval=120, first=10, name="ok_protection_daily_catchup",
+                job_kwargs={"misfire_grace_time": 20, "coalesce": True, "max_instances": 1},
+            )
 
     async def eligible(self, bot, uid):
         if self.h["_is_bot_owner"](uid):
