@@ -6584,7 +6584,14 @@ class GroupProtection:
             if (scope and row[1] != scope) or row[1] not in allowed:
                 continue
             item = await self.records.incident(bot, row[0], activate=False)
-            if not item or not incident_pending(item) or item.get("corrected_decision") == "safe":
+            if not item or item.get("corrected_decision") == "safe":
+                continue
+            closure = item.get("administrative_closure") or {}
+            committed_closed = (closure.get("kind") == "historical_verdict_only"
+                                and closure.get("phase") == "committed"
+                                and closure.get("remote_confirmed") is True)
+            legacy_gap = bool(row[4]) and not bool(row[5]) and not bool(row[6]) and not committed_closed
+            if not incident_pending(item) and not legacy_gap:
                 continue
             saved = bool(item.get("decision") or item.get("corrected_decision"))
             if saved and row[1] not in execute_scope:
@@ -6684,12 +6691,26 @@ class GroupProtection:
             for index, (iid, proof, saved) in enumerate(snapshot, 1):
                 try:
                     item = await self.records.incident(bot, iid)
-                    if not item or not incident_pending(item):
-                        completed += 1
-                    elif not await self.authorized(bot, uid, item["chat_id"], group_only=True,
-                                                   capability="execute" if saved else "decide"):
+                    if not item:
                         failed += 1
                     else:
+                        closure = item.get("administrative_closure") or {}
+                        committed_closed = (closure.get("kind") == "historical_verdict_only"
+                                            and closure.get("phase") == "committed"
+                                            and closure.get("remote_confirmed") is True)
+                        legacy_gap = (not incident_pending(item) and not committed_closed
+                                      and item.get("corrected_decision") != "safe"
+                                      and item.get("decision") != "safe")
+                        if legacy_gap:
+                            admin_close(item, "legacy_unreconciled_record")
+                            continue
+                        if not incident_pending(item):
+                            completed += 1
+                            continue
+                        if not await self.authorized(bot, uid, item["chat_id"], group_only=True,
+                                                     capability="execute" if saved else "decide"):
+                            failed += 1
+                            continue
                         source = self.sources.get(f"{item['chat_id']}:{item['message_id']}") or {}
                         live_source = bool(
                             proof and item.get("proof") == proof
@@ -9032,8 +9053,18 @@ class GroupProtection:
         header = "<b>🛡️ " + html.escape(OK_IDENTITY) + "</b>"
         reporter = '<a href="tg://user?id=' + str(uid) + '">' + html.escape(str(user.full_name)) + '</a>'
         async def receipt(title, details):
+            extra = ""
+            try:
+                current_sample = content(message)
+                current_source = self.resolve_forward(message, current_sample)
+                if current_source:
+                    offender = html.escape(str(current_source.get("sender_name") or current_source.get("user_id") or "غير متاح"))
+                    quote = html.escape((current_sample.get("text") or current_sample.get("analysis_text") or "مرفق بدون نص")[:500])
+                    extra = "\n👤 المخالف: " + offender + "\n💬 اقتباس الرسالة: «" + quote + "»"
+            except Exception:
+                extra = ""
             await message.reply_text(header + "\n" + title + "\n━━━━━━━━━━━━\n" +
-                                     details + "\n👤 المبلّغ: " + reporter +
+                                     details + extra + "\n👤 المبلّغ: " + reporter +
                                      "\n📅 " + self.saudi_time(time.time()),
                                      parse_mode="HTML", disable_web_page_preview=True)
         if self.h["_release_locked"]():

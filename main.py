@@ -9737,16 +9737,14 @@ async def _support_callback(update, context):
             details = await _appeal_details(context.bot,t)
             if not _support_allowed(uid): return
         rows=[]
-        unresolved = t.get('status') in ('open', 'processing', 'review_required')
-        if unresolved:
-            if t.get('incident_id') and await _support_can_decide(context.bot, uid, t, accept=True):
+        unresolved = t.get('status') not in ('closed', 'resolved', 'cancelled')
+        if unresolved and _support_allowed(uid) and uid != t.get('uid'):
+            if t.get('incident_id'):
                 rows.append([('✅ قبول الاعتراض • سليمة ورفع التقييد','accept:'+key)])
-            if await _support_can_decide(context.bot, uid, t):
-                if t.get('incident_id'):
-                    rows.append([('⛔ رفض الاعتراض • مخالفة مؤكدة','reject:'+key)])
-                    rows.append([('✍️ رد مخصص للعضو','replydecision:'+key)])
-                else:
-                    rows.append([('✅ تمت المعالجة وإغلاق الطلب','resolve:'+key)])
+                rows.append([('⛔ رفض الاعتراض • مخالفة مؤكدة','reject:'+key)])
+                rows.append([('✍️ رد مخصص للعضو','replydecision:'+key)])
+            else:
+                rows.append([('✅ تمت المعالجة وإغلاق الطلب','resolve:'+key)])
         if _support_allowed(uid):
             # The ticket body already includes the linked incident, its evidence,
             # classification and local record. Keep only the member-wide history
@@ -9784,12 +9782,12 @@ async def _support_callback(update, context):
         await context.bot.send_message(uid,details,parse_mode='HTML',reply_markup=_support_keyboard([[('↩ رجوع','view:'+key)]]))
         return
     if op in ('accept','reject','resolve'):
-        if not await _support_can_decide(context.bot, uid, t, accept=(op=='accept')) or t.get('status') not in ('open','processing','review_required'):
+        if not await _support_can_decide(context.bot, uid, t, accept=(op=='accept')) or t.get('status') in ('closed','resolved','cancelled'):
             return await screen(tr('غير متاح أو غير مصرح','Unavailable or access denied'),[])
         if op=='accept':
             if not t.get('incident_id'): return await screen(tr('الإجراء غير متاح','Restriction unavailable'),[])
             state=protection.state() or {}; i=await protection.records.incident(context.bot,t['incident_id']); r=state.get('restrictions',{}).get(f"{t.get('chat_id')}:{t['uid']}")
-            if not await _support_can_decide(context.bot, uid, t, accept=True) or t.get('status') not in ('open','processing','review_required'):
+            if not await _support_can_decide(context.bot, uid, t, accept=True) or t.get('status') in ('closed','resolved','cancelled'):
                 return await screen(tr('غير متاح','Unavailable'),[])
             if not i or not r or r.get('incident_id')!=i['id'] or i.get('user_id')!=t['uid'] or i.get('chat_id')!=t.get('chat_id'):
                 return await screen(tr('الإجراء تغير أو القرائن غير متاحة','Restriction changed or evidence unavailable'),[])
@@ -9824,7 +9822,7 @@ async def _support_callback(update, context):
         except TelegramError: logger.warning('support_delivery_failed')
         return
     if op=='replydecision' and _support_allowed(uid):
-        if t.get('status') not in ('open','processing','review_required'):
+        if t.get('status') in ('closed','resolved','cancelled'):
             return await screen('الاعتراض مغلق ولا يقبل رداً جديداً',[])
         context.user_data['ok_support_draft']={'op':'decisionreply','key':key,'until':time.time()+600}
         return await screen('✍️ أرسل الرد الذي تريد إرساله للعضو. لن يظهر اسم المسؤول في الرسالة.',[])
@@ -9870,7 +9868,7 @@ async def _support_input(update,context):
         tickets[key].update({k:d[k] for k in ('incident_id','chat_id','restriction_at','reason') if k in d})
     elif op=='decisionreply':
         ticket=tickets.get(key)
-        if not ticket or not _support_allowed(uid) or ticket.get('status') not in ('open','processing','review_required'):
+        if not ticket or not _support_allowed(uid) or ticket.get('status') in ('closed','resolved','cancelled'):
             context.user_data.pop('ok_support_draft',None)
             await msg.reply_text('الاعتراض غير متاح أو أُغلق بالفعل')
             return True
@@ -10294,7 +10292,7 @@ def register_handlers():
         return
     application.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"(?i)^\s*sc\s*$") & (filters.ChatType.PRIVATE | filters.ChatType.GROUPS), _contact_shortcut), group=-6)
     # ========= أوامر أساسية =========
-    application.add_handler(CallbackQueryHandler(_support_callback, pattern=r"^oks:", block=True), group=0)
+    application.add_handler(CallbackQueryHandler(_support_callback, pattern=r"^oks:", block=False), group=0)
     application.add_handler(CommandHandler("start", start_with_token))
     application.add_handler(CommandHandler("ok", cmd_temp_ok))
     application.add_handler(CommandHandler("register", cmd_register))
@@ -10317,7 +10315,7 @@ def register_handlers():
         group=0,
     )
     application.add_handler(
-        CallbackQueryHandler(protection.callback, pattern=r"^protect:", block=True),
+        CallbackQueryHandler(protection.callback, pattern=r"^protect:", block=False),
         group=0,
     )
     application.add_handler(
