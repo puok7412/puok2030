@@ -661,11 +661,31 @@ class ProtectionConsole:
         if (self.h["_release_locked"]() or not update.effective_user
                 or update.effective_chat.type != "private"):
             return
-        async with self.lock:
-            uid = update.effective_user.id
-            self.resume_delivery(uid)
-            try:
+        uid = update.effective_user.id
+
+        async def _open_latest():
+            async with self.lock:
+                self.resume_delivery(uid)
                 record = self.panels().get(str(uid), {})
+
+                # A fresh explicit OX request is a navigation action. Telegram edits
+                # keep an old panel in its original chat position, which looks like
+                # a silent command. Retire the previous panel and recreate exactly
+                # one active panel at the bottom of the private chat.
+                if (getattr(update.effective_message, "text", "") or "").strip().casefold() == "ox":
+                    if record.get("message_id"):
+                        await self.remove_panel(context.bot, uid, workspace=True)
+                        record = self.panels().setdefault(str(uid), {})
+                    record.pop("send_uncertain", None)
+                    # Do not bypass Telegram rate limits or hard delivery blocks, but
+                    # allow a user-initiated retry after transient transport/render
+                    # failures restored from an older runtime.
+                    err = record.get("last_delivery_error", {}) or {}
+                    if (not record.get("delivery_blocked")
+                            and record.get("rate_limit_until", 0) <= time.time()
+                            and err.get("reason") in ("transport_or_unknown", "preparation_failed")):
+                        record.pop("retry_at", None)
+
                 if not record.get("delivery_blocked") and record.get("retry_at", 0) <= time.time():
                     message = update.effective_message
                     candidate = getattr(message, "reply_to_message", None)
@@ -674,9 +694,37 @@ class ProtectionConsole:
                     if candidate is not None:
                         await self.recover_panel(context.bot, uid, candidate)
                 return await self.update_panel(context.bot, uid, explicit=True)
-            except Exception as exc:
-                self.h["logger"].warning("security_panel_open uid=%s type=%s", uid, type(exc).__name__)
-                return False
+
+        try:
+            result = await asyncio.wait_for(_open_latest(), timeout=35)
+            if not result:
+                self.h["logger"].warning("security_panel_open uid=%s result=not_opened", uid)
+                try:
+                    await update.effective_message.reply_text(
+                        "⚠️ <b>OK | تعذر فتح اللوحة الأمنية</b>\n\n"
+                        "لم يكتمل إرسال اللوحة. أعد كتابة <b>ox</b> بعد لحظات.",
+                        parse_mode="HTML")
+                except Exception:
+                    pass
+            return result
+        except asyncio.TimeoutError:
+            self.h["logger"].warning("security_panel_open uid=%s type=TimeoutError", uid)
+            try:
+                await update.effective_message.reply_text(
+                    "⚠️ <b>OK | تأخر فتح اللوحة الأمنية</b>\n\n"
+                    "تم إلغاء المحاولة المتأخرة حتى لا تتجمد الأوامر. أعد كتابة <b>ox</b>.",
+                    parse_mode="HTML")
+            except Exception:
+                pass
+            return False
+        except Exception as exc:
+            self.h["logger"].warning("security_panel_open uid=%s type=%s", uid, type(exc).__name__)
+            try:
+                await update.effective_message.reply_text(
+                    "⚠️ <b>OK | تعذر فتح اللوحة الأمنية</b>", parse_mode="HTML")
+            except Exception:
+                pass
+            return False
 
     async def denied(self, update):
         user = update.effective_user
