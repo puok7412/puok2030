@@ -1220,6 +1220,7 @@ class GroupProtection:
         self.cross_sweep_locks = OrderedDict()
         self.cross_action_claims = OrderedDict()
         self.decision_locks = {}
+        self.enforcement_locks = OrderedDict()
         self.review_dirty = set()
         self.review_worker = None
         self.measurements = adaptive.Measurements()
@@ -5804,7 +5805,18 @@ class GroupProtection:
         if not origin or origin.get("generation") != self.generation:
             incident["status"] = "stale_source_no_action"
             return
-        async with self.lock:
+        # Serialize only the same chat+target pair.  Telegram I/O for one
+        # violation must never freeze enforcement in unrelated groups.
+        target_key = f"{cid}:{uid or mid}"
+        target_lock = self.enforcement_locks.setdefault(target_key, asyncio.Lock())
+        self.enforcement_locks.move_to_end(target_key)
+        if len(self.enforcement_locks) > 2048:
+            for old_key, old_lock in list(self.enforcement_locks.items()):
+                if old_key != target_key and not old_lock.locked():
+                    self.enforcement_locks.pop(old_key, None)
+                    if len(self.enforcement_locks) <= 1536:
+                        break
+        async with target_lock:
             if not self.execution_enabled(incident, generation):
                 incident["status"] = ("context_evidence_changed" if incident.get("context_evidence")
                                       and not self.context_sources_valid(cid, uid, incident["context_evidence"], generation,
@@ -7472,7 +7484,7 @@ class GroupProtection:
                             await query.edit_message_reply_markup(reply_markup=None)
                         except Exception:
                             pass
-                async with self.console.lock:
+                async with self.console.user_lock(uid):
                     await self.console.remove_panel(context.bot, uid, workspace=True)
                     self.console.resume_delivery(uid)
                     ok = await self.console.update_panel(context.bot, uid, explicit=True)
@@ -7488,7 +7500,7 @@ class GroupProtection:
             await answer()
             if data[2] == "close":
                 if str(query.message.message_id) == str(panel.get("message_id")):
-                    async with self.console.lock:
+                    async with self.console.user_lock(uid):
                         await self.console.remove_panel(context.bot, uid, workspace=True)
                     self.h.get("_ACTIVE_ADMIN_UI", {}).pop(uid, None)
             elif data[2] == "hide":
@@ -7548,7 +7560,7 @@ class GroupProtection:
                 await self.console.open(update, context)
             elif data[2] == "open":
                 feedback = await query.message.reply_text("🔄 OK | جاري تحديث لوحة الحماية…")
-                async with self.console.lock:
+                async with self.console.user_lock(uid):
                     await self.console.remove_panel(context.bot, uid, workspace=True)
                     ok = await self.console.update_panel(context.bot, uid, explicit=True)
                 try:
@@ -7616,7 +7628,7 @@ class GroupProtection:
         action = data[1]
         central = await self.central(context.bot, uid)
         if not self.h["_is_bot_owner"](uid):
-            review_actions = {"home", "cases", "case", "ca", "casebatch", "casebatch_apply", "histbatch", "histbatch_apply", "export", "open", "ack", "decision", "resume"}
+            review_actions = {"home", "cases", "case", "ca", "casebatch", "casebatch_apply", "histbatch", "histbatch_apply", "export", "open", "ack", "decision", "resume", "forwardreport"}
             # p=review, r=intervention, h=processed history.  h is part of
             # the security panel and must be available to authorized security
             # staff just like the visible button that emits protect:cases:h.
@@ -7641,6 +7653,66 @@ class GroupProtection:
                 else:
                     self.console.dirty = True
                 await self.dashboard_callback(query, context, uid, ["protect", "settingshub"])
+            return
+        if action == "forwardreport":
+            # Source-less moderator reports are review tickets, not incidents.
+            # Only system owners/managers receive these alerts and may close or
+            # classify them.  A violation decision teaches the content but never
+            # fabricates deletion/restriction of an unavailable Telegram source.
+            if not self.h["_is_bot_owner"](uid) or len(data) != 4:
+                return
+            rid, op = data[2], data[3]
+            if op not in ("violation", "safe", "close"):
+                return
+            state = self.initialized()
+            report = state.setdefault("forward_reports", {}).get(rid)
+            if not report:
+                await query.message.reply_text("⚠️ OK | هذا البلاغ لم يعد موجوداً في سجل المراجعة.")
+                return
+            if report.get("status") not in (None, "open"):
+                await query.message.reply_text("ℹ️ OK | سبق حسم هذا البلاغ بواسطة " + html.escape(str(report.get("actor_name") or "الإدارة")) + ".", parse_mode="HTML")
+                return
+            sample = report.get("sample") or {}
+            if op == "close":
+                report.update(status="closed", actor_id=uid, actor_name=self.actor_name(uid), decided_at=time.time())
+                result_text = "❌ تم إغلاق البلاغ دون اعتماد مخالفة."
+            else:
+                eligible = sorted({int(k) for k,v in self.h.get("known_chats", {}).items()
+                                   if v.get("type") in ("group", "supergroup") and self.mode(int(k)) != "OFF"})
+                learned = False
+                if eligible and sample:
+                    reference_cid = eligible[0]
+                    reference = {
+                        "id": "forward-report:" + rid,
+                        "chat_id": reference_cid, "proof": sample.get("source_fingerprint") or rid,
+                        "sample": sample, "decided_at": time.time(),
+                        "model": None,
+                    }
+                    if op == "violation":
+                        reference["model"] = self.learn_exact(sample, reference_cid, uid, trusted=True)
+                    learned = bool(self.learn_context(reference, "violation" if op == "violation" else "safe", uid))
+                report.update(status=op, actor_id=uid, actor_name=self.actor_name(uid), decided_at=time.time(), learned=learned)
+                result_text = ("✅ تم اعتماد البلاغ كمخالفة وحفظ القرار في المعرفة."
+                               if op == "violation" else "🟢 تم اعتماد المحتوى سليماً وإغلاق البلاغ.")
+            saved = await self.persist(context.bot, wait_remote=False)
+            if not saved:
+                report["status"] = "open"
+                await query.message.reply_text("⚠️ OK | تعذر حفظ القرار؛ بقي البلاغ مفتوحاً.")
+                return
+            reporter_id = int(report.get("reporter_id") or 0)
+            if reporter_id:
+                try:
+                    await context.bot.send_message(reporter_id, "🛡️ OK | تم حسم بلاغك\n" + result_text)
+                except Exception:
+                    pass
+            try:
+                open_reporter = self.h["InlineKeyboardMarkup"]([[
+                    self.h["InlineKeyboardButton"]("👤 فتح حساب المشرف والرد عليه", url=f"tg://user?id={reporter_id}")
+                ]]) if reporter_id else None
+                await query.edit_message_reply_markup(reply_markup=open_reporter)
+            except Exception:
+                pass
+            await query.message.reply_text(result_text + "\n👤 صاحب القرار: " + html.escape(self.actor_name(uid)), parse_mode="HTML")
             return
         if action == "access":
             await self.console.access_callback(query, context.bot, uid, data)
@@ -9252,9 +9324,13 @@ class GroupProtection:
         if not source:
             if not decision_scope:
                 await receipt("📨 تم استلام البلاغ", "🔎 لم يوفّر Telegram رابطاً موثقاً إلى الرسالة الأصلية؛ لم تُنفذ عقوبة، وأُحيل الدليل للإدارة.")
-                # Supervisors can forward an otherwise-unlinkable message.
-                # Give administrators the evidence, never manufacture a source
-                # or create a punishable target from an unverified forward.
+                # A source-less supervisor report must still be actionable from
+                # the alert itself.  Persist a small review ticket so the
+                # authorized administrator can classify it without hunting for
+                # another menu.  The ticket never invents a Telegram target: a
+                # violation decision teaches the content only; it does not claim
+                # that deletion/restriction happened when the original source is
+                # unavailable.
                 report_key = (uid, sample["source_fingerprint"])
                 seen = self.member_report_ingress_seen
                 if report_key not in seen or time.monotonic() - seen[report_key] > 3600:
@@ -9262,15 +9338,37 @@ class GroupProtection:
                     seen.move_to_end(report_key)
                     while len(seen) > MEMBER_REPORT_SEEN_LIMIT:
                         seen.popitem(last=False)
+                    state = self.initialized()
+                    rid = hashlib.sha256((str(uid) + ":" + sample["source_fingerprint"]).encode()).hexdigest()[:12]
+                    reports = state.setdefault("forward_reports", {})
+                    reports[rid] = {
+                        "id": rid, "reporter_id": int(uid),
+                        "reporter_name": str(user.full_name)[:120],
+                        "sample": copy.deepcopy(sample),
+                        "created_at": time.time(), "status": "open",
+                    }
+                    if len(reports) > 500:
+                        oldest = sorted(reports.items(), key=lambda row: float(row[1].get("created_at", 0)))[:100]
+                        for old_id, _ in oldest:
+                            reports.pop(old_id, None)
+                    await self.persist(context.bot, wait_remote=False)
                     for admin_id in self.h.get("BOT_OWNER_IDS", ()):
                         try:
+                            keyboard = self.h["InlineKeyboardMarkup"]([
+                                [self.h["InlineKeyboardButton"]("✅ اعتماد مخالفة", callback_data=f"protect:forwardreport:{rid}:violation"),
+                                 self.h["InlineKeyboardButton"]("🟢 محتوى سليم", callback_data=f"protect:forwardreport:{rid}:safe")],
+                                [self.h["InlineKeyboardButton"]("👤 فتح حساب المشرف والرد عليه", url=f"tg://user?id={uid}")],
+                                [self.h["InlineKeyboardButton"]("❌ إغلاق البلاغ", callback_data=f"protect:forwardreport:{rid}:close")],
+                            ])
                             await asyncio.wait_for(context.bot.send_message(
                                 chat_id=admin_id, parse_mode="HTML",
                                 text=header + "\n🔎 <b>بلاغ مشرف يحتاج مراجعة</b>\n" +
                                      "👤 المشرف: " + reporter + "\n" +
                                      "📎 الدليل: " + html.escape((sample.get("text") or "مرفق بدون نص")[:500]) +
-                                     "\n📍 المصدر الأصلي غير موثق؛ لا تنفيذ تلقائياً.\n📅 " + self.saudi_time(time.time()),
-                            ), timeout=3.0)
+                                     "\n📍 المصدر الأصلي غير موثق؛ لا تنفيذ تلقائياً.\n" +
+                                     "اختر القرار من الأزرار أدناه.\n📅 " + self.saudi_time(time.time()),
+                                reply_markup=keyboard,
+                            ), timeout=5.0)
                         except Exception as exc:
                             self.trace("forward_admin_notice", 0, actor=uid, result="failed", error=api_failure(exc))
                 return True

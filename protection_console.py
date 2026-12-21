@@ -161,7 +161,8 @@ class ProtectionConsole:
     def __init__(self, protection):
         self.p, self.h = protection, protection.h
         self.dirty = True
-        self.lock = asyncio.Lock()
+        self.lock = asyncio.Lock()  # compatibility only; user UIs use per-user locks
+        self.user_locks = {}
         self.inputs = {}
         self.explicit_views = OrderedDict()
         self.confirmations = OrderedDict()
@@ -173,6 +174,20 @@ class ProtectionConsole:
         self.role_cache = {}  # Brief cache of group-admin status for public-only display.
         self.panel_checks = OrderedDict()  # Bounded, process-local health checks.
         self.panel_diagnostics = OrderedDict()
+
+    def user_lock(self, uid):
+        """Serialize one administrator UI without blocking other administrators."""
+        key = int(uid)
+        lock = self.user_locks.get(key)
+        if lock is None:
+            lock = self.user_locks[key] = asyncio.Lock()
+        if len(self.user_locks) > 256:
+            for old_uid, old_lock in list(self.user_locks.items()):
+                if old_uid != key and not old_lock.locked():
+                    self.user_locks.pop(old_uid, None)
+                    if len(self.user_locks) <= 192:
+                        break
+        return lock
 
     def public_enabled(self):
         return (self.p.state() or {}).get("public_achievements", True) is True
@@ -730,7 +745,7 @@ class ProtectionConsole:
             self.h["global_settings"].setdefault("security_actor_names", {})[str(uid)] = str(update.effective_user.full_name)[:80]
 
         async def _open_latest():
-            async with self.lock:
+            async with self.user_lock(uid):
                 self.resume_delivery(uid)
                 record = self.panels().get(str(uid), {})
 

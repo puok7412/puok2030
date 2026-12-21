@@ -9483,6 +9483,9 @@ def _support_known_accounts():
     return accounts
 
 def _support_allowed(uid):
+    # System principals and explicitly delegated support staff can manage support.
+    # Security-panel delegates remain separate unless they are explicitly added
+    # to support staff, preserving the existing privilege boundary.
     return _is_bot_owner(uid) or str(uid) in global_settings.get("ok_support_staff", [])
 
 async def _support_can_decide(bot, uid, ticket, *, accept=False):
@@ -9691,7 +9694,7 @@ async def _support_callback(update, context):
                 pass
         if await protection.console.allowed(context.bot, uid, 'live'):
             try:
-                async with protection.console.lock:
+                async with protection.console.user_lock(uid):
                     await protection.console.remove_panel(context.bot, uid, workspace=True)
                     protection.console.resume_delivery(uid)
                     await protection.console.update_panel(context.bot, uid, explicit=True)
@@ -9790,13 +9793,19 @@ async def _support_callback(update, context):
             details = await _appeal_details(context.bot,t)
             if not _support_allowed(uid): return
         rows=[]
+        staff_view = _support_allowed(uid) and uid != t.get('uid')
         unresolved = t.get('status') not in ('closed', 'resolved', 'cancelled')
-        if unresolved and _support_allowed(uid):
-            if t.get('incident_id'):
-                rows.append([('✅ قبول الاعتراض • سليمة ورفع التقييد','accept:'+key)])
-                rows.append([('⛔ رفض الاعتراض • مخالفة مؤكدة','reject:'+key)])
-            rows.append([('✍️ رد مخصص للعضو','replydecision:'+key)])
-            rows.append([('✅ إنهاء الطلب وإغلاقه','resolve:'+key)])
+        # Appeal actions must be visible from the appeal itself, not hidden behind
+        # the member-history drill-down.  A reply remains available even after a
+        # ticket was closed so staff can answer a member without reopening or
+        # changing the recorded decision.
+        if staff_view:
+            if unresolved and t.get('incident_id'):
+                rows.append([('✅ قبول الاعتراض • محتوى سليم ورفع التقييد','accept:'+key)])
+                rows.append([('⛔ رفض الاعتراض • المخالفة مؤكدة','reject:'+key)])
+            rows.append([('✍️ رد مخصص على الاعتراض','replydecision:'+key)])
+            if unresolved:
+                rows.append([('✅ إنهاء الطلب وإغلاقه','resolve:'+key)])
         if _support_allowed(uid):
             # The ticket body already includes the linked incident, its evidence,
             # classification and local record. Keep only the member-wide history
@@ -9873,9 +9882,7 @@ async def _support_callback(update, context):
                 await context.bot.send_message(t['uid'], _support_resolution(t) + ('\n\n' + evidence if evidence else ''))
         except TelegramError: logger.warning('support_delivery_failed')
         return
-    if op=='replydecision' and _support_allowed(uid):
-        if t.get('status') in ('closed','resolved','cancelled'):
-            return await screen('الاعتراض مغلق ولا يقبل رداً جديداً',[])
+    if op=='replydecision' and _support_allowed(uid) and uid != t.get('uid'):
         context.user_data['ok_support_draft']={'op':'decisionreply','key':key,'until':time.time()+600}
         return await screen('✍️ أرسل الرد الذي تريد إرساله للعضو. لن يظهر اسم المسؤول في الرسالة.',[])
     if op=='photos':
@@ -9920,9 +9927,9 @@ async def _support_input(update,context):
         tickets[key].update({k:d[k] for k in ('incident_id','chat_id','restriction_at','reason') if k in d})
     elif op=='decisionreply':
         ticket=tickets.get(key)
-        if not ticket or not _support_allowed(uid) or ticket.get('status') in ('closed','resolved','cancelled'):
+        if not ticket or not _support_allowed(uid) or uid == ticket.get('uid'):
             context.user_data.pop('ok_support_draft',None)
-            await msg.reply_text('الاعتراض غير متاح أو أُغلق بالفعل')
+            await msg.reply_text('الاعتراض غير متاح أو غير مصرح لك بالرد عليه')
             return True
         if not body:
             await msg.reply_text('أرسل نص الرد')
@@ -10593,9 +10600,10 @@ async def _sync_bot_profile_description(bot, *, force=False):
     try:
         metrics = protection.console.global_metrics()
         description = (
-            "🛡️ مركز إدارة النشر وحماية المحتوى\n"
-            f"المجموعات: {metrics['network_groups']}  •  المرصودة: {metrics['detected']}\n"
-            f"المعالجة: {metrics['processed']}  •  المراجعة: {metrics['pending']}"
+            "🛡️ مركز إدارة النشر وحماية المحتوى\n\n"
+            f"المجموعات المحمية: {metrics['network_groups']}\n"
+            f"المرصودة: {metrics['detected']}  •  المعالجة: {metrics['processed']}\n"
+            f"بانتظار المراجعة: {metrics['pending']}"
         )
         if not force and description == _BOT_PROFILE_DESCRIPTION:
             return True
