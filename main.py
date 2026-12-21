@@ -269,6 +269,17 @@ def _configured_owner_ids():
 # Global authority is intentionally fixed to the two owner accounts approved
 # for this deployment; environment additions never grant a third identity.
 BOT_OWNER_IDS = frozenset({1543083749, 7300565709})
+# The security/protection dashboard is owner-only. Keep BOT_OWNER_IDS intact for
+# other administrative/publishing duties; do not silently promote the system
+# manager or delegates into the confidential security dashboard.
+SECURITY_PANEL_OWNER_IDS = frozenset({1543083749})
+
+
+def _is_security_panel_owner(user_id):
+    try:
+        return int(user_id) in SECURITY_PANEL_OWNER_IDS
+    except (TypeError, ValueError):
+        return False
 _SAVE_DEBOUNCE = float(
     os.getenv("SAVE_DEBOUNCE_SEC", "1.0")
 )  # يمكنك ضبطها مثلاً إلى 0.3
@@ -6662,29 +6673,65 @@ def _admin_navigation_markup(route, markup, uid):
 
 
 async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None):
-    """Send navigation to the end of the private chat."""
+    """Render one stable operational workspace for security/admin menus.
+
+    A click on the pinned/photo dashboard must never be rejected merely because
+    a text workspace is already active.  Reuse that workspace atomically with
+    final text + keyboard; otherwise create the final message directly (no
+    placeholder that makes buttons appear on a second click).
+    """
     uid = getattr(getattr(query, "from_user", None), "id", None)
     current = (query.message.chat_id, query.message.message_id)
     active = _ACTIVE_ADMIN_UI.get(uid) if uid is not None else None
-    if active and active != current:
-        if uid is None or protection.console.panels().get(str(uid), {}).get("message_id") != current[1]:
-            try:
-                await query.edit_message_reply_markup(reply_markup=None)
-            except Exception:
-                pass
-        return False
+    panel_mid = protection.console.panels().get(str(uid), {}).get("message_id") if uid is not None else None
 
-    # Consistent text-only brand header. The actual OK artwork remains in the
-    # Telegram bot avatar/security image; never send an extra image per menu.
     plain_brand = "🛡️ OK | مركز إدارة النشر وحماية المحتوى"
     if text.startswith(OK_IDENTITY):
         text = plain_brand + text[len(OK_IDENTITY):]
     elif not text.startswith(plain_brand) and not re.match(r"^(?:<b>)?[🛡️🚨]+\s*OK\s*\|", text):
         text = plain_brand + "\n━━━━━━━━━━━━\n" + text
     reply_markup = _admin_navigation_markup(getattr(query, "data", ""), reply_markup, uid)
-    # Single Active UI: menus normally replace the current operational
-    # message in-place.  This prevents Telegram chat flooding and makes every
-    # button clearly belong to the text directly above it.
+
+    # Canonical security-card clicks are always authoritative. If a workspace
+    # already exists, update it directly rather than rejecting the first click.
+    if uid is not None and panel_mid is not None and str(current[1]) == str(panel_mid):
+        if active and active != current and active[0] == uid:
+            try:
+                bot = query.get_bot()
+                await bot.edit_message_text(chat_id=active[0], message_id=active[1], text=text,
+                                            reply_markup=reply_markup, parse_mode=parse_mode)
+                _ACTIVE_ADMIN_UI[uid] = active
+                protection.console.panels().setdefault(str(uid), {})["workspace_id"] = active[1]
+                return True
+            except Exception as exc:
+                if "not modified" in str(exc).lower():
+                    try:
+                        await query.get_bot().edit_message_reply_markup(chat_id=active[0], message_id=active[1],
+                                                                       reply_markup=reply_markup)
+                    except Exception:
+                        pass
+                    return True
+                # Stale/deleted workspace: forget it and create a fresh final one.
+                _ACTIVE_ADMIN_UI.pop(uid, None)
+                protection.console.panels().setdefault(str(uid), {}).pop("workspace_id", None)
+        try:
+            sent = await query.message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+        except Exception as exc:
+            logger.warning("admin_panel_send_failed error=%s", type(exc).__name__)
+            return False
+        _ACTIVE_ADMIN_UI[uid] = (sent.chat_id, sent.message_id)
+        protection.console.panels().setdefault(str(uid), {})["workspace_id"] = sent.message_id
+        return True
+
+    # A callback from an older text workspace may update the current active
+    # workspace only when it is itself active. Old interfaces are retired.
+    if active and active != current:
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return False
+
     try:
         await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
         if uid is not None:
@@ -6692,6 +6739,10 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
         return True
     except Exception as exc:
         if "not modified" in str(exc).lower():
+            try:
+                await query.edit_message_reply_markup(reply_markup=reply_markup)
+            except Exception:
+                pass
             if uid is not None:
                 _ACTIVE_ADMIN_UI[uid] = current
             return True
@@ -6702,11 +6753,7 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
         return False
     if uid is not None:
         _ACTIVE_ADMIN_UI[uid] = (sent.chat_id, sent.message_id)
-    if uid is None or protection.console.panels().get(str(uid), {}).get("message_id") != current[1]:
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        protection.console.panels().setdefault(str(uid), {})["workspace_id"] = sent.message_id
     return True
 
 

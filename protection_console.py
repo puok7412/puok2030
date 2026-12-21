@@ -181,10 +181,9 @@ class ProtectionConsole:
         return (self.p.state() or {}).get("manager_achievements", True) is True
 
     def always_visible(self, uid):
-        # The two bot owners and explicitly active delegated assistants retain the panel.
-        return (self.h["_is_bot_owner"](uid) or
-                isinstance(self.h["_admin_delegates"]().get(str(uid)), dict) and
-                self.h["_admin_delegates"]()[str(uid)].get("active") is True)
+        # Security dashboard is confidential and owner-only. Other admin roles
+        # keep their non-security permissions elsewhere.
+        return bool(self.h.get("_is_security_panel_owner", self.h["_is_bot_owner"])(uid))
 
     async def is_group_manager(self, bot, uid):
         now = time.monotonic()
@@ -265,13 +264,9 @@ class ProtectionConsole:
             iid, cid, _, _, detected, processed, pending = row
             target = counts.setdefault(int(cid), [0, 0, 0, 0])
             legacy_gap = int(bool(detected) and not processed and not pending)
-            # IMPORTANT: archived legacy rows with detected=1/processed=0 but
-            # pending=0 are NOT review cases.  Older builds promoted these rows
-            # into the dashboard pending counter via legacy_gap, which created
-            # the persistent phantom count (e.g. 45) even though cases_page()
-            # correctly returned no such cases.  Keep the gap only as an
-            # internal diagnostic; the visible pending counter now has exactly
-            # the same semantic source as the review list: row.pending.
+            # Keep legacy gaps as an internal reconciliation diagnostic only.
+            # They are NOT actionable pending reviews and must never inflate the
+            # dashboard review counter or reappear after a restart.
             target[3] += legacy_gap
             pending_bucket = int(bool(detected) and not bool(processed) and bool(pending))
             for i, value in enumerate((detected, processed, pending_bucket)):
@@ -816,6 +811,8 @@ class ProtectionConsole:
         is_start = bool(parts and parts[0].split("@")[0] == "/start")
         if not is_start or uid == self.h.get("TG_BACKUP_CHAT_ID"):
             return
+        if not self.h.get("_is_security_panel_owner", self.h["_is_bot_owner"])(uid):
+            return await self.denied(update)
         if not await self.allowed(context.bot, uid, "live"):
             return await self.denied(update)
         return await self.open(update, context)
@@ -828,6 +825,9 @@ class ProtectionConsole:
             return False
         uid = update.effective_user.id
         self.h["logger"].info("security_shortcut_received uid=%s", uid)
+        if not self.h.get("_is_security_panel_owner", self.h["_is_bot_owner"])(uid):
+            await self.denied(update)
+            return True
         if not await self.allowed(context.bot, uid, "live"):
             await self.denied(update)
             return True

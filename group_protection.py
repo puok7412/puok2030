@@ -7368,6 +7368,12 @@ class GroupProtection:
         if query.message.chat_id != uid or (self.h["_release_locked"]() and data[1] != "close_ui"):
             await answer("غير متاح هنا", show_alert=True)
             return
+        # The confidential security dashboard is owner-only. BOT_OWNER_IDS also
+        # contains the system manager for other duties, so do not use
+        # _is_bot_owner() as the security-panel authority test.
+        if not self.h.get("_is_security_panel_owner", self.h["_is_bot_owner"])(uid):
+            await answer("اللوحة الأمنية ومعالجة المخالفات والسجل مخصصة لمالك النظام فقط.")
+            return
         panel = self.console.panels().get(str(uid), {})
         if data[1] == "close_ui":
             # Unified Close semantics across protection menus: this is never Back.
@@ -7505,17 +7511,13 @@ class GroupProtection:
             active
             and not review_action
             and active != (query.message.chat_id, query.message.message_id)
+            and str(query.message.message_id) != str(panel.get("message_id"))
         ):
-            if str(query.message.message_id) != str(panel.get("message_id")):
-                try:
-                    await query.edit_message_reply_markup(reply_markup=None)
-                except Exception:
-                    pass
-            await answer("تم إغلاق الواجهة القديمة وفتح أحدث لوحة.")
             try:
-                await self.console.update_panel(context.bot, uid, explicit=True)
+                await query.edit_message_reply_markup(reply_markup=None)
             except Exception:
                 pass
+            await answer("هذه واجهة قديمة؛ استخدم أحدث مساحة عمل.")
             return
         await answer()
         try:
