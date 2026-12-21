@@ -258,20 +258,9 @@ class ProtectionConsole:
         if not scope:
             scope = await self.allowed(bot, uid, "details")
         if not scope:
-            if not self.always_visible(uid) and not self.h.get("_support_allowed", lambda _: False)(uid):
-                admin_visible, public_visible = self.managers_enabled(), self.public_enabled()
-                # Avoid a Telegram membership lookup if both audiences have the same visibility.
-                if admin_visible == public_visible:
-                    if not admin_visible:
-                        return None
-                else:
-                    manager = await self.is_group_manager(bot, uid)
-                    if not (admin_visible if manager else public_visible):
-                        return None
-            counts = self.stats() if counts is None else counts
-            return {"detected": sum(row[0] for row in counts.values()),
-                    "processed": sum(row[1] for row in counts.values()), "public": True,
-                    "network_groups": self.network_groups()}
+            # The security dashboard is confidential. Never expose aggregate
+            # counters to unapproved users, group admins, or support-only staff.
+            return None
         counts = self.stats() if counts is None else counts
         detected = sum(counts.get(cid, [0, 0, 0])[0] for cid in scope)
         processed = sum(counts.get(cid, [0, 0, 0])[1] for cid in scope)
@@ -689,6 +678,24 @@ class ProtectionConsole:
                 self.h["logger"].warning("security_panel_open uid=%s type=%s", uid, type(exc).__name__)
                 return False
 
+    async def denied(self, update):
+        user = update.effective_user
+        name = html.escape((getattr(user, "full_name", None) or "مستخدم")[:60])
+        uid = getattr(user, "id", 0) or 0
+        text = (
+            "⛔️ <b>OK | مركز إدارة النشر وحماية المحتوى</b>\n\n"
+            "🏴‍☠️ <b>منطقة أمنية مقيدة</b>\n"
+            f"👤 المستخدم: <a href=\"tg://user?id={uid}\">{name}</a>\n"
+            "🔐 لا يوجد تصريح نشط لهذا الحساب لدخول اللوحة الأمنية.\n"
+            "🛡️ بيانات الرصد والإحصاءات محجوبة عن الحسابات غير المصرح لها.\n"
+            "📨 للاستفسار استخدم <b>sc</b> في الخاص."
+        )
+        try:
+            await update.effective_message.reply_text(text, parse_mode="HTML")
+        except Exception:
+            pass
+        return False
+
     async def public_message(self, update, context):
         if (self.h["_release_locked"]()
                 or not update.effective_user or update.effective_chat.type != "private"):
@@ -699,6 +706,8 @@ class ProtectionConsole:
         is_start = bool(parts and parts[0].split("@")[0] == "/start")
         if not is_start or uid == self.h.get("TG_BACKUP_CHAT_ID"):
             return
+        if not await self.allowed(context.bot, uid, "live"):
+            return await self.denied(update)
         return await self.open(update, context)
 
     async def ox(self, update, context):
@@ -709,162 +718,11 @@ class ProtectionConsole:
             return False
         uid = update.effective_user.id
         self.h["logger"].info("security_shortcut_received uid=%s", uid)
-        if self.h["_release_locked"]():
-            await update.effective_message.reply_text("🛡️ OK | مركز الرصد والحماية\nالخدمة متوقفة مؤقتاً أثناء التحديث.")
-            from telegram.ext import ApplicationHandlerStop
-            raise ApplicationHandlerStop
-        if not self.h["_is_bot_owner"](uid) and not any([await self.allowed(context.bot, uid, cap) for cap in CAPABILITIES]):
-            await update.effective_message.reply_text("🛡️ OK | مركز الحماية متاح بتصريح إداري فقط.")
-            from telegram.ext import ApplicationHandlerStop
-            raise ApplicationHandlerStop
-        # Editing a pinned message cannot bring it to the bottom of the chat.
-        # Send an explicit, current view without changing the canonical pin.
-        try:
-            async with self.lock:
-                data = await self.projection(context.bot, uid)
-                if not data or data.get("public") or uid == self.h.get("TG_BACKUP_CHAT_ID"):
-                    await update.effective_message.reply_text("🛡️ OK | لا تملك صلاحية عرض لوحة الحماية.")
-                else:
-                    _, raw = await self.image(data)
-                    if self.h["_release_locked"]() or await self.projection(context.bot, uid) != data:
-                        await update.effective_message.reply_text("🛡️ OK | تغيرت حالة اللوحة؛ أعد الطلب.")
-                    else:
-                        keyboard = await self.buttons(context.bot, uid, data)
-                        sent = await context.bot.send_photo(chat_id=uid, photo=io.BytesIO(raw),
-                            caption=self.caption(data), parse_mode="HTML", reply_markup=keyboard, disable_notification=True)
-                        record = self.panels().setdefault(str(uid), {})
-                        previous = record.get("message_id")
-                        record.update(message_id=sent.message_id, requested=True, disabled=False,
-                                      audience="public" if data.get("public") else "central" if "pending" in data else "private")
-                        record.pop("fingerprint", None)
-                        if await self.save_panel(context.bot, uid):
-                            await self.ensure_pin(context.bot, uid, sent.message_id)
-                            await self.save_panel(context.bot, uid)
-                            if record.get("pin_confirmed") and previous and previous != sent.message_id:
-                                try:
-                                    await context.bot.delete_message(chat_id=uid, message_id=previous)
-                                except Exception:
-                                    pass
-
-        except Exception as exc:
-            self.h["logger"].warning("security_shortcut_failed uid=%s type=%s", uid, type(exc).__name__)
-            await update.effective_message.reply_text("🛡️ OK | تعذر عرض اللوحة حالياً؛ أعد الطلب لاحقاً.")
-        from telegram.ext import ApplicationHandlerStop
-        raise ApplicationHandlerStop
-
-    async def workspace(self, query, bot, uid):
-        """One reusable text workspace; photo/PDF messages cannot become text."""
-        from types import SimpleNamespace
-        panel = self.panels().setdefault(str(uid), {"disabled": True})
-        if panel.get("delivery_blocked") or panel.get("rate_limit_until", 0) > time.time():
-            return None
-        old_mid = panel.get("workspace_id")
-        mid = None
-        async def create():
-            nonlocal mid
-            if panel.get("workspace_uncertain"):
-                return None
-            panel["workspace_uncertain"] = True
-            if not await self.p.persist(bot, wait_remote=False):
-                panel.pop("workspace_uncertain", None)
-                return None
-            sent = await self.panel_request(bot, uid, "workspace_send", bot.send_message,
-                chat_id=uid, text="مساحة إدارة الحماية", disable_notification=True)
-            mid = panel["workspace_id"] = sent.message_id
-            panel.pop("workspace_uncertain", None)
-            await self.p.persist(bot, wait_remote=False)
-            return mid
-        mid = old_mid
-        if not mid and not await create():
-            return None
-        if old_mid and old_mid != mid:
-            try:
-                await bot.edit_message_reply_markup(chat_id=uid, message_id=old_mid, reply_markup=None)
-            except Exception:
-                pass
-        async def edit(**kwargs):
-            try:
-                return await self.panel_request(bot, uid, "workspace_edit", bot.edit_message_text,
-                    chat_id=uid, message_id=mid, **kwargs)
-            except Exception as exc:
-                if not self.missing_message(exc):
-                    raise
-                panel.pop("workspace_id", None)
-                await self.p.persist(bot, wait_remote=False)
-                if not await create():
-                    raise
-                proxy.message.message_id = mid
-                self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (uid, mid)
-                return await self.panel_request(bot, uid, "workspace_edit", bot.edit_message_text,
-                    chat_id=uid, message_id=mid, **kwargs)
-        async def reply(text, **kwargs):
-            return await bot.send_message(chat_id=uid, text=text, **kwargs)
-        self.h.setdefault("_ACTIVE_ADMIN_UI", {})[uid] = (uid, mid)
-        proxy = SimpleNamespace(from_user=query.from_user, data=getattr(query, "data", ""),
-            message=SimpleNamespace(chat_id=uid, message_id=mid, reply_text=reply),
-            edit_message_reply_markup=lambda **kw: bot.edit_message_reply_markup(chat_id=uid, message_id=mid, **kw),
-            edit_message_text=edit, answer=query.answer)
-        return proxy
-
-    def install(self, app):
-        if app.job_queue and not app.job_queue.get_jobs_by_name("ok_security_console"):
-            app.job_queue.run_repeating(self.tick, interval=30, first=15, name="ok_security_console", job_kwargs={"misfire_grace_time": 15, "coalesce": True})
-
-    async def tick(self, context):
-        if self.lock.locked() or self.h["_release_locked"]():
-            return
-        async with self.lock:
-            if time.monotonic() - self.description_at >= 300:
-                self.description_at = time.monotonic()
-                counts = self.stats()
-                # Brief text for Telegram's pre-START description; no backup writes.
-                footer = "✦ © 2026 جميع الحقوق محفوظة لـ أبَوًّ ثَاَمَرَ  اَلَطَيَبَ ✦"
-                header = (
-                    "🛡️ OK | مركز إدارة النشر وحماية المحتوى\n"
-                    "📢 النشر  •  🗳️ الاستطلاعات\n"
-                    "📊 الإحصائيات  •  🛡️ الحماية\n"
-                )
-                if self.public_enabled():
-                    description = (
-                        header
-                        + f"\n🛡️ مجموعات تحت الحماية: {self.network_groups():,}\n"
-                        + f"🔎 مخالفات مرصودة: {sum(v[0] for v in counts.values()):,}\n"
-                        + f"✅ مخالفات تمت معالجتها: {sum(v[1] for v in counts.values()):,}\n"
-                        + "\n" + footer
-                    )
-                else:
-                    description = header + "\n" + footer
-                if description != self.description_value:
-                    try:
-                        await context.bot.set_my_description(description=description)
-                        self.description_value = description
-                    except Exception as exc:
-                        self.h["logger"].warning("security_description type=%s", type(exc).__name__)
-            # Visit a bounded cohort even without new events: deleted messages
-            # otherwise remain invisible forever. Per-panel checks are throttled.
-            if self.dirty:
-                await self.p.records.archive(context.bot)
-            self.dirty = False
-            counts = self.stats()
-            cohorts = {name: [] for name in ("owners", "central", "private", "public")}
-            for value, panel in sorted(self.panels().items()):
-                if panel.get("disabled") or panel.get("delivery_blocked") or panel.get("retry_at", 0) > time.time(): continue
-                name = "owners" if self.h["_is_bot_owner"](int(value)) else panel.get("audience", "private")
-                cohorts.get(name, cohorts["private"]).append((value, panel))
-            # The same worker serves all audiences. Public adoption cannot
-            # starve the owner's counters or create an unbounded API burst.
-            for name, panels in cohorts.items():
-                start = self.update_cursors.get(name, 0)
-                if start>=len(panels): start=0
-                for value, panel in panels[start:start+2]:
-                    try:
-                        await self.update_panel(context.bot, int(value), counts=counts)
-                    except Exception as exc:
-                        self.h["logger"].warning("security_panel_update type=%s", type(exc).__name__)
-                    await asyncio.sleep(.25)
-                self.update_cursors[name] = start+2 if start+2<len(panels) else 0
-                # Pagination through existing panels is not a new incident.
-                # Do not re-archive protection records every worker cycle.
+        if not await self.allowed(context.bot, uid, "live"):
+            await self.denied(update)
+            return True
+        await self.open(update, context)
+        return True
 
     async def access_page(self, query, bot, uid, target=0, page=0):
         if not self.h["_is_bot_owner"](uid):
@@ -1022,26 +880,26 @@ class ProtectionConsole:
                 pass
             live_scope = await self.allowed(bot, target, "live")
             support = self.h.get("_support_allowed", lambda _: False)(target)
-            lines = []
-            for cap, label in CAPABILITIES.items():
-                scope = await self.allowed(bot, target, cap)
-                if scope:
-                    lines.append(f"✓ {label} ({len(scope)} مجموعة)")
-            if support:
-                lines.append("✓ إدارة طلبات الدعم التقني والاعتراض")
-            enabled = bool(lines)
+            cap_enabled = False
+            for cap in CAPABILITIES:
+                if await self.allowed(bot, target, cap):
+                    cap_enabled = True
+                    break
+            enabled = bool(live_scope or support or cap_enabled)
             rows = []
             if live_scope:
                 rows.append([("🛡️ فتح اللوحة الأمنية", "protect:live:invite")])
             if support:
                 rows.append([("📨 مركز الدعم التقني", "oks:staff")])
-            title = "تم التعيين" if enabled else "إنهاء التكليف"
+            title = "🎖️ اعتماد تعيين إداري" if enabled else "🤝 إنهاء التكليف الإداري"
             if enabled and old_grant.get("active"):
-                title = "تحديث الصلاحيات"
+                title = "🎖️ تحديث التكليف الإداري"
+            if enabled:
+                closing = "● التصريح نشط\nنقدّر انضمامك وحرصك على أمن المجموعات وحماية محتواها."
+            else:
+                closing = "نقدّر ما قدمته خلال فترة التكليف، وتم إنهاء الصلاحيات الإدارية بكل تقدير واحترام. نتمنى لك التوفيق دائماً."
             body = (f"🛡️ <b>OK | مركز إدارة النشر وحماية المحتوى</b>\n━━━━━━━━━━━━\n<b>{title}</b>\n"
-                    + self.p.account_link(target, name, role=True) + "\n"
-                    + "بقرار من: " + self.p.account_link(uid, role=True) + "\n\n"
-                    + ("● التصريح نشط\n" + html.escape("\n".join(lines)) if enabled else "تم إنهاء التكليف والصلاحيات المرتبطة به. نشكر لك جهودك."))
+                    + self.p.account_link(target, name, role=True) + "\n\n" + closing)
             delivered = False
             try:
                 await bot.send_message(chat_id=target, text=body, parse_mode="HTML", reply_markup=self.p.markup(rows) if rows else None)
@@ -1148,26 +1006,52 @@ class ProtectionConsole:
             self.inputs.pop(uid, None)
         return True
 
-    async def export(self, query, bot, uid, *, scope=None):
-        from bot_reports import daily_protection_data, daily_protection_pdf
+    async def export(self, query, bot, uid, *, scope=None, progress_message=None):
+        from bot_reports import daily_protection_data, daily_protection_pdf, _pdf_role
         from group_protection import incident_pending
         allowed = await self.allowed(bot, uid, "details")
         allowed = allowed if scope is None else allowed & set(scope)
         if not allowed:
-            await query.message.reply_text("🛡️ OK | لا توجد صلاحية تقرير ضمن نطاقك الحالي.")
+            if progress_message:
+                await progress_message.edit_text("🛡️ OK | لا توجد صلاحية تقرير ضمن نطاقك الحالي.")
             return
-        state = await self.p.records.report_state(bot, allowed)
+        if progress_message:
+            try: await progress_message.edit_text("📊 OK | جاري إعداد التقرير… 25%\nجمع السجلات والقرائن")
+            except Exception: pass
+        state = await self.p.records.report_state(bot, allowed, incidents_only=True)
         central = await self.central_scope(bot, uid)
+        # Supervisors receive evidence/case scope only; owners receive the full
+        # statistical archive. Pending cases outside the supervisor's central
+        # scope are never leaked into the report.
         state = {**state, "incidents": {iid: item for iid, item in state.get("incidents", {}).items()
                  if item["chat_id"] in allowed and (item["chat_id"] in central or not incident_pending(item))}}
+        if progress_message:
+            try: await progress_message.edit_text("📊 OK | جاري إعداد التقرير… 55%\nتنسيق الأدلة والهوية")
+            except Exception: pass
         data = daily_protection_data(self.p, None, state=state, scope=allowed)
+        data["issuer_name"] = self.p.actor_name(uid)
+        data["issuer_role"] = _pdf_role(uid)
+        data["supervisor_mode"] = not self.h["_is_bot_owner"](uid)
         raw = await asyncio.to_thread(daily_protection_pdf, data)
         if not allowed <= await self.allowed(bot, uid, "details"):
             return
+        if progress_message:
+            try: await progress_message.edit_text("📊 OK | جاري إعداد التقرير… 85%\nإرسال الملف الأمني")
+            except Exception: pass
         stream = io.BytesIO(raw)
         stream.name = "OK_security_report.pdf"
         await bot.send_document(chat_id=uid, document=stream, filename=stream.name,
-                                caption="🛡️ OK | التقرير الأمني الإحصائي\nسري — غير مخصص للنشر\nخاص بالنطاق المصرح")
+                                caption="🛡️ OK | التقرير الأمني\n🔒 سري — للاستخدام الإداري فقط\nخاص بالنطاق المصرح")
+        stream.close()
+        del raw
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+        if progress_message:
+            try: await progress_message.edit_text("✅ OK | تم إصدار التقرير وإرساله بنجاح.")
+            except Exception: pass
 
     def eligible_retry(self, item):
         return not self.exclusion_reasons(item, "resume")

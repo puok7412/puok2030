@@ -822,6 +822,8 @@ def daily_protection_pdf(data):
              f'<div dir="rtl" style="text-align:{align};font-family:sans-serif;font-size:{size}px;color:#{color};line-height:1.3">{text}</div>', scale_low=0.7)
         if spare < 0:
             raise ValueError("daily PDF content overflow")
+    issuer_name = str(data.get("issuer_name") or "غير متاح")[:70]
+    issuer_role = str(data.get("issuer_role") or "إدارة النظام")[:40]
     def new(title, height=842):
         nonlocal logo_xref
         page=doc.new_page(width=595,height=height)
@@ -834,13 +836,15 @@ def daily_protection_pdf(data):
                 while pix.width>260 or pix.height>260: pix.shrink(1)
                 logo_xref=page.insert_image(pymupdf.Rect(27,16,91,80),pixmap=pix)
         label(page,(104,19,567,51),OK_IDENTITY,20,"FFFFFF",True)
-        label(page,(104,53,567,83),f"التقرير الأمني الإحصائي  ·  {date}  ·  توقيت السعودية",12,"C9E5F4")
+        label(page,(104,47,567,67),f"التقرير الأمني الإحصائي  ·  {date}  ·  توقيت السعودية",11,"C9E5F4")
+        label(page,(104,68,567,90),f"سري | المسؤول: {issuer_name} | {issuer_role}",10,"FFFFFF",True)
         label(page,(28,112,567,144),title,18,blue,True)
         page.draw_line(pymupdf.Point(28,height-36),pymupdf.Point(567,height-36),color=rgb("C2D5E1"))
-        label(page,(28,height-31,567,height-7),f"سجل إداري · {archive_ref} · سري · صفحة {len(doc)}",10,"597488")
+        label(page,(28,height-31,567,height-7),f"سري · {issuer_name} | {issuer_role} · {archive_ref} · صفحة {len(doc)}",9,"597488")
         return page
     m=data["totals"]
     daily = data.get("report_scope") == "day"
+    supervisor_mode = bool(data.get("supervisor_mode")) and not daily
     if daily:
         page = new("ملخص الأداء الأمني اليومي")
         historical = data["lifetime"]
@@ -878,6 +882,12 @@ def daily_protection_pdf(data):
                  "الإجمالي من السجل المتاح حتى إعداد التقرير وضمن النطاق المصرح؛ المراجعات من إحالة مؤرخة أو قرار بشري موثق. "
                  "نتائج التفاصيل تعكس أحدث سجل؛ المحتوى السليم مستبعد من أعداد المخالفات.")
         label(page,(28,574,567,664),lines,12,"465F72")
+    elif supervisor_mode:
+        # Executive supervisors receive evidence/case pages only. No network-wide
+        # statistical summary, staff tables or nightly-management material.
+        if not data.get("details"):
+            page=new("تقرير المخالفات والقرائن")
+            label(page,(28,170,567,225),"لا توجد مخالفات تفصيلية ضمن النطاق المصرح في السجل الحالي.",13,blue,True)
     else:
         cards=[("إجمالي المخالفات المرصودة",m["detected"],"light"),("أُحيلت بإشعار مؤكد",m["notified"],"light"),
            ("راجعها المشرفون",m["reviewed"],"light"),("رسائل حُذفت فعلاً",m["deleted"],"green"),
@@ -896,8 +906,8 @@ def daily_protection_pdf(data):
         lines=("الفترة: "+data.get("period", "يوم كامل بتوقيت السعودية")+". الحذف والقيد من نتائج مؤكدة فقط؛ الحسابات المقيدة سابقاً لا تُحسب كقيود جديدة. "
            "الإحالة تعني قبول إرسال الإشعار من تيليجرام، لا قراءة المشرف له. الأرقام من السجل المتاح، ولا تشمل رسائل لم يستقبلها البوت. توقيت بعض الإشعارات القديمة تقديري من السجل.")
         label(page,(28,534,567,654),lines,12,"465F72")
-    rect(page,(28,675,567,755),"EAF4F9")
-    label(page,(40,686,554,743),"للتعامل مع الحالات المعلقة، استخدم زر المراجعات أسفل ملف التقرير المرسل في تيليجرام.",13,blue,True)
+        rect(page,(28,675,567,755),"EAF4F9")
+        label(page,(40,686,554,743),"للتعامل مع الحالات المعلقة، استخدم زر المراجعات أسفل ملف التقرير المرسل في تيليجرام.",13,blue,True)
     def table(title,headers,widths,body,per_page):
         for offset in range(0,max(1,len(body)),per_page):
             page=new(title)
@@ -920,10 +930,10 @@ def daily_protection_pdf(data):
                     x=left
                 y+=height
     group_rows=[(name[:70],c["detected"],c["notified"],c["reviewed"],c["deleted"],c["new_restrictions"],c["pending"]) for cid,name,c in data["groups"]]
-    if group_rows or not daily:
+    if not supervisor_mode and (group_rows or not daily):
         table("إحصائيات المجموعات",["المجموعة","رصد","إحالة","مراجعة","حذف","قيد جديد","معلق"],[173,61,61,61,61,61,61],group_rows,14 if daily else 10)
     staff_rows=[((name + " | " + _pdf_role(uid))[:70],group[:70],uid,count, f"حذف {deleted}\nقيد {restricted}\nتعثر {failed}") for group,uid,name,count,deleted,restricted,failed in data.get("staff_execution", [])]
-    if staff_rows or not daily:
+    if not supervisor_mode and (staff_rows or not daily):
         table("أعمال المشرفين",["المشرف","المجموعة","الحساب","حالات راجعها","نتائج التنفيذ"],[124,160,90,75,90],staff_rows,14 if daily else 10)
     if daily and data.get("data_notes"):
         table("بيانات غير مكتملة — دون تقدير",["النقص في السجل"],[539],[(note,) for note in data["data_notes"]],10)
@@ -1063,26 +1073,28 @@ class DailyProtectionReports:
         if date < cfg["first_day"]:
             return
         owners = {int(uid) for uid in self.h["BOT_OWNER_IDS"]}
-        delegates = {int(uid) for uid, grant in self.h["_admin_delegates"]().items()
-                     if str(uid).isdigit() and isinstance(grant,dict) and grant.get("active") is True}
         delivery=cfg["deliveries"].setdefault(date,{})
-        candidates=[uid for uid in sorted(owners|delegates)
+        # The comprehensive nightly report is restricted to the two system owners
+        # registered in code. Executive supervisors use scoped evidence reports.
+        candidates=[uid for uid in sorted(owners)
                     if self.recipient_enabled(uid,cfg) and str(uid) not in delivery and await self.eligible(bot,uid)]
         if not candidates:
             cfg["next_day"] = (day+timedelta(days=1)).isoformat()
             await self.protection.persist(bot, wait_remote=False)
             return
         recipients=candidates
-        state = await self.protection.records.report_state(bot)
+        state = await self.protection.records.report_state(bot, incidents_only=True)
         reports = {}
         for uid in recipients:
             # Verify the active permission again immediately before transmission.
             if self.h["_release_locked"]() or not self.recipient_enabled(uid,cfg) or not await self.eligible(bot,uid):
                 continue
             scope = await self.protection.console.central_scope(bot, uid)
-            key = tuple(sorted(scope))
+            key = (uid, tuple(sorted(scope)))
             if key not in reports:
                 data = daily_protection_data(self.protection, day, state=state, scope=scope)
+                data["issuer_name"] = self.protection.actor_name(uid)
+                data["issuer_role"] = _pdf_role(uid)
                 reports[key] = await asyncio.to_thread(daily_protection_pdf, data)
             raw = reports[key]
             delivery[str(uid)]={"state":"claimed","at":time.time()}
@@ -1105,6 +1117,7 @@ class DailyProtectionReports:
                    caption=OK_IDENTITY + f"\nتقرير الحماية ليوم {date}\nبتوقيت السعودية | خاص بالإدارة",
                   reply_markup=self.protection.markup(rows))
                 delivery[str(uid)]={"state":"sent","at":time.time(),"message_id":sent.message_id}
+                stream.close()
             except Exception as exc:
                 # Any uncertain send is never repeated automatically.
                 delivery[str(uid)]={"state":"not_confirmed","at":time.time(),"error":type(exc).__name__}

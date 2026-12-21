@@ -169,11 +169,11 @@ class ProtectionRecords:
                         destination[key] = {**value, **override}
         return extended, {**knowledge, "entries": entries}
 
-    async def report_state(self, bot, scope=None):
+    async def report_state(self, bot, scope=None, *, incidents_only=False):
         state = self.p.state() or {}
         merged = dict(state.get("incidents", {}))
-        models = dict(state.get("models", {}))
-        entries = dict(self.p.knowledge().get("entries", {}))
+        models = {} if incidents_only else dict(state.get("models", {}))
+        entries = {} if incidents_only else dict(self.p.knowledge().get("entries", {}))
         excluded = self.exclusions()
         for ref in reversed(self.metadata()):
             if scope is not None and not set(ref["groups"]) & set(scope):
@@ -182,10 +182,14 @@ class ProtectionRecords:
             for iid, item in data["incidents"].items():
                 if iid not in merged and excluded.get(iid) != ref["sha256"] and (scope is None or item["chat_id"] in scope):
                     merged[iid] = item
-            for key, model in data["models"].items():
-                models.setdefault(key, model)
-            for key, entry in data["entries"].items():
-                entries.setdefault(key, entry)
+            if not incidents_only:
+                for key, model in data["models"].items():
+                    models.setdefault(key, model)
+                for key, entry in data["entries"].items():
+                    entries.setdefault(key, entry)
+        if incidents_only:
+            # Reports never need to retain archived learning models/knowledge in RAM.
+            return {**state, "incidents": merged}
         return {**state, "incidents": merged, "models": models, "knowledge": {**self.p.knowledge(), "entries": entries}}
 
     async def archive(self, bot, *, force=False, exclude=()):

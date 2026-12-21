@@ -2340,11 +2340,28 @@ async def push_panel(
     )
 
     if not any(b.callback_data == "publish_close" for row in kb.inline_keyboard for b in row):
-        kb = InlineKeyboardMarkup([list(row) for row in kb.inline_keyboard] + [[InlineKeyboardButton("✖️ إغلاق القائمة", callback_data="publish_close")]])
+        kb = InlineKeyboardMarkup([list(row) for row in kb.inline_keyboard] + [[InlineKeyboardButton("❌ إنهاء جلسة النشر", callback_data="publish_close")]])
 
     # نص منسّق Markdown عادي (بدون \\n)
     text = f"📋 *لوحة المنشور*\n{header_text}\n\n{status_text(sess, chat_id)}"
 
+    # Prefer editing the active publishing panel in place.  This keeps one
+    # operational message per user instead of stacking a new menu after every
+    # button press.  If Telegram can no longer edit it, fall back to a fresh
+    # message and retire the previous keyboard.
+    m = None
+    if old_panel_id:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=old_panel_id, text=text,
+                parse_mode="Markdown", reply_markup=kb,
+            )
+            sess.panel_msg_id = old_panel_id
+            return
+        except Exception as exc:
+            if "not modified" in str(exc).lower():
+                sess.panel_msg_id = old_panel_id
+                return
     m = await context.bot.send_message(
         chat_id=chat_id, text=text, parse_mode="Markdown", reply_markup=kb
     )
@@ -2963,7 +2980,7 @@ async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE, *, 
         if buttons:
             rows.append(buttons)
     if sess.stage != "publishing" and user_id not in _PUBLISHING_USERS:
-        rows.append([InlineKeyboardButton("✖️ إغلاق القائمة", callback_data="publish_close")])
+        rows.append([InlineKeyboardButton("❌ إنهاء جلسة النشر", callback_data="publish_close")])
     keyboard = InlineKeyboardMarkup(rows)
     sent = await context.bot.send_message(
         chat_id=user_id, text=welcome, parse_mode=ParseMode.HTML,
@@ -3437,8 +3454,31 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "publish_close":
-        if query.message.chat_id == user_id and sess and query.message.message_id in (sess.panel_msg_id, getattr(sess, "picker_msg_id", None), getattr(sess, "preview_action_msg_id", None)):
-            await query.edit_message_reply_markup(reply_markup=None)
+        # UX: closing the publishing menu is a real session termination, not
+        # merely hiding inline buttons.  Remove all transient publishing UI so
+        # protection/admin commands can be used immediately without stale menus.
+        if query.message.chat_id == user_id:
+            stale_ids = set()
+            if sess:
+                for mid in (
+                    getattr(sess, "panel_msg_id", None),
+                    getattr(sess, "picker_msg_id", None),
+                    getattr(sess, "preview_action_msg_id", None),
+                ):
+                    if mid:
+                        stale_ids.add(int(mid))
+            stale_ids.add(int(query.message.message_id))
+            sessions.pop(user_id, None)
+            _PUBLISHING_USERS.discard(user_id)
+            for mid in stale_ids:
+                try:
+                    await context.bot.delete_message(chat_id=user_id, message_id=mid)
+                except Exception:
+                    try:
+                        await context.bot.edit_message_reply_markup(chat_id=user_id, message_id=mid, reply_markup=None)
+                    except Exception:
+                        pass
+            save_state()
         return
 
     # لوج تشخيصي
@@ -6609,7 +6649,7 @@ def _admin_navigation_markup(route, markup, uid):
         rows.append([InlineKeyboardButton("🏠 الرئيسية", callback_data="panel:back")])
     close_route = "protect:close_ui" if route.startswith("protect:") or (route.startswith("report:") and not _is_bot_owner(uid)) else "panel:exit"
     if not any(b.callback_data == close_route for row in rows for b in row):
-        rows.append([InlineKeyboardButton("✖️ إغلاق القائمة", callback_data=close_route)])
+        rows.append([InlineKeyboardButton("✅ حسناً" if close_route == "protect:close_ui" else "✖️ إغلاق القائمة", callback_data=close_route)])
     return InlineKeyboardMarkup(rows)
 
 
@@ -6633,13 +6673,19 @@ async def _panel_replace(query, text: str, *, reply_markup=None, parse_mode=None
     elif not text.startswith(plain_brand) and not re.match(r"^(?:<b>)?[🛡️🚨]+\s*OK\s*\|", text):
         text = plain_brand + "\n━━━━━━━━━━━━\n" + text
     reply_markup = _admin_navigation_markup(getattr(query, "data", ""), reply_markup, uid)
-    if getattr(query, "data", "").startswith(("protect:cases", "protect:case", "protect:home", "protect:histbatch", "protect:access:cap:", "protect:access:full:", "protect:access:support:", "protect:access:revoke:", "protect:access:save:")):
-        try:
-            await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+    # Single Active UI: menus normally replace the current operational
+    # message in-place.  This prevents Telegram chat flooding and makes every
+    # button clearly belong to the text directly above it.
+    try:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+        if uid is not None:
+            _ACTIVE_ADMIN_UI[uid] = current
+        return True
+    except Exception as exc:
+        if "not modified" in str(exc).lower():
+            if uid is not None:
+                _ACTIVE_ADMIN_UI[uid] = current
             return True
-        except Exception as exc:
-            if "not modified" in str(exc).lower():
-                return True
     try:
         sent = await query.message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
     except Exception as exc:
@@ -9510,6 +9556,31 @@ async def _appeal_details(bot,t):
             f"📊 السجل المحلي: {confirmed} مخالفة مؤكدة، {pending} قيد المراجعة، {appeals} اعتراض سابق\n"
             f"📝 سبب الاعتراض:\n<blockquote>{e(t['body'][:500])}</blockquote>")
 
+async def _support_member_history(bot, t):
+    state = protection.state() or {}
+    rows = [v for v in state.get("incidents", {}).values() if v.get("user_id") == t.get("uid")]
+    rows.sort(key=lambda v: max(v.get("at",0) or 0, v.get("decided_at",0) or 0), reverse=True)
+    if not rows:
+        return "📚 لا توجد مخالفات محفوظة لهذا العضو في السجل الحالي."
+    lines = [f"📚 سجل العضو | آخر {min(10,len(rows))} حالات"]
+    for item in rows[:10]:
+        stamp = protection.saudi_time(item.get("at") or item.get("decided_at") or 0)
+        verdict = "مخالفة مؤكدة" if item.get("decision") == "violation" and item.get("corrected_decision") != "safe" else "سليمة" if item.get("corrected_decision") == "safe" or item.get("decision") == "safe" else "قيد المراجعة"
+        lines.append(f"• {stamp} | {protection.group_title(item.get('chat_id'))} | {verdict}")
+    return "\n".join(lines)
+
+async def _support_incident_record(bot, t):
+    iid=t.get("incident_id")
+    if not iid:
+        return "🚨 لا توجد مخالفة مرتبطة مباشرة بهذا الطلب."
+    item=await protection.records.incident(bot,iid,activate=False) or {}
+    sample=(protection.incident_sample(item) if item.get("proof") else None) or {}
+    text=(sample.get("text") or sample.get("analysis_text") or "المحتوى غير متاح")[:1200]
+    return (f"🚨 المخالفة المرتبطة\n👤 {item.get('sender_name') or t.get('member_name') or 'غير متاح'}\n"
+            f"👥 {protection.group_title(item.get('chat_id') or t.get('chat_id'))}\n"
+            f"📅 {protection.saudi_time(item.get('at') or t.get('restriction_at') or 0)}\n"
+            f"📌 {decision_explanation(item.get('reason') or t.get('reason') or '')}\n\n📝 نص الرسالة:\n{text}")
+
 # Support UI: private chat only; every ticket action rechecks authorization.
 def _support_lang(uid):
     return global_settings.get('ok_support_languages', {}).get(str(uid), 'ar')
@@ -9567,13 +9638,15 @@ def _support_resolution(t):
     uid=t['uid']
     lang=_support_lang(uid)
     accepted=t.get('resolution')=='accept'
+    resolved=t.get('resolution')=='resolve'
     labels={
         'ar': ('تم قبول اعتراضك','تم رفض طلبك','رقم الطلب','المجموعة','تاريخ القرار','سبب الإجراء','حالة الطلب: مغلق','تم تصحيح الإجراء بعد التحقق منه.'),
         'en': ('Appeal accepted','Request rejected','Request number','Group','Decision date','Reason','Request closed','Correction verified.'),
         'zh': ('申诉已接受','请求已拒绝','请求编号','群组','决定日期','原因','请求已关闭','已验证纠正措施。'),
         'ru': ('Апелляция принята','Запрос отклонён','Номер запроса','Группа','Дата решения','Причина','Запрос закрыт','Исправление проверено.')}
     a,b,n,g,d,r,c,v=labels.get(lang,labels['ar'])
-    lines=[_support_header(uid), '', ('✅ '+a if accepted else '❌ '+b), str(t.get('member_name') or ''), f'🔖 {n}: {_ticket_number(t)}']
+    headline = ('✅ '+a) if accepted else ('✅ تم إغلاق طلبك بعد المعالجة' if resolved and lang=='ar' else '✅ Request processed and closed' if resolved else '❌ '+b)
+    lines=[_support_header(uid), '', headline, str(t.get('member_name') or ''), f'🔖 {n}: {_ticket_number(t)}']
     if t.get('chat_id'): lines.append(f"👥 {g}: {protection.group_title(t['chat_id'])}")
     lines.append(f"📅 {d}: {protection.saudi_time(t.get('decided_at',0))}")
     if accepted: lines.append(v)
@@ -9678,21 +9751,35 @@ async def _support_callback(update, context):
             if t.get('incident_id') and await _support_can_decide(context.bot, uid, t, accept=True):
                 rows.append([(tr('قبول الاعتراض وتصحيح الإجراء','Accept and correct'),'accept:'+key)])
             if await _support_can_decide(context.bot, uid, t):
-                rows.append([(tr('رفض وإغلاق','Reject and close'),'reject:'+key)])
-        if _support_allowed(uid) and t.get('incident_id'):
-            rows.append([(tr('القرائن والسجل','Evidence and history'),'evidence:'+key)])
+                if t.get('incident_id'):
+                    rows.append([(tr('رفض وإغلاق','Reject and close'),'reject:'+key)])
+                else:
+                    rows.append([('✅ تمت المعالجة وإغلاق الطلب','resolve:'+key)])
+        if _support_allowed(uid):
+            if t.get('incident_id'):
+                rows.append([('🚨 عرض المخالفة المرتبطة','incident:'+key)])
+                rows.append([(tr('القرائن والسجل','Evidence and history'),'evidence:'+key)])
+            rows.append([('📚 سجل مخالفات العضو','history:'+key)])
         if t.get('photo'): rows.append([(tr('المرفقات','Attachments'),'photos:'+key)])
         title=_support_header()+' | طلب رقم '+_ticket_number(t)+'\n📅 '+protection.saudi_time(t['time'])+'\n'+({'open':'🟠 بانتظار القرار','closed':'⚪ مغلق','processing':'قيد التنفيذ','review_required':'يتطلب مراجعة'}.get(t['status'],'غير متاح'))
         if _support_allowed(uid) and t.get('incident_id'):
             await context.bot.send_message(uid,html.escape(title)+'\n\n'+details,parse_mode='HTML',reply_markup=_support_keyboard(rows+[back]))
             return
         return await screen(title+'\n'+t['body'][:500],rows)
+    if op=='incident' and _support_allowed(uid):
+        body = await _support_incident_record(context.bot, t)
+        await context.bot.send_message(uid, body, reply_markup=_support_keyboard([[('↩ رجوع','view:'+key)]]))
+        return
+    if op=='history' and _support_allowed(uid):
+        body = await _support_member_history(context.bot, t)
+        await context.bot.send_message(uid, body, reply_markup=_support_keyboard([[('↩ رجوع','view:'+key)]]))
+        return
     if op=='evidence' and _support_allowed(uid):
         details = await _appeal_details(context.bot,t)
         if not _support_allowed(uid): return
         await context.bot.send_message(uid,details,parse_mode='HTML',reply_markup=_support_keyboard([[('↩ رجوع','view:'+key)]]))
         return
-    if op in ('accept','reject'):
+    if op in ('accept','reject','resolve'):
         if not await _support_can_decide(context.bot, uid, t, accept=(op=='accept')) or t['status']!='open': return await screen(tr('غير متاح أو غير مصرح','Unavailable or access denied'),[])
         if op=='accept':
             if not t.get('incident_id'): return await screen(tr('الإجراء غير متاح','Restriction unavailable'),[])
@@ -9713,7 +9800,21 @@ async def _support_callback(update, context):
             t.clear(); t.update(previous)
             return await screen(tr('تعذر الحفظ، حاول مجدداً','Save failed, try again'),[])
         await screen(tr('تم تسجيل القرار','Decision recorded'),[])
-        try: await context.bot.send_message(t['uid'], _support_resolution(t))
+        try:
+            if op == 'accept':
+                rows=[]
+                if t.get('chat_id'):
+                    try:
+                        chat=await context.bot.get_chat(t['chat_id'])
+                        username=getattr(chat,'username',None)
+                        if username:
+                            rows=[[InlineKeyboardButton('↩ العودة إلى المجموعة', url='https://t.me/'+username)]]
+                    except TelegramError:
+                        rows=[]
+                await context.bot.send_message(t['uid'], _support_resolution(t), reply_markup=InlineKeyboardMarkup(rows) if rows else None)
+            else:
+                evidence = await _support_incident_record(context.bot, t) if op == 'reject' and t.get('incident_id') else ''
+                await context.bot.send_message(t['uid'], _support_resolution(t) + ('\n\n' + evidence if evidence else ''))
         except TelegramError: logger.warning('support_delivery_failed')
         return
     if op=='photos':
@@ -9849,7 +9950,7 @@ def _security_report_markup(draft, *, calendar=False):
                                               callback_data="protect:rp:mode:"+mode)])
         rows.append([InlineKeyboardButton("📄 إصدار التقرير", callback_data="protect:rp:send")])
     rows.append([InlineKeyboardButton("🏠 لوحة الحماية", callback_data="protect:home"),
-                 InlineKeyboardButton("✖️ إغلاق", callback_data="protect:close_ui")])
+                 InlineKeyboardButton("✅ حسناً", callback_data="protect:close_ui")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -10476,6 +10577,25 @@ async def _log_resource_usage(context=None):
         rss_mb = process.memory_info().rss / (1024 * 1024)
         cpu_pct = process.cpu_percent(interval=None)
         logger.info("موارد التشغيل | ذاكرة=%.1fMB | معالج=%.1f%%", rss_mb, cpu_pct)
+        if rss_mb >= 450:
+            # Trim process-local presentation caches only. Durable protection
+            # knowledge/state is never discarded by memory pressure handling.
+            import gc
+            before = rss_mb
+            try:
+                protection.console.image_cache.clear()
+                protection.console.role_cache.clear()
+                protection.console.panel_checks.clear()
+                protection.console.panel_diagnostics.clear()
+            except Exception:
+                pass
+            collected = gc.collect()
+            after = process.memory_info().rss / (1024 * 1024)
+            logger.warning("memory_high_water before=%.1fMB after_gc=%.1fMB collected=%s incidents=%s tickets=%s panels=%s",
+                           before, after, collected,
+                           len((protection.state() or {}).get('incidents',{})),
+                           len(global_settings.get('ok_support_tickets',{})),
+                           len(global_settings.get('security_live_panels',{})))
     except Exception as exc:
         logger.warning("تعذر قياس موارد التشغيل | السبب=%s", type(exc).__name__)
 

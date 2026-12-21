@@ -1486,12 +1486,17 @@ class GroupProtection:
                 if permitted:
                     self.armed.add(cid)
                     armed_now += 1
+                elif status != "verified":
+                    # A timeout/network failure does not prove protection was
+                    # removed. Preserve the last confirmed armed state and retry
+                    # on the next reconciliation cycle instead of temporarily
+                    # downgrading multiple groups to MONITOR.
+                    failed += 1
                 else:
+                    # A verified live response proving missing permissions or
+                    # membership may safely disarm this group.
                     self.armed.discard(cid)
-                    if status != "verified":
-                        failed += 1
-                    else:
-                        ineligible += 1
+                    ineligible += 1
             self.central_status_cache = None
             self.schedule_auto_archive(bot)
             self.h["logger"].info(
@@ -6421,10 +6426,18 @@ class GroupProtection:
         "previous_permissions_unavailable", "context_evidence_changed",
     ))
 
-    def historical_eligible(self, item, uid):
+    def historical_eligible(self, item, uid, *, legacy_gap=False):
         if item.get("cancelled") or item.get("context_resolved_by") or item.get("pending_operation") or item.get("status") in ("processing", "action_uncertain"):
             return False
-        return bool(item.get("proof") and incident_pending(item) and not item.get("corrected_decision"))
+        if item.get("corrected_decision"):
+            return False
+        # Old archive rows may predate stored proof/current pending semantics.
+        # They are eligible only for a non-punitive administrative disposition;
+        # this never fabricates Telegram delete/restrict results.
+        if legacy_gap:
+            closure=item.get("administrative_closure") or {}
+            return not (closure.get("phase") == "committed" and closure.get("remote_confirmed") is True)
+        return bool(item.get("proof") and incident_pending(item))
 
     def historical_source_missing(self, item):
         source = self.sources.get(f"{item['chat_id']}:{item['message_id']}") or {}
@@ -6445,7 +6458,7 @@ class GroupProtection:
             # of silently leaving them outside the review queue.
             if not incident_pending(item) and not legacy_gap:
                 continue
-            if not self.historical_eligible(item, uid):
+            if not self.historical_eligible(item, uid, legacy_gap=legacy_gap):
                 continue
             source = self.sources.get(f"{item['chat_id']}:{item['message_id']}")
             # A currently valid and matching source must be processed normally.
@@ -6453,7 +6466,7 @@ class GroupProtection:
                 continue
             if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute" if item.get("decision") else "decide"):
                 continue
-            rows.append((item["id"], item["proof"]))
+            rows.append((item["id"], item.get("proof")))
         return rows
 
     async def close_historical_batch(self, bot, uid, snapshot, verdict="violation"):
@@ -6475,14 +6488,19 @@ class GroupProtection:
         changes = []
         for iid, proof in snapshot:
             item = await self.records.incident(bot, iid)
-            if not item or item.get("proof") != proof or not incident_pending(item):
+            if not item:
                 continue
-            if not self.historical_eligible(item, uid):
+            legacy_gap = proof is None
+            if proof is not None and item.get("proof") != proof:
+                continue
+            if not legacy_gap and not incident_pending(item):
+                continue
+            if not self.historical_eligible(item, uid, legacy_gap=legacy_gap):
                 continue
             if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="decide"):
                 continue
             source = self.sources.get(f"{item['chat_id']}:{item['message_id']}")
-            if source and source.get("proof") == proof and (item.get("source") or {}).get("generation") == self.generation and not item.get("target_is_admin"):
+            if proof is not None and source and source.get("proof") == proof and (item.get("source") or {}).get("generation") == self.generation and not item.get("target_is_admin"):
                 continue
             # Never touch incident['results'], status, proof, decision or knowledge.
             changes.append((item, copy.deepcopy(item.get("administrative_closure"))))
@@ -6517,7 +6535,8 @@ class GroupProtection:
             self.h["_request_remote_checkpoint"]()
             return 0, "remote_commit_unconfirmed"
         for item, _ in changes:
-            self.learn_context(item, verdict, uid)
+            if item.get("proof"):
+                self.learn_context(item, verdict, uid)
             self.queue_review_refresh(bot, item)
         await self.persist(bot, wait_remote=False)
         self.h["logger"].info("security_disposition_committed actor=%s count=%s remote_confirmed=true", uid, len(changes))
@@ -6885,10 +6904,11 @@ class GroupProtection:
             elif action == "reporthub":
                 rows = []
                 if await self.console.allowed(bot, uid, "details"):
-                    rows.append([("تقرير الحماية لليوم السابق PDF", "protect:export")])
+                    label = "📊 تقرير أمني شامل PDF" if self.h["_is_bot_owner"](uid) else "📎 تقرير المخالفات والقرائن PDF"
+                    rows.append([(label, "protect:export")])
                 if self.h["_is_bot_owner"](uid):
-                    rows.append([("تشغيل وإيقاف التقرير اليومي", "protect:daily_settings")])
-                text = "تقارير الحماية"
+                    rows.append([("🌙 إعدادات التقرير الليلي الشامل", "protect:daily_settings")])
+                text = "تقارير الحماية — سري للاستخدام الإداري"
             elif action == "settingshub":
                 if self.h["_is_bot_owner"](uid) or await self.console.central_scope(bot, uid) == self.console.groups():
                     rows.append([("سجل المعرفة وتصحيحاتها", "protect:knowledge:0")])
@@ -7286,21 +7306,31 @@ class GroupProtection:
                             raise
                 elif data[2] == "style" and len(data) == 4 and data[3] in ("original", "night", "blue", "emerald"):
                     panel["theme"] = data[3]
+                    note = await query.message.reply_text("🎨 OK | جاري تطبيق مظهر اللوحة…")
                     if await self.persist(context.bot, wait_remote=False):
-                        await self.console.update_panel(context.bot, uid, explicit=True)
+                        ok = await self.console.update_panel(context.bot, uid, explicit=True)
+                        try: await note.edit_text("✅ OK | تم تطبيق مظهر اللوحة." if ok else "⚠️ OK | حُفظ المظهر وتعذر تحديث الصورة الآن.")
+                        except Exception: pass
                 elif data[2] == "layout" and len(data) == 4 and data[3] in ("classic", "modern"):
                     if not panel or not panel.get("message_id"):
                         return
                     panel["layout"] = data[3]
+                    note = await query.message.reply_text("🎨 OK | جاري تطبيق تصميم اللوحة…")
                     if await self.persist(context.bot, wait_remote=False):
-                        await self.console.update_panel(context.bot, uid, explicit=True)
+                        ok = await self.console.update_panel(context.bot, uid, explicit=True)
+                        try: await note.edit_text("✅ OK | تم تطبيق تصميم اللوحة." if ok else "⚠️ OK | حُفظ التصميم وتعذر تحديث الصورة الآن.")
+                        except Exception: pass
                 elif data[2] == "report":
-                    try:
-                        await self.console.export(query, context.bot, uid)
-                        self.h["logger"].info("security_panel_report_finished uid=%s", uid)
-                    except Exception:
-                        self.h["logger"].exception("security_panel_report_failed")
-                        await answer("تعذر إعداد أو إرسال التقرير الأمني؛ تم تسجيل الخطأ.")
+                    progress = await query.message.reply_text("📊 OK | جاري إعداد التقرير… 10%\nبدء جمع البيانات")
+                    async def build_report():
+                        try:
+                            await self.console.export(query, context.bot, uid, progress_message=progress)
+                            self.h["logger"].info("security_panel_report_finished uid=%s", uid)
+                        except Exception:
+                            self.h["logger"].exception("security_panel_report_failed")
+                            try: await progress.edit_text("❌ OK | تعذر إعداد أو إرسال التقرير الأمني؛ تم تسجيل الخطأ.")
+                            except Exception: pass
+                    self.h["_background_task"](build_report(), service=True)
                 elif data[2] == "delegates" and self.h["_is_bot_owner"](uid):
                     workspace = await self.console.workspace(query, context.bot, uid)
                     if workspace:
@@ -7313,10 +7343,12 @@ class GroupProtection:
                     return
                 await self.console.open(update, context)
             elif data[2] == "open":
-                if str(query.message.message_id) == str(panel.get("message_id")) or panel.get("send_uncertain"):
-                    await self.console.open(update, context)
-                else:
-                    await query.message.reply_text(OK_IDENTITY + "\nلاستدعاء لوحة الرصد والحماية أرسل OX في الخاص.")
+                feedback = await query.message.reply_text("🔄 OK | جاري تحديث لوحة الحماية…")
+                ok = await self.console.update_panel(context.bot, uid, explicit=True)
+                try:
+                    await feedback.edit_text("✅ OK | تم تحديث لوحة الحماية." if ok else "⚠️ OK | تعذر تحديث اللوحة الآن؛ أعد المحاولة بعد قليل.")
+                except Exception:
+                    pass
             return
         if data[1] == "cases" and len(data) >= 5 and str(query.message.message_id) == str(panel.get("message_id")):
             allowed = (await self.pending_scope(context.bot, uid, "decide") | await self.pending_scope(context.bot, uid, "execute")) if data[2] == "p" else await self.pending_scope(context.bot, uid, "execute") if data[2] == "r" else await self.console.allowed(context.bot, uid, "details")
@@ -7355,9 +7387,13 @@ class GroupProtection:
             and not review_action
             and active != (query.message.chat_id, query.message.message_id)
         ):
-            await answer("هذه الواجهة قديمة؛ استخدم أحدث قائمة.", show_alert=True)
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            await answer("تم إغلاق الواجهة القديمة وفتح أحدث لوحة.")
+            try:
+                await self.console.update_panel(context.bot, uid, explicit=True)
             except Exception:
                 pass
             return
@@ -7430,7 +7466,7 @@ class GroupProtection:
                 self.pending[key] = snapshot
                 return await self.h["_panel_replace"](query, "هناك دفعة قيد التنفيذ؛ لن تتداخل عمليتا حفظ أو تنفيذ.",
                     reply_markup=self.markup([[ ("رجوع", f"protect:cases:{bucket}:0:{scope}") ]]))
-            accepted = await self.h["_panel_replace"](query, "بدأ توثيق الحالات التاريخية. لن تُغلق أي حالة حتى يتأكد نسخ القرار إلى Telegram.", reply_markup=None)
+            accepted = await self.h["_panel_replace"](query, f"🗃️ بدأ توثيق {len(snapshot['items'])} حالة تاريخية.\n⏳ جاري مطابقة السجل وحفظ قرار الإغلاق الإداري…\nلن تُغلق أي حالة حتى يتأكد الحفظ.", reply_markup=None)
             if not accepted:
                 self.pending[key] = snapshot
                 return
