@@ -2113,7 +2113,7 @@ class GroupProtection:
             uid = int(uid or 0)
         except (ValueError, TypeError):
             uid = 0
-        name = fixed.get(uid) or name or self.actor_name(uid)
+        name = fixed.get(uid) or self.actor_name(uid if uid > 0 else None, name)
         if role and uid > 0:
             title = self.h.get("_owner_display_role", lambda _: "")(uid)
             grant = self.console.grants().get(str(uid), {})
@@ -2185,12 +2185,11 @@ class GroupProtection:
         elif decision == "safe":
             lines += ["", "✅ لم يُنفذ حذف أو تقييد بموجب قرار المحتوى السليم"]
 
-        actor_id = incident.get("execution_actor_id") or incident.get("actor_id") or 0
-        actor_name = incident.get("execution_actor_name") or incident.get("actor_name")
-        if actor_id:
-            lines += ["", "👤 صاحب القرار: " + self.account_link(actor_id, actor_name, role=True)]
-        else:
-            lines += ["", "🤖 صاحب القرار: نظام الحماية الآلي"]
+        actor_id, actor_name = self.incident_actor(incident)
+        lines += ["", "👤 صاحب القرار: " + self.account_link(actor_id, actor_name, role=True)]
+        executor_id, executor_name = self.incident_actor(incident, execution=True)
+        if (executor_id, executor_name) != (actor_id, actor_name):
+            lines.append("👤 المنفذ: " + self.account_link(executor_id, executor_name, role=True))
 
         action_times = incident.get("confirmed_action_at") or {}
         times = [stamp for stamp in action_times.values()
@@ -2204,17 +2203,36 @@ class GroupProtection:
             lines += ["", f"🕒 <b>{label}:</b> {final_time} | توقيت السعودية"]
         return "\n".join(lines)
 
-    def actor_name(self, uid):
-        if not uid:
-            return "النظام الآلي"
-        if int(uid) in (1543083749, 7300565709):
-            return {1543083749: "أبو ثامر الطيب", 7300565709: "Eng. Bader"}[int(uid)]
-        for members in self.h["known_chats_admins"].values():
-            name = members.get(uid, members.get(str(uid)))
-            if isinstance(name, str) and name.strip():
-                return name[:80]
-        known = self.h.get("global_settings", {}).get("security_actor_names", {}).get(str(uid))
-        return known or f"حساب {uid}"
+    def actor_name(self, uid, fallback=None):
+        try:
+            uid = int(uid) if uid is not None else None
+        except (TypeError, ValueError):
+            uid = None
+        if uid == 0:
+            return "نظام الحماية الآلي"
+        fixed = {1543083749: "أبو ثامر الطيب", 7300565709: "Eng. Bader"}
+        if uid in fixed:
+            return fixed[uid]
+        if uid is not None:
+            known = self.h.get("global_settings", {}).get("security_actor_names", {}).get(str(uid))
+            if isinstance(known, str) and known.strip():
+                return known[:80]
+            for members in self.h.get("known_chats_admins", {}).values():
+                name = members.get(uid, members.get(str(uid)))
+                if isinstance(name, str) and name.strip():
+                    return name[:80]
+        if isinstance(fallback, str) and fallback.strip():
+            return fallback[:128]
+        return f"حساب {uid}" if uid is not None else "غير موثق في السجل"
+
+    def incident_actor(self, item, *, execution=False):
+        if execution and item.get("execution_actor_id") is not None:
+            uid, name = item.get("execution_actor_id"), item.get("execution_actor_name")
+        elif execution and item.get("execution_actor_name"):
+            uid, name = None, item.get("execution_actor_name")
+        else:
+            uid, name = item.get("actor_id"), item.get("actor_name")
+        return uid, self.actor_name(uid, name)
 
     def remember_actor(self, actor, cid=None):
         name = getattr(actor, "full_name", None) or getattr(actor, "first_name", None)
@@ -3814,7 +3832,7 @@ class GroupProtection:
                  label, "المجموعة: " + self.group_title(incident.get("chat_id")),
                  "السبب: " + decision_explanation(incident.get("review_reason") or incident.get("category")),
                  content_state, account_state]
-        name = incident.get("actor_name")
+        name = self.actor_name(incident.get("actor_id"), incident.get("actor_name"))
         if incident.get("corrected_decision"):
             lines.append("يوجد تصحيح إداري؛ راجع الحالة الموثّقة والقيود الحالية.")
         elif saved and incident.get("actor_id") and name and name not in ("مشرف مخول", "المشرف المخول"):
@@ -3925,8 +3943,8 @@ class GroupProtection:
                              "🧠 لم يُثبت تسجيل التعلم بعد")
         if incident.get("corrected_decision"):
             lines.append("يوجد تصحيح إداري مسجل؛ راجع حالة القيود مع الإدارة.")
-        elif saved and incident.get("actor_id") and incident.get("actor_name"):
-            lines.append("👤 صاحب القرار: " + str(incident["actor_name"])[:128])
+        elif saved and incident.get("actor_id"):
+            lines.append("👤 صاحب القرار: " + self.actor_name(incident.get("actor_id"), incident.get("actor_name")))
         elif saved and incident.get("actor_id") == 0:
             lines.append("القرار: حماية تلقائية")
         if saved and not incident.get("corrected_decision") and isinstance(incident.get("decided_at"), (int, float)) and incident["decided_at"] > 0:
@@ -7603,7 +7621,7 @@ class GroupProtection:
                 await query.message.reply_text("⚠️ OK | هذا البلاغ لم يعد موجوداً في سجل المراجعة.")
                 return
             if report.get("status") not in (None, "open"):
-                await query.message.reply_text("ℹ️ OK | سبق حسم هذا البلاغ بواسطة " + html.escape(str(report.get("actor_name") or "الإدارة")) + ".", parse_mode="HTML")
+                await query.message.reply_text("ℹ️ OK | سبق حسم هذا البلاغ بواسطة " + html.escape(str(self.actor_name(report.get("actor_id"), report.get("actor_name")))) + ".", parse_mode="HTML")
                 return
             sample = report.get("sample") or {}
             if op == "close":
@@ -8869,7 +8887,7 @@ class GroupProtection:
             level_label = ("تعلم تلقائي نشط" if entry.get("enabled") else "تعلم تلقائي متوقف") if automatic else levels[entry['level']]
             text = (
                 f"{item}: {level_label}\n"
-                f"القرار السابق: {human(entry['polarity'])}\nالمصدر: {entry.get('actor_name') or self.actor_name(entry.get('actor_id'))}\n"
+                f"القرار السابق: {human(entry['polarity'])}\nالمصدر: {self.actor_name(entry.get('actor_id'), entry.get('actor_name'))}\n"
                 f"المجموعة: {self.group_title(entry['chat_id'])}\nالتاريخ: {self.saudi_time(entry.get('at'))}\n"
                 f"التصنيف: {adaptive.CATEGORIES.get(entry.get('category'), 'نمط محدد معتمد بشريًا')}\n"
                 "الرسالة:\n"

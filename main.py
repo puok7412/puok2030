@@ -9547,7 +9547,8 @@ async def _appeal_details(bot,t):
     sample=(protection.incident_sample(i) if i.get('proof') else None) or {}
     live=await _appeal_live(bot,t,t['uid'])
     name=i.get('sender_name') or t.get('member_name') or 'الاسم غير محفوظ'
-    actor=i.get('actor_name') or ('نظام الحماية الآلي' if i.get('actor_id')==0 else 'اسم المنفذ غير محفوظ')
+    actor_id, actor = protection.incident_actor(i, execution=True)
+    actor_link = protection.account_link(actor_id, actor, role=True)
     account=t.get('member_username')
     account_url='https://t.me/'+account if account else 'tg://user?id='+str(t['uid'])
     evidence=(sample.get('text') or sample.get('analysis_text') or 'المحتوى غير متاح في السجل')[:1100]
@@ -9560,7 +9561,7 @@ async def _appeal_details(bot,t):
     return (f"👤 العضو: <a href=\"{e(account_url,quote=True)}\">{e(str(name))}</a>\n"
             f"👥 المجموعة: {e(str(protection.group_title(t.get('chat_id'))))}\n"
             f"📅 الإجراء: {e(protection.saudi_time(t.get('restriction_at',0)))}\n"
-            f"👮 المنفذ: {e(str(actor))}\n🚨 السبب: {e(decision_explanation(t.get('reason','')))}\n"
+            f"👮 المنفذ: {actor_link}\n🚨 السبب: {e(decision_explanation(t.get('reason','')))}\n"
             f"🔒 الحالة الحالية: {live}\n\n📎 المحتوى المحفوظ:\n<blockquote>{e(evidence)}</blockquote>\n"
             f"📊 السجل المحلي: {confirmed} مخالفة مؤكدة، {pending} قيد المراجعة، {appeals} اعتراض سابق\n"
             f"📝 سبب الاعتراض:\n<blockquote>{e(t['body'][:500])}</blockquote>")
@@ -10721,11 +10722,6 @@ async def _startup():
                 "Diskless startup requires a verified Telegram backup reference"
             )
         globals().pop("_NEED_TG_RESTORE", None)
-        reconciled_legacy = protection.records.reconcile_legacy_summary_gaps()
-        if reconciled_legacy:
-            if not save_state(sync=True):
-                raise RuntimeError("Legacy security summary reconciliation could not be persisted")
-            logger.info("security_legacy_summary_reconciled count=%s", reconciled_legacy)
         try:
             knowledge_migrated = protection.prepare_permanent_knowledge()
             for ref in protection.records.metadata():
@@ -10756,6 +10752,7 @@ async def _startup():
             restriction_reconciliation["changed"],
             restriction_reconciliation["unavailable"],
         )
+        _security_record_reconciliation()
         # Restore jobs before starting the scheduler and accepting updates.
         if not await _archive_approved_legacy_rebroadcast(application.bot):
             raise RuntimeError(
@@ -10822,10 +10819,28 @@ async def _startup():
         raise
 
 
+def _security_record_reconciliation():
+    """Read-only accounting audit using the canonical hot/cold index."""
+    totals = [0, 0, 0]
+    gaps = []
+    for iid, cid, stamp, mid, detected, processed, pending in protection.records.summaries():
+        for index, value in enumerate((detected, processed, pending)):
+            totals[index] += value
+        if detected != processed + pending:
+            gaps.append(iid)
+    if gaps:
+        logger.error("security_record_reconcile gaps=%s ids=%s", len(gaps), gaps[:20])
+    else:
+        logger.info("security_record_reconcile detected=%s processed=%s pending=%s gaps=0", *totals)
+    return totals, gaps
+
+
 async def _log_operational_heartbeat(context=None):
     """Lightweight periodic proof that the event loop and webhook service are alive."""
     try:
         logger.info("ok_runtime_heartbeat state=%s service=%s", "ready" if _STARTED else "starting", "webhook")
+        if _STARTED:
+            _security_record_reconciliation()
     except Exception:
         pass
 

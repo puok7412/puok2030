@@ -545,7 +545,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
             if type(actor) is int and actor > 0:
                 review_dated |= stamp(record.get("decided_at")) is not None
                 if within(record.get("decided_at")):
-                    reviewers.add((actor, record.get("actor_name") or protection.actor_name(actor)))
+                    reviewers.add((actor, protection.actor_name(actor, record.get("actor_name"))))
             for change in record.get("corrections", ()):
                 if isinstance(change, dict) and type(change.get("actor_id")) is int and change["actor_id"] > 0:
                     review_signal = True
@@ -610,7 +610,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
                "user_id": item.get("user_id"), "sender": item.get("sender_name") or "غير متاح",
                "status": status, "decision": decision_label, "category": category,
                "actor": _report_actor(protection, item),
-               "actor_id": item.get("execution_actor_id") or item.get("actor_id"),
+               "actor_id": protection.incident_actor(item, execution=True)[0],
                "notice": "إحالة مؤرخة مؤكدة" if notices else "توقيت الإحالة غير متاح",
                "text": (text[:(700 if detailed else 300)] + " [نص مختصر؛ الأصل محفوظ إن توافر]" if len(text) > (700 if detailed else 300) else text) or "النص الأصلي غير متاح في السجل",
                "reason": decision_explanation(item.get("review_reason") or ""),
@@ -703,9 +703,9 @@ def daily_protection_data(protection, day, *, state=None, scope=None, detailed=F
         notified = within(sent_at)
         reviewers = set()
         if item.get("actor_id") and item.get("decision") and within(decided):
-            reviewers.add((item["actor_id"], item.get("actor_name") or protection.actor_name(item["actor_id"])))
+            reviewers.add((item["actor_id"], protection.actor_name(item["actor_id"], item.get("actor_name"))))
         if item.get("execution_actor_id") and within(executed):
-            reviewers.add((item["execution_actor_id"], item.get("execution_actor_name") or protection.actor_name(item["execution_actor_id"])))
+            reviewers.add((item["execution_actor_id"], protection.actor_name(item["execution_actor_id"], item.get("execution_actor_name"))))
         for correction in item.get("corrections", ()):
             if correction.get("actor_id") and within(correction.get("at")):
                 actor = correction["actor_id"]
@@ -765,7 +765,7 @@ def daily_protection_data(protection, day, *, state=None, scope=None, detailed=F
         details.append({"at": at, "cid": cid, "group": protection.group_title(cid),
                         "message_id": mid, "user_id": uid, "sender": item.get("sender_name") or source.get("sender_name") or "غير متاح",
                         "status": status, "category":category, "actor": _report_actor(protection, item),
-                        "actor_id": item.get("execution_actor_id") or item.get("actor_id"),
+                        "actor_id": protection.incident_actor(item, execution=True)[0],
                         "notice": "مؤكد" if notified else "غير مؤكد خلال اليوم",
                         "text": text if text else "النص الأصلي غير متاح في السجل",
                         "reason": decision_explanation(item.get("review_reason") or item.get("free_ai_review", {}).get("reason")),
@@ -792,15 +792,7 @@ def _pdf_user_uri(uid):
 
 
 def _report_actor(protection, item):
-    for id_key, name_key in (("execution_actor_id", "execution_actor_name"), ("actor_id", "actor_name")):
-        uid = item.get(id_key)
-        if uid is not None:
-            if str(uid) in ("1543083749", "7300565709"):
-                return protection.actor_name(int(uid))
-            if str(uid) == "0":
-                return "نظام الحماية الآلي"
-            return item.get(name_key) or protection.actor_name(uid)
-    return item.get("execution_actor_name") or item.get("actor_name") or "غير موثق في السجل"
+    return protection.incident_actor(item, execution=True)[1]
 
 
 def _pdf_role(uid):
