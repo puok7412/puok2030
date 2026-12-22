@@ -163,6 +163,7 @@ class ProtectionConsole:
         self.dirty = True
         self.lock = asyncio.Lock()  # compatibility only; user UIs use per-user locks
         self.user_locks = {}
+        self.workspace_locks = {}
         self.inputs = {}
         self.explicit_views = OrderedDict()
         self.confirmations = OrderedDict()
@@ -516,6 +517,12 @@ class ProtectionConsole:
 
 
     async def workspace(self, query, bot, uid):
+        key = int(uid)
+        lock = self.workspace_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            return await self._workspace_once(query, bot, uid)
+
+    async def _workspace_once(self, query, bot, uid):
         """Return one reusable text workspace beneath the visual security panel.
 
         The photo dashboard stays intact; operational menus edit this single text

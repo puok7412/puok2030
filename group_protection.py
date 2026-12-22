@@ -7,6 +7,7 @@ State lives inside the bot's existing global_settings/Telegram checkpoint.
 """
 
 import asyncio
+from telegram import ChatPermissions as _TelegramChatPermissions
 import copy
 import html
 from collections import OrderedDict, deque
@@ -6156,7 +6157,7 @@ class GroupProtection:
                 return
 
             self.trace("action_preparation", cid, mid, duration_ms=round((time.perf_counter()-preparation_started)*1000, 1))
-            ChatPermissions = self.h["ChatPermissions"]
+            ChatPermissions = self.h.get("ChatPermissions", _TelegramChatPermissions)
 
             operations = (
                 ["delete", "command", "restrict"]
@@ -6362,7 +6363,7 @@ class GroupProtection:
             await self.persist(bot, wait_remote=False)
 
     async def restore(self, bot, actor, cid, uid, *, appeal_ticket=None):
-        ChatPermissions = self.h["ChatPermissions"]
+        ChatPermissions = self.h.get("ChatPermissions", _TelegramChatPermissions)
 
         async def permitted():
             if appeal_ticket is not None:
@@ -6856,7 +6857,7 @@ class GroupProtection:
                     raise
                 except Exception as exc:
                     failed += 1
-                    self.h["logger"].warning("security_casebatch_item_failed iid=%s type=%s", iid, type(exc).__name__)
+                    self.h["logger"].exception("security_casebatch_item_failed iid=%s type=%s", iid, type(exc).__name__)
 
                 if progress and (index == total or index % 3 == 0 or time.monotonic() - last_report >= 8):
                     try:
@@ -7613,7 +7614,7 @@ class GroupProtection:
         try:
             await self._callback(query, context, uid, data)
         except Exception as exc:
-            self.h["logger"].warning("protection_ui action=%s type=%s", data[1], type(exc).__name__)
+            self.h["logger"].exception("protection_ui action=%s type=%s", data[1], type(exc).__name__)
             await query.message.reply_text(OK_IDENTITY + "\n" + (
                 "تعذر إعداد أو إرسال ملف PDF؛ لم يتأكد إرسال تقرير. سبب الفشل مسجل للإدارة."
                 if data[1] == "export" else "تعذر إتمام الطلب؛ لم يتأكد نجاحه. سبب الفشل مسجل للإدارة."))

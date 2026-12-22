@@ -148,6 +148,12 @@ class ProtectionRecords:
         if not ref or self.exclusions().get(iid) == ref["sha256"]:
             return None
         data = await self.load(bot, ref)
+        # Another administrator may have activated this record during download.
+        state = self.p.state() or {}
+        if iid in state.get("incidents", {}):
+            return state["incidents"][iid]
+        if self.exclusions().get(iid) == ref["sha256"]:
+            return None
         item = copy.deepcopy(data["incidents"][iid])
         override = self.summary_overrides().get(iid)
         if isinstance(override, dict) and override.get("processed"):
