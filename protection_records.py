@@ -104,7 +104,7 @@ class ProtectionRecords:
                     seen.add(row[0])
                     yield projected(row)
         for iid, item in hot.items():
-            yield projected([iid, item["chat_id"], case_stamp(item), item.get("message_id", 0), *case_facts(item)])
+            yield [iid, item["chat_id"], case_stamp(item), item.get("message_id", 0), *case_facts(item)]
 
     def cached(self, kind, key):
         override = (self.p.state() or {}).get("record_overrides", {}).get(f"{kind}:{key}")

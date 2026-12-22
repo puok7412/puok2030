@@ -3497,7 +3497,7 @@ class GroupProtection:
                             "execution_actor_id", "execution_actor_name")
             prior_claim = {key: copy.deepcopy(incident[key]) for key in claim_fields if key in incident}
             names = self.h.get("known_chats_admins", {}).get(cid, {})
-            verified_name = names.get(actor, names.get(str(actor))) if actor else None
+            verified_name = self.actor_name(actor) if actor in (1543083749, 7300565709) else names.get(actor, names.get(str(actor))) if actor else None
             if not retryable:
                 incident.update(
                     decision=decision,
@@ -3508,13 +3508,13 @@ class GroupProtection:
                     mode_at_decision=self.mode(cid),
                     manual_authorized=bool(actor),
                     actor_name=(verified_name if isinstance(verified_name, str) and verified_name.strip()
-                                else self.actor_name(actor) if actor else None),
+                                else self.actor_name(actor) if actor is not None else None),
                 )
             else:
                 incident.update(status="processing", claim_generation=self.generation,
                                 execution_actor_id=actor,
                                 execution_actor_name=(verified_name if isinstance(verified_name, str) and verified_name.strip()
-                                                      else self.actor_name(actor) if actor else None))
+                                                      else self.actor_name(actor) if actor is not None else None))
             incident.update(decision_saved=True, outcome_saved=False)
             for name in ("delete", "restrict", "command", "knowledge"):
                 results.setdefault(name, None)
@@ -6937,9 +6937,8 @@ class GroupProtection:
         # pending/processed flags and is enough to draw the list immediately;
         # the full incident body is fetched only after a specific case is opened.
         if bucket == "p":
-            records = [row for row in self.records.summaries()
-                       if row[1] in allowed and (not scope or row[1] == scope) and bool(row[6])]
-            records.sort(key=lambda row: (row[2], row[0]), reverse=True)
+            review_entries = await self.review_case_rows(bot, uid, scope, bucket)
+            records = [row for row, _item, _saved in review_entries]
         elif bucket == "r":
             # Intervention cases need the saved-decision distinction which is
             # not encoded in the compact archive index, so retain the strict
@@ -7421,7 +7420,7 @@ class GroupProtection:
 
     async def callback(self, update, context):
         query = update.callback_query
-        key = (query.from_user.id, query.message.chat_id, query.message.message_id, query.data)
+        key = query.from_user.id
         inflight = self.__dict__.setdefault("_ui_inflight", set())
         if key in inflight:
             try:
@@ -7623,7 +7622,7 @@ class GroupProtection:
         action = data[1]
         central = await self.central(context.bot, uid)
         if not self.h["_is_bot_owner"](uid):
-            review_actions = {"home", "cases", "case", "ca", "casebatch", "casebatch_apply", "histbatch", "histbatch_apply", "export", "open", "ack", "decision", "resume", "forwardreport"}
+            review_actions = {"home", "cases", "case", "ca", "casebatch", "casebatch_apply", "histbatch", "histbatch_apply", "export", "open", "ack", "decision", "resume", "forwardreport", "close_ui"}
             # p=review, r=intervention, h=processed history.  h is part of
             # the security panel and must be available to authorized security
             # staff just like the visible button that emits protect:cases:h.

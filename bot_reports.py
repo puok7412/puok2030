@@ -608,7 +608,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
         row = {"at": at, "cid": cid, "group": protection.group_title(cid), "message_id": mid,
                "user_id": item.get("user_id"), "sender": item.get("sender_name") or "غير متاح",
                "status": status, "decision": decision_label, "category": category,
-               "actor": item.get("execution_actor_name") or item.get("actor_name") or "غير متاح",
+               "actor": _report_actor(protection, item),
                "actor_id": item.get("execution_actor_id") or item.get("actor_id"),
                "notice": "إحالة مؤرخة مؤكدة" if notices else "توقيت الإحالة غير متاح",
                "text": (text[:(700 if detailed else 300)] + " [نص مختصر؛ الأصل محفوظ إن توافر]" if len(text) > (700 if detailed else 300) else text) or "النص الأصلي غير متاح في السجل",
@@ -761,7 +761,7 @@ def daily_protection_data(protection, day, *, state=None, scope=None, detailed=F
                   "بانتظار المراجعة" if pending else "تم الرصد")
         details.append({"at": at, "cid": cid, "group": protection.group_title(cid),
                         "message_id": mid, "user_id": uid, "sender": item.get("sender_name") or source.get("sender_name") or "غير متاح",
-                        "status": status, "category":category, "actor": item.get("execution_actor_name") or item.get("actor_name") or (protection.actor_name(item["actor_id"]) if item.get("actor_id") else "النظام" if item.get("decision") else "لم يراجع"),
+                        "status": status, "category":category, "actor": _report_actor(protection, item),
                         "actor_id": item.get("execution_actor_id") or item.get("actor_id"),
                         "notice": "مؤكد" if notified else "غير مؤكد خلال اليوم",
                         "text": text if text else "النص الأصلي غير متاح في السجل",
@@ -786,6 +786,18 @@ def _pdf_user_uri(uid):
     except (TypeError, ValueError):
         return None
     return f"tg://user?id={uid}" if uid > 0 else None
+
+
+def _report_actor(protection, item):
+    for id_key, name_key in (("execution_actor_id", "execution_actor_name"), ("actor_id", "actor_name")):
+        uid = item.get(id_key)
+        if uid is not None:
+            if str(uid) in ("1543083749", "7300565709"):
+                return protection.actor_name(int(uid))
+            if str(uid) == "0":
+                return "نظام الحماية الآلي"
+            return item.get(name_key) or protection.actor_name(uid)
+    return item.get("execution_actor_name") or item.get("actor_name") or "غير موثق في السجل"
 
 
 def _pdf_role(uid):
@@ -852,8 +864,8 @@ def daily_protection_pdf(data):
         return checked_pdf(raw)
     m=data["totals"]
     daily = data.get("report_scope") == "day"
-    supervisor_mode = bool(data.get("supervisor_mode")) and not daily
-    if daily:
+    supervisor_mode = bool(data.get("supervisor_mode"))
+    if daily and not supervisor_mode:
         page = new("ملخص الأداء الأمني اليومي")
         historical = data["lifetime"]
         review = (str(data["review_known"]) + " موثقة" if data["review_known"] else "غير متاح") if data["review_unknown"] else data["review_known"]
@@ -943,7 +955,7 @@ def daily_protection_pdf(data):
     staff_rows=[((name + " | " + _pdf_role(uid))[:70],group[:70],uid,count, f"حذف {deleted}\nقيد {restricted}\nتعثر {failed}") for group,uid,name,count,deleted,restricted,failed in data.get("staff_execution", [])]
     if not supervisor_mode and (staff_rows or not daily):
         table("أعمال المشرفين",["المشرف","المجموعة","الحساب","حالات راجعها","نتائج التنفيذ"],[124,160,90,75,90],staff_rows,14 if daily else 10)
-    if daily and data.get("data_notes"):
+    if daily and not supervisor_mode and data.get("data_notes"):
         table("بيانات غير مكتملة — دون تقدير",["النقص في السجل"],[539],[(note,) for note in data["data_notes"]],10)
     if daily and data.get("omitted_summary"):
         body = [(group[:65] + "\n" + section, category, status, count) for section, group, category, status, count in data["omitted_summary"]]

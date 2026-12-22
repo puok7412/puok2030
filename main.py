@@ -8797,7 +8797,7 @@ async def _checkpoint_payload(bot, snapshot, automatic, *, flat=False):
     documents referenced by the root, never pinned or substituted for it.
     Restore continues to accept historical domain manifests.
     """
-    return state_files.encode(snapshot), {}, True
+    return await asyncio.to_thread(state_files.encode, snapshot), {}, True
 
 
 async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
@@ -10193,8 +10193,9 @@ def _security_report_pdf_series(protection_engine, state, scope, start, end, mod
         current = pymupdf.open()
 
     try:
-        with pymupdf.open(stream=cover_raw, filetype="pdf") as cover_doc:
-            current.insert_pdf(cover_doc)
+        if not supervisor:
+            with pymupdf.open(stream=cover_raw, filetype="pdf") as cover_doc:
+                current.insert_pdf(cover_doc)
         del cover_raw
         day = start
         while day <= end:
@@ -10300,7 +10301,7 @@ async def _security_report_calendar_callback(update, context):
                 await query.message.reply_text("⏳ OK | يوجد تقرير قيد الإعداد. حاول بعد اكتماله.")
                 return
             start, end, mode = draft["start"], draft["end"], draft["mode"]
-            issuer = protection.actor_name(uid) if not supervisor else query.from_user.full_name
+            issuer = protection.actor_name(uid)
             from bot_reports import _pdf_role
             role = _pdf_role(uid)
             _SECURITY_REPORT_JOBS.add(uid)
@@ -10406,8 +10407,8 @@ async def _security_report_calendar_callback(update, context):
         except Exception:
             pass
     finally:
-        # Stop the legacy protection handler from sending a second report.
-        raise ApplicationHandlerStop
+        # Report routes are excluded from the legacy handler at registration.
+        pass
 
 
 _SECURITY_REPORT_JOBS = set()
@@ -10430,11 +10431,11 @@ def register_handlers():
     application.add_handler(CommandHandler(["support", "support_list", "support_view", "support_reply", "support_close", "support_reopen", "support_grant", "support_revoke"], support_command))
     application.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"(?i)^\s*ox\s*$"),
-        protection.console.ox, block=True), group=-7)
+        protection.console.ox, block=False), group=-7)
     application.add_handler(CommandHandler("reports", reports.menu))
     application.add_handler(CallbackQueryHandler(
         _security_report_calendar_callback,
-        pattern=r"^(?:protect:live:report|protect:export(?:$|:)|protect:rp:)", block=True), group=-1)
+        pattern=r"^(?:protect:live:report|protect:export(?:$|:)|protect:rp:)", block=False), group=-1)
     application.add_handler(CommandHandler("x", protection.spam_command))
     application.add_handler(CommandHandler("spam", protection.spam_command))
     application.add_handler(
@@ -10442,7 +10443,7 @@ def register_handlers():
         group=0,
     )
     application.add_handler(
-        CallbackQueryHandler(protection.callback, pattern=r"^protect:", block=False),
+        CallbackQueryHandler(protection.callback, pattern=r"^protect:(?!(?:live:report$|export(?:$|:)|rp:))", block=False),
         group=0,
     )
     application.add_handler(

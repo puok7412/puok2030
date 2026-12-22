@@ -274,7 +274,7 @@ class ProtectionConsole:
         latest = {}
         for row in self.p.records.summaries():
             key = (row[1], row[3])
-            if key not in latest or row[2] >= latest[key][2]:
+            if key not in latest or (bool(row[6]), row[2]) >= (bool(latest[key][6]), latest[key][2]):
                 latest[key] = row
         for row in latest.values():
             iid, cid, _, _, detected, processed, pending = row
@@ -283,7 +283,9 @@ class ProtectionConsole:
             # durably by ProtectionRecords before presentation.  The dashboard
             # therefore has one invariant source: detected = processed + pending.
             target[3] += int(bool(detected) and not processed and not pending)
-            pending_bucket = int(bool(detected) and not bool(processed) and bool(pending))
+            pending_bucket = int(bool(pending))
+            if pending_bucket:
+                detected, processed = 1, 0
             for i, value in enumerate((detected, processed, pending_bucket)):
                 target[i] += value
         return counts
@@ -519,6 +521,12 @@ class ProtectionConsole:
     async def workspace(self, query, bot, uid):
         key = int(uid)
         lock = self.workspace_locks.setdefault(key, asyncio.Lock())
+        if len(self.workspace_locks) > 256:
+            for old_key, old_lock in list(self.workspace_locks.items()):
+                if old_key != key and not old_lock.locked() and not getattr(old_lock, "_waiters", None):
+                    self.workspace_locks.pop(old_key, None)
+                    if len(self.workspace_locks) <= 192:
+                        break
         async with lock:
             return await self._workspace_once(query, bot, uid)
 
