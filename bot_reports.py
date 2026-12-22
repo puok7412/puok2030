@@ -466,7 +466,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
     from collections import Counter, defaultdict
     from math import isfinite
     from group_protection import incident_pending, decision_explanation
-    from protection_console import fully_processed
+    from protection_console import fully_processed, case_facts, case_stamp
 
     start = datetime.combine(day, clock_time.min, RIYADH).timestamp()
     end = datetime.combine(day + timedelta(days=1), clock_time.min, RIYADH).timestamp()
@@ -491,11 +491,13 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
         cid, mid = item.get("chat_id"), item.get("message_id")
         if scope is not None and (type(cid) is not int or cid not in scope):
             continue
-        if type(cid) is not int or type(mid) is not int or mid <= 0:
-            missing["identity"] += 1
+        if item.get("record_excluded") or type(cid) is not int:
             continue
+        if type(mid) is not int or mid <= 0:
+            missing["identity"] += 1
+            mid = 0
         if scope is None or cid in scope:
-            originals[(cid, mid)].append((iid, item))
+            originals[(cid, mid, iid if not mid else "")].append((iid, item))
 
     metrics = ("detected", "notified", "reviewed", "deleted", "paired", "new_restrictions", "pending", "incomplete")
     rows = defaultdict(lambda: dict.fromkeys(metrics, 0))
@@ -504,17 +506,16 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
     restricted_accounts = set()
     details, processing = [], []
     review_known = completed_earlier = completed_unknown_detection = safe_excluded = 0
-    for (cid, mid), versions in originals.items():
-        _, item = max(versions, key=lambda row: (version_time(row[1]), str(row[0])))
+    for (cid, mid, _identity), versions in originals.items():
+        _, item = max(versions, key=lambda row: (case_stamp(row[1]), str(row[0])))
         observed = [stamp(record.get("at")) for _, record in versions]
         at = min((value for value in observed if value is not None), default=None)
         if at is None:
             missing["detection_time"] += 1
-        violation = item.get("decision") != "safe" and item.get("corrected_decision") != "safe"
+        violation, accounted, awaiting = case_facts(item)
         complete = fully_processed(item) and not incident_pending(item)
         lifetime["detected"] += int(violation)
-        from protection_console import case_facts
-        lifetime["paired"] += case_facts(item)[1]
+        lifetime["paired"] += accounted
 
         completions, action_times, notices, reviewers = [], defaultdict(list), [], set()
         review_signal = review_dated = False
@@ -570,7 +571,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
         deleted = result.get("delete") is True and not item.get("delete_confirmed_absent") and within(min(action_times["delete"], default=None))
         restricted = (result.get("restrict") is True and not item.get("existing_restriction")
                       and within(min(action_times["restrict"], default=None)))
-        pending = new_case and incident_pending(item)
+        pending = new_case and awaiting
         incomplete = (item.get("decision") == "violation" and violation and not complete
                       and (new_case or reviewed or within(item.get("executed_at"))))
         flags = dict(detected=detected, notified=notified, reviewed=reviewed, deleted=deleted,
@@ -632,7 +633,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
     backup = protection.h.get("TG_BACKUP_CHAT_ID")
     lifetime["network_groups"] = sum(cid != backup and cid in protection.armed and protection.mode(cid) == "ENFORCE"
                                      for cid in protection.console.groups() if scope is None or cid in scope)
-    details.sort(key=lambda row: (row["at"], row["cid"], row["message_id"]))
+    details.sort(key=lambda row: (row["at"] or 0, row["cid"], row["message_id"]))
     processing.sort(key=lambda row: (row["completed_at"], row["cid"], row["message_id"]))
     count, processing_count = len(details), len(processing)
     limit = DETAILED_DETAIL_LIMIT if detailed else DAILY_DETAIL_LIMIT
@@ -680,18 +681,20 @@ def daily_protection_data(protection, day, *, state=None, scope=None, detailed=F
     deleted_messages = set()
     paired_messages = set()
     for iid, item in state.get("incidents", {}).items():
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get("record_excluded"):
             continue
         cid, mid, uid = item.get("chat_id"), item.get("message_id"), item.get("user_id")
-        if cid is None or mid is None:
+        if cid is None:
             continue
+        mid = mid or 0
         if scope is not None and cid not in scope:
             continue
         event = events.get(iid, {})
         result = item.get("results", {})
         at, decided, executed = item.get("at"), item.get("decided_at"), item.get("executed_at")
         action_at = item.get("confirmed_action_at", {})
-        detected = within(at) and item.get("decision") != "safe" and item.get("corrected_decision") != "safe"
+        from protection_console import case_facts
+        detected = within(at) and case_facts(item)[0]
         sent_at = item.get("notice_accepted_at")
         # Old records without acceptance time are estimated only from the
         # original event date, explicitly disclosed in the report.
@@ -711,9 +714,9 @@ def daily_protection_data(protection, day, *, state=None, scope=None, detailed=F
         deleted = result.get("delete") is True and not item.get("delete_confirmed_absent") and within(action_at.get("delete", executed))
         existing = item.get("existing_restriction") is True or item.get("status") == "deleted_existing_restriction"
         restricted = result.get("restrict") is True and not existing and within(action_at.get("restrict", executed))
-        from protection_console import fully_processed
+        from protection_console import fully_processed, case_facts, case_stamp
         paired = fully_processed(item) and within(max(action_at.get("delete", executed) or 0, action_at.get("restrict", executed) or 0))
-        pending = incident_pending(item) and isinstance(at, (int, float)) and at < end
+        pending = bool(case_facts(item)[2]) and isinstance(at, (int, float)) and at < end
         incomplete = item.get("decision") == "violation" and item.get("corrected_decision") != "safe" and (within(decided) or within(executed)) and (
             result.get("delete") is not True or result.get("restrict") is not True
             or item.get("status") in ("action_incomplete", "action_uncertain"))

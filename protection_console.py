@@ -57,8 +57,10 @@ def fully_processed(item):
 
 def case_facts(item):
     from group_protection import incident_pending
-    return (int(item.get("corrected_decision") != "safe" and item.get("decision") != "safe"),
-            int(fully_processed(item) or ((item.get("administrative_closure") or {}).get("verdict") == "violation" and (item.get("administrative_closure") or {}).get("phase") == "committed")), int(incident_pending(item)))
+    if item.get("record_excluded") or (item.get("corrected_decision") or item.get("decision")) == "safe":
+        return (0, 0, 0)
+    pending = int(incident_pending(item))
+    return (1, 1-pending, pending)
 
 
 def case_stamp(item):
@@ -271,23 +273,16 @@ class ProtectionConsole:
 
     def stats(self):
         counts = {}
-        latest = {}
+        # ProtectionRecords owns normalization, exclusions and deduplication.
+        # Do not independently collapse message IDs or infer completed actions.
         for row in self.p.records.summaries():
-            key = (row[1], row[3])
-            if key not in latest or (bool(row[6]), row[2]) >= (bool(latest[key][6]), latest[key][2]):
-                latest[key] = row
-        for row in latest.values():
             iid, cid, _, _, detected, processed, pending = row
             target = counts.setdefault(int(cid), [0, 0, 0, 0])
-            # Legacy detected/unprocessed/non-pending summaries are reconciled
-            # durably by ProtectionRecords before presentation.  The dashboard
-            # therefore has one invariant source: detected = processed + pending.
-            target[3] += int(bool(detected) and not processed and not pending)
-            pending_bucket = int(bool(pending))
-            if pending_bucket:
-                detected, processed = 1, 0
-            for i, value in enumerate((detected, processed, pending_bucket)):
+            for i, value in enumerate((detected, processed, pending)):
                 target[i] += value
+            if detected != processed + pending:
+                target[3] += 1
+                self.h["logger"].error("security_counter_invariant iid=%s cid=%s", iid, cid)
         return counts
 
     def global_metrics(self):
@@ -319,7 +314,7 @@ class ProtectionConsole:
         data["network_groups"] = self.network_groups()
         data["unaccounted"] = sum(counts.get(cid, [0, 0, 0, 0])[3] for cid in scope if len(counts.get(cid, [])) > 3)
         if central_scope:
-            data["pending"] = sum(counts.get(cid, [0, 0, 0])[2] for cid in central_scope)
+            data["pending"] = sum(counts.get(cid, [0, 0, 0])[2] for cid in scope)
             data["central_groups"] = sorted(central_scope)
             enforcing = [cid for cid in central_scope if self.p.mode(cid) == "ENFORCE" and cid in self.p.armed]
             data["protection"] = "حماية فعلية" if len(enforcing) == len(central_scope) else "حماية جزئية" if enforcing else "مراقبة" if any(self.p.mode(cid) == "MONITOR" for cid in central_scope) else "متوقفة"
@@ -331,13 +326,8 @@ class ProtectionConsole:
                 data["delegate_name"] = self.p.actor_name(uid)
             data["delegate_role"] = self.h.get("_owner_display_role", lambda _: "الإدارة العليا")(uid) if self.h["_is_bot_owner"](uid) else "مشرف تنفيذي"
         cutoff = time.time() - 86400
-        recent = {}
-        for row in self.p.records.summaries():
-            if row[1] in scope and row[2] >= cutoff:
-                key = (row[1], row[3])
-                if key not in recent or row[2] > recent[key][2]:
-                    recent[key] = row
-        data["recent24"] = sum(row[4] for row in recent.values())
+        data["recent24"] = sum(row[4] for row in self.p.records.summaries()
+                               if row[1] in scope and row[2] >= cutoff)
         data["theme"] = self.panels().get(str(uid), {}).get("theme", "original")
         data["layout"] = self.panels().get(str(uid), {}).get("layout", "classic")
         return data

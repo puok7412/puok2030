@@ -612,25 +612,14 @@ def explicit_abuse_verdict(text, profile, enabled):
 
 
 def incident_pending(item):
-    # A moderator's historical disposition is separate from Telegram execution.
-    # Once the local state commit succeeds, the UI may close the historical case
-    # immediately; the remote Telegram checkpoint continues asynchronously.
+    if item.get("record_excluded") or (item.get("corrected_decision") or item.get("decision")) == "safe":
+        return False
     closure = item.get("administrative_closure") or {}
-    if (closure.get("kind") in ("historical_verdict_only", "legacy_administrative_reconciliation")
-            and closure.get("phase") == "committed"):
+    if closure.get("kind") == "historical_verdict_only" and closure.get("phase") == "committed" and closure.get("verdict") == "violation" and closure.get("remote_confirmed") is True:
         return False
-    if item.get("context_resolution_saved") and item.get("context_resolved_proof") == item.get("proof"):
+    if item.get("context_resolution_saved") and item.get("context_resolved_proof") == item.get("proof") and item.get("decision") == "violation":
         return False
-    if item.get("corrected_decision") == "safe":
-        return (item.get("correction_status") == "review_current_restrictions_required"
-                and item.get("results", {}).get("restrict") is True)
-    if item.get("decision") == "safe":
-        return False
-    return not item.get("decision") or (
-        item.get("decision") == "violation" and (
-            any(item.get("results", {}).get(key) is not True for key in ("delete", "restrict"))
-            or any(value is not True for value in item.get("context_delete_results", {}).values()))
-    )
+    return not (item.get("decision") == "violation" and all(item.get("results", {}).get(k) is True for k in ("delete", "restrict")) and all(v is True for v in item.get("context_delete_results", {}).values()))
 
 
 def decision_explanation(reason):
@@ -3412,7 +3401,7 @@ class GroupProtection:
         async with lock:
             # A waiting callback must use the canonical, freshly saved record.
             incident = (self.state() or {}).get("incidents", {}).get(iid)
-            if not incident or incident.get("proof") != expected_proof:
+            if not incident or self.records.is_excluded(iid) or incident.get("proof") != expected_proof:
                 return False
             if incident.get("context_resolved_by") or (incident.get("administrative_closure") or {}).get("remote_confirmed") is True:
                 return False
@@ -4054,10 +4043,10 @@ class GroupProtection:
                  *[html.escape(line) for line in action_lines]]
         if item.get("target_is_admin"):
             lines.append("⚠️ المخالفة صادرة من حساب مشرف؛ إزالة الإشراف مسؤولية الإدارة.")
-        if item.get("decision"):
+        if item.get("corrected_decision") or item.get("decision"):
             if item.get("status") == "protected_account_no_action":
                 lines.append("لم تنفذ عقوبة: الحساب مستثنى من الحماية.")
-            lines.append("القرار: " + ("محتوى سليم" if item.get("decision") == "safe" else "محتوى مخالف"))
+            lines.append("القرار: " + ("محتوى سليم" if (item.get("corrected_decision") or item.get("decision")) == "safe" else "محتوى مخالف"))
         if not self.review_complete(item):
             lines[0] = "<b>🚨 OK | مخالفات تتطلب تدخلك</b>" if not item.get("decision") else lines[0]
         if item.get("actor_id"):
@@ -4371,14 +4360,14 @@ class GroupProtection:
         parent = self.state().get("incidents", {}).get(iid) if self.state() else None
         if parent and not (self.appeal_authorized(actor, parent, appeal_ticket) if appeal_ticket is not None else (await self.central(bot, actor) or await self.authorized(bot, actor, parent["chat_id"], group_only=True, capability="decide"))):
             return
-        if not parent or parent.get("corrected_decision") == decision:
+        if not parent or self.records.is_excluded(iid) or parent.get("corrected_decision") == decision:
             return
         lock = self.decision_locks.setdefault(iid, asyncio.Lock())
         if lock.locked():
             await query.message.reply_text("الطلب قيد التنفيذ؛ لا تصحيح متزامن.")
             return
         async with lock:
-            if parent.get("corrected_decision") == decision:
+            if self.records.is_excluded(iid) or parent.get("corrected_decision") == decision:
                 return
             parent["cancelled"] = True
             parent.setdefault("corrections", []).append(
@@ -6693,43 +6682,27 @@ class GroupProtection:
                     and (item.get("source") or {}).get("generation") == self.generation)
 
     async def review_case_rows(self, bot, uid, scope=0, bucket="p"):
-        """Single source of truth for the review counter, page and bulk action.
-
-        Anything shown as pending to this actor is returned here.  This prevents
-        the panel from saying e.g. 49 while the bulk button sees only 1.
-        """
-        decide_scope = await self.pending_scope(bot, uid, "decide") if bucket == "p" else set()
-        execute_scope = await self.pending_scope(bot, uid, "execute") if bucket in ("p", "r") else set()
-        allowed = decide_scope | execute_scope if bucket == "p" else execute_scope
+        """Canonical index queue; cold evidence is loaded only by the worker."""
+        decide = await self.console.allowed(bot, uid, "decide") if bucket == "p" else set()
+        execute = await self.console.allowed(bot, uid, "execute")
+        hot = (self.state() or {}).get("incidents", {})
         rows = []
         for row in self.records.summaries():
-            if (scope and row[1] != scope) or row[1] not in allowed:
+            if not row[6] or (scope and row[1] != scope) or row[1] not in decide | execute:
                 continue
-            # The archive index already stores the durable pending bit.  Never
-            # resurrect detected=1/processed=0/pending=0 legacy rows here: that
-            # was the source of the phantom review count (e.g. the recurring 45)
-            # and it also forced a remote archive download for every old record.
-            if not bool(row[6]):
+            item = hot.get(row[0])
+            saved = bool(item.get("decision") or item.get("corrected_decision")) if item else None
+            if item and ((saved and row[1] not in execute) or (not saved and (bucket != "p" or row[1] not in decide))):
                 continue
-            item = await self.records.incident(bot, row[0], activate=False)
-            if not item or item.get("corrected_decision") == "safe" or not incident_pending(item):
-                continue
-            saved = bool(item.get("decision") or item.get("corrected_decision"))
-            if saved and row[1] not in execute_scope:
-                continue
-            if not saved and (bucket != "p" or row[1] not in decide_scope):
+            if not item and bucket == "r":
                 continue
             rows.append((row, item, saved))
-        rows.sort(key=lambda entry: (entry[0][2], entry[0][0]), reverse=True)
-        return rows
+        return sorted(rows, key=lambda entry: (entry[0][2], entry[0][0]), reverse=True)
 
     async def all_review_cases(self, bot, uid, scope=0, bucket="p"):
-        """Return exactly the same pending cases represented by the review page."""
-        rows = await self.review_case_rows(bot, uid, scope, bucket)
-        return [(item["id"], item.get("proof"), saved) for _row, item, saved in rows]
+        return [(row[0], None, None) for row, _item, _saved in await self.review_case_rows(bot, uid, scope, bucket)]
 
     async def executable_review_cases(self, bot, uid, scope=0):
-        # Preserve the existing API while using the same exact eligibility.
         return await self.all_review_cases(bot, uid, scope, "p")
 
     async def run_historical_disposition(self, bot, uid, job_key, snapshot, chat_id, scope):
@@ -6759,15 +6732,13 @@ class GroupProtection:
     async def run_casebatch(self, bot, uid, job_key, snapshot, chat_id, scope):
         """Approve every case represented by the pending counter.
 
-        Verifiable sources are executed against Telegram. Missing/unverifiable
-        sources are closed administratively without fabricating Telegram action
-        success, so stale records cannot keep the review counter permanently open.
+        Only eligible verified sources are executed. Unverified records remain
+        visible for individual review; no automatic administrative verdict.
         """
         total = len(snapshot)
         completed = administratively_closed = failed = 0
         progress = None
         last_report = 0.0
-        closures = []
 
         def progress_text(done):
             percent = min(100, done * 100 // max(total, 1))
@@ -6776,31 +6747,8 @@ class GroupProtection:
                     f"<b>{percent}%</b>\n\n"
                     f"📋 تمت معالجة: {done}/{total}\n"
                     f"🟢 تنفيذ مؤكد: {completed}\n"
-                    f"🗃️ حسم إداري: {administratively_closed}\n"
+                    f"🗃️ سبق حسمها: {administratively_closed}\n"
                     f"⚠️ تعذر الحسم: {failed}")
-
-        def admin_close(item, reason):
-            nonlocal administratively_closed
-            now = time.time()
-            if not item.get("decision"):
-                item["decision"] = "violation"
-                item["decided_at"] = now
-                item["decided_by"] = uid
-            item["administrative_closure"] = {
-                "closed": True, "phase": "checkpoint_pending", "remote_confirmed": False,
-                "actor_id": uid, "at": now, "kind": "historical_verdict_only",
-                "verdict": "violation", "reason": reason,
-                "telegram_delete_verified": item.get("results", {}).get("delete") is True,
-                "telegram_restrict_verified": item.get("results", {}).get("restrict") is True,
-                "prior_status": item.get("status"), "proof": item.get("proof"),
-            }
-            item.setdefault("batch_history", []).append({
-                "operation": "approve_all_admin_close", "actor_id": uid, "at": now,
-                "reason": reason, "telegram_actions_fabricated": False,
-            })
-            closures.append(item)
-            administratively_closed += 1
-            self.queue_review_refresh(bot, item)
 
         deferred = self.h.get("_REMOTE_CHECKPOINT_DEFERRED")
         deferred_token = deferred.set(True) if deferred is not None else None
@@ -6814,45 +6762,29 @@ class GroupProtection:
             for index, (iid, proof, saved) in enumerate(snapshot, 1):
                 try:
                     item = await self.records.incident(bot, iid)
-                    if not item:
+                    if not item or self.records.is_excluded(iid):
                         failed += 1
+                    elif not incident_pending(item):
+                        administratively_closed += 1  # already resolved, not a new execution
                     else:
-                        closure = item.get("administrative_closure") or {}
-                        committed_closed = (closure.get("kind") == "historical_verdict_only"
-                                            and closure.get("phase") == "committed"
-                                            and closure.get("remote_confirmed") is True)
-                        legacy_gap = (not incident_pending(item) and not committed_closed
-                                      and item.get("corrected_decision") != "safe"
-                                      and item.get("decision") != "safe")
-                        if legacy_gap:
-                            admin_close(item, "legacy_unreconciled_record")
-                            continue
-                        if not incident_pending(item):
-                            completed += 1
-                            continue
+                        saved = bool(item.get("decision") or item.get("corrected_decision"))
                         if not await self.authorized(bot, uid, item["chat_id"], group_only=True,
                                                      capability="execute" if saved else "decide"):
                             failed += 1
                             continue
-                        source = self.sources.get(f"{item['chat_id']}:{item['message_id']}") or {}
-                        live_source = bool(
-                            proof and item.get("proof") == proof
-                            and source.get("proof") == proof
-                            and (item.get("source") or {}).get("generation") == self.generation
-                            and not item.get("target_is_admin")
-                            and self.mode(item["chat_id"]) == "ENFORCE"
-                            and self.incident_sample(item)
-                        )
-                        if live_source and not item.get("uncertain_operations") and item.get("status") not in (
-                                "processing", "action_uncertain", "protected_account_no_action", "safe_no_action"):
+                        if not await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
+                            failed += 1
+                            continue
+                        if self.casebatch_ready(item, saved) and self.mode(item["chat_id"]) == "ENFORCE":
                             await self.decide(bot, item, "violation", uid, retry_partial=saved)
                             fresh = (self.state() or {}).get("incidents", {}).get(iid) or item
                             if not incident_pending(fresh):
                                 completed += 1
                             else:
-                                admin_close(fresh, "telegram_execution_incomplete")
+                                failed += 1
                         else:
-                            admin_close(item, "source_missing_or_unverifiable")
+                            failed += 1
+                            self.h["logger"].info("security_casebatch_manual_review iid=%s reason=source_or_eligibility", iid)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -6868,26 +6800,6 @@ class GroupProtection:
                     last_report = time.monotonic()
                 await asyncio.sleep(0)
 
-            if closures:
-                saved_remote = False
-                try:
-                    # Persist locally immediately and coalesce the remote Telegram
-                    # checkpoint in the existing background backup worker.  The
-                    # moderation UI must not wait tens of seconds for a 1-2 MB
-                    # Telegram document upload.
-                    saved_remote = await self.persist(bot, wait_remote=False)
-                except Exception as exc:
-                    self.h["logger"].warning("security_casebatch_checkpoint_failed type=%s", type(exc).__name__)
-                if saved_remote:
-                    stamp = time.time()
-                    for item in closures:
-                        (item.get("administrative_closure") or {}).update(
-                            phase="committed", remote_confirmed=False, committed_at=stamp)
-                    await self.persist(bot, wait_remote=False)
-                else:
-                    failed += len(closures)
-                    administratively_closed = 0
-
             try:
                 await self.console.update_panel(bot, uid)
             except Exception as exc:
@@ -6897,7 +6809,7 @@ class GroupProtection:
             final = ("🛡️ <b>OK | مركز الرصد والحماية</b>\n\n"
                      f"✅ تم حسم: {completed + administratively_closed} من {total}\n"
                      f"🟢 تنفيذ مؤكد على تيليجرام: {completed}\n"
-                     f"🗃️ حسم إداري لأصول مفقودة/غير قابلة للتنفيذ: {administratively_closed}\n"
+                     f"🗃️ حالات سبق حسمها: {administratively_closed}\n"
                      f"⚠️ تعذر الحسم: {failed}\n"
                      f"📊 المتبقي في عداد المراجعة: {remaining}")
             keyboard = self.markup([[("فتح المراجعة", f"protect:cases:p:0:{scope}")], [("لوحة الحماية", "protect:home")]])
@@ -6932,22 +6844,8 @@ class GroupProtection:
             await query.answer("لم تتأكد صلاحية الاعتماد أو التنفيذ المطلوبة لهذه الحالات", show_alert=True)
             return
 
-        # Fast index-first rendering.  Opening a list must never wait for cold
-        # Telegram archive bodies.  The archive summary contains the durable
-        # pending/processed flags and is enough to draw the list immediately;
-        # the full incident body is fetched only after a specific case is opened.
-        if bucket == "p":
-            # Display only locally authorized index entries; execution still
-            # uses review_case_rows and live authorization on the actual case.
-            records = [row for row in self.records.summaries()
-                       if row[1] in allowed and (not scope or row[1] == scope) and bool(row[6])]
-            records.sort(key=lambda row: (row[2], row[0]), reverse=True)
-        elif bucket == "r":
-            # Intervention cases need the saved-decision distinction which is
-            # not encoded in the compact archive index, so retain the strict
-            # verifier for this less common queue.
-            review_entries = await self.review_case_rows(bot, uid, scope, bucket)
-            records = [row for row, _item, _saved in review_entries]
+        if bucket in ("p", "r"):
+            records = [row for row, _item, _saved in await self.review_case_rows(bot, uid, scope, bucket)]
         else:
             records = [row for row in self.records.summaries()
                        if row[1] in allowed and (not scope or row[1] == scope) and not bool(row[6])]
@@ -6967,6 +6865,8 @@ class GroupProtection:
                 label = "تحتاج تدخلاً إدارياً"
             rows.append([(f"{self.group_title(row[1])[:25]} · {label}", f"protect:case:{iid}:{bucket}:{page}:{scope}")])
 
+        if bucket == "h" and self.h["_is_bot_owner"](uid):
+            rows.append([("السجلات المستبعدة", "protect:record_list:0")])
         if bucket == "p" and records:
             rows.insert(0, [(f"✅ اعتماد ومعالجة الجميع ({len(records)})", f"protect:casebatch:{bucket}:{scope}")])
         elif bucket == "r":
@@ -7013,14 +6913,17 @@ class GroupProtection:
         if can_act and incident_pending(item) and (self.mode(item["chat_id"]) != "OFF" or self.historical_source_missing(item)):
             if not item.get("decision") and not item.get("corrected_decision") and not (item.get("administrative_closure") or {}).get("verdict"):
                 rows.append([("🛡️ محتوى مخالف", f"protect:ca:{iid}:v:{token}"), ("✅ محتوى سليم", f"protect:ca:{iid}:s:{token}")])
-        if incident_pending(item) and self.mode(item["chat_id"]) != "OFF" and await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
+        if (incident_pending(item) or (item.get("corrected_decision") == "safe" and item.get("correction_status") == "review_current_restrictions_required")) and self.mode(item["chat_id"]) != "OFF" and await self.authorized(bot, uid, item["chat_id"], group_only=True, capability="execute"):
             if item.get("corrected_decision") == "safe":
                 rows.append([("رفع القيد", f"protect:ca:{iid}:u:{token}")])
             elif (item.get("decision") == "violation" and
                   self.casebatch_ready(item, True)):
                 rows.append([("🔄 إعادة محاولة الإجراء", f"protect:ca:{iid}:r:{token}")])
-        if incident_pending(item) and item.get("corrected_decision") == "safe":
+        if item.get("corrected_decision") == "safe" and item.get("correction_status") == "review_current_restrictions_required":
             text += "\nالرسالة سليمة؛ تحقق من القيود المتبقية وقرارات المجموعة قبل رفعها."
+        if self.h["_is_bot_owner"](uid):
+            excluded = self.records.is_excluded(iid)
+            rows.append([("♻️ استعادة السجل" if excluded else "🗑️ استبعاد السجل", f"protect:record_manage:{iid}")])
         rows.append([("رجوع إلى نفس الصفحة", f"protect:cases:{bucket}:{page}:{scope}")])
         if (self.incident_sample(item) or item.get("review_evidence") or {}).get("attachments") or item.get("review_photo_id"):
             attached = await self.send_review_photo(bot, uid, item)
@@ -7624,6 +7527,38 @@ class GroupProtection:
 
     async def _callback(self, query, context, uid, data, *, notice=""):
         action = data[1]
+        if action in ("record_manage", "record_apply", "record_list"):
+            if not self.h["_is_bot_owner"](uid):
+                return
+            bot = context.bot
+            if action == "record_list":
+                page = max(0, int(data[2]))
+                ids = sorted(k for k,v in self.records.management().items() if v.get("excluded"))
+                rows = [[(iid, f"protect:record_manage:{iid}")] for iid in ids[page*8:page*8+8]]
+                if page: rows.append([("السابق", f"protect:record_list:{page-1}")])
+                if (page+1)*8 < len(ids): rows.append([("التالي", f"protect:record_list:{page+1}")])
+                rows.append([("رجوع", "protect:home")])
+                return await self.h["_panel_replace"](query, f"السجلات المستبعدة: {len(ids)}", reply_markup=self.markup(rows))
+            iid = data[2]
+            item = await self.records.incident(bot, iid, activate=False)
+            if not item: return
+            excluded = self.records.is_excluded(iid)
+            if action == "record_manage":
+                op = "restore" if excluded else "exclude"
+                return await self.h["_panel_replace"](query, "تأكيد استعادة السجل؟" if excluded else "تأكيد استبعاد سجل خاطئ أو مكرر؟ لا يرفع القيد ولا يحذف القرينة أو المعرفة.", reply_markup=self.markup([[ ("تأكيد", f"protect:record_apply:{iid}:{op}") ], [("رجوع", "protect:home")]]))
+            op = data[3]
+            if op not in ("restore", "exclude") or excluded == (op == "exclude"): return
+            lock = self.decision_locks.setdefault(iid, asyncio.Lock())
+            async with lock:
+                if self.records.is_excluded(iid) == (op == "exclude"): return
+                entry = self.records.management().setdefault(iid, {})
+                old = copy.deepcopy(entry)
+                entry.update(excluded=op == "exclude", actor_id=uid, at=time.time(), reason="administrative_record_management")
+                entry.setdefault("history", []).append({"operation":op,"actor_id":uid,"at":entry["at"]})
+                if not await self.persist(bot, wait_remote=False):
+                    entry.clear(); entry.update(old)
+                    return await self.h["_panel_replace"](query, "تعذر حفظ القرار محلياً.", reply_markup=self.markup([[ ("رجوع", "protect:home") ]]))
+            return await self.h["_panel_replace"](query, "تم حفظ القرار محلياً وتحديث الإحصائيات؛ النسخ البعيد مجدول.", reply_markup=self.markup([[ ("السجلات المستبعدة", "protect:record_list:0") ], [("رجوع", "protect:home")]]))
         central = await self.central(context.bot, uid)
         if not self.h["_is_bot_owner"](uid):
             review_actions = {"home", "cases", "case", "ca", "casebatch", "casebatch_apply", "histbatch", "histbatch_apply", "export", "open", "ack", "decision", "resume", "forwardreport", "close_ui"}
@@ -7767,7 +7702,7 @@ class GroupProtection:
                 if not candidates:
                     return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "لا توجد حالات معلقة ضمن هذا النطاق.")
                 self.pending[key] = {"items": candidates, "expires": time.monotonic()+300}
-                return await self.h["_panel_replace"](query, f"🛡️ اعتماد ومعالجة جميع الحالات المعلقة ({len(candidates)})؟\nسيُنفذ الإجراء على الحالات القابلة للتنفيذ، وتُحسم إدارياً الحالات التي فُقد أصلها حتى لا يبقى العداد معلقاً.", reply_markup=self.markup([[ ("✅ اعتماد الجميع", f"protect:casebatch_apply:{bucket}:{scope}") ], [("↩️ رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
+                return await self.h["_panel_replace"](query, f"🛡️ اعتماد ومعالجة جميع الحالات المعلقة ({len(candidates)})؟\nسيُنفذ الإجراء على الحالات القابلة للتنفيذ، وتبقى الحالات غير المؤكدة للمراجعة الفردية دون اعتماد وهمي.", reply_markup=self.markup([[ ("✅ اعتماد الجميع", f"protect:casebatch_apply:{bucket}:{scope}") ], [("↩️ رجوع", f"protect:cases:{bucket}:0:{scope}")]]))
             snapshot = self.pending.pop(key, None)
             if not snapshot or snapshot.get("expires", 0) < time.monotonic():
                 return await self.cases_page(query, context.bot, uid, bucket, 0, scope, "انتهت مهلة التأكيد، افتح اعتماد الدفعة مجدداً.")

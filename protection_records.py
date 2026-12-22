@@ -69,42 +69,53 @@ class ProtectionRecords:
         """
         return self.p.initialized().setdefault("record_summary_overrides", {})
 
+    def management(self):
+        return self.p.initialized().setdefault("record_management", {})
+
+    def is_excluded(self, iid):
+        return bool(self.management().get(iid, {}).get("excluded"))
+
     def reconcile_legacy_summary_gaps(self):
-        overrides = self.summary_overrides()
-        changed = 0
-        now = time.time()
-        for row in list(self.summaries(raw=True)):
-            iid, _cid, _stamp, _mid, detected, processed, pending = row
-            if detected and not processed and not pending and iid not in overrides:
-                overrides[iid] = {
-                    "processed": 1, "pending": 0,
-                    "kind": "legacy_administrative_reconciliation", "at": now,
-                }
-                changed += 1
-        return changed
+        # Never infer a completed action from missing flags.
+        return 0
+
+    @staticmethod
+    def normalized_row(row):
+        row = list(row)
+        detected, processed, pending = map(bool, row[4:7])
+        # An ambiguous or incomplete legacy outcome is never a success.
+        row[4:7] = [int(detected), int(detected and processed and not pending),
+                    int(detected and (pending or not processed))]
+        return row
+
+    @staticmethod
+    def case_key(row):
+        # Missing message IDs cannot identify duplicates.
+        return (row[1], row[3]) if row[3] else (row[1], row[0])
 
     def summaries(self, *, raw=False):
         from protection_console import case_facts, case_stamp
         hot = (self.p.state() or {}).get("incidents", {})
         excluded = self.exclusions()
         seen = set(hot)
-        overrides = {} if raw else self.summary_overrides()
-        def projected(row):
-            row = list(row)
-            override = overrides.get(row[0])
-            if isinstance(override, dict):
-                if override.get("processed") is not None:
-                    row[5] = int(bool(override.get("processed")))
-                if override.get("pending") is not None:
-                    row[6] = int(bool(override.get("pending")))
-            return row
+        latest = {}
+        def add(row):
+            if self.is_excluded(row[0]):
+                return
+            row = self.normalized_row(row)
+            key = self.case_key(row)
+            if key not in latest or (row[2], row[0]) > (latest[key][2], latest[key][0]):
+                latest[key] = row
         for ref in reversed(self.metadata()):
-            for row in ref["cases"]:
-                if row[0] not in seen and excluded.get(row[0]) != ref["sha256"]:
-                    seen.add(row[0])
-                    yield projected(row)
+            for original in ref["cases"]:
+                iid = original[0]
+                if iid in seen or excluded.get(iid) == ref["sha256"]:
+                    continue
+                seen.add(iid)
+                add(original)
         for iid, item in hot.items():
-            yield [iid, item["chat_id"], case_stamp(item), item.get("message_id", 0), *case_facts(item)]
+            add([iid, item["chat_id"], case_stamp(item), item.get("message_id", 0), *case_facts(item)])
+        yield from latest.values()
 
     def cached(self, kind, key):
         override = (self.p.state() or {}).get("record_overrides", {}).get(f"{kind}:{key}")
@@ -155,16 +166,6 @@ class ProtectionRecords:
         if self.exclusions().get(iid) == ref["sha256"]:
             return None
         item = copy.deepcopy(data["incidents"][iid])
-        override = self.summary_overrides().get(iid)
-        if isinstance(override, dict) and override.get("processed"):
-            closure = item.setdefault("administrative_closure", {})
-            closure.update({
-                "closed": True, "phase": "committed", "remote_confirmed": True,
-                "kind": override.get("kind", "legacy_administrative_reconciliation"),
-                "verdict": "violation", "at": override.get("at") or time.time(),
-                "reason": "legacy_summary_reconciled",
-            })
-            item.setdefault("decision", "violation")
         if activate:
             # Exception overlay prevents double counting across hot/cold pages.
             state.setdefault("incidents", {})[iid] = item
@@ -183,7 +184,7 @@ class ProtectionRecords:
                 if iid in seen:
                     continue
                 seen.add(iid)
-                if (row[1] == cid and iid not in hot and self.exclusions().get(iid) != ref["sha256"]
+                if (row[1] == cid and not self.is_excluded(iid) and iid not in hot and self.exclusions().get(iid) != ref["sha256"]
                         and f"|{iid}|" in ref.get("notice_ids", "")):
                     chosen.append((iid, ref))
                     if len(chosen)>=limit: break
@@ -220,7 +221,8 @@ class ProtectionRecords:
 
     async def report_state(self, bot, scope=None, *, incidents_only=False):
         state = self.p.state() or {}
-        merged = dict(state.get("incidents", {}))
+        canonical = {row[0] for row in self.summaries() if scope is None or row[1] in scope}
+        merged = {iid:item for iid,item in state.get("incidents", {}).items() if iid in canonical}
         models = {} if incidents_only else dict(state.get("models", {}))
         entries = {} if incidents_only else dict(self.p.knowledge().get("entries", {}))
         excluded = self.exclusions()
@@ -229,7 +231,7 @@ class ProtectionRecords:
                 continue
             data = await self.load(bot, ref)
             for iid, item in data["incidents"].items():
-                if iid not in merged and excluded.get(iid) != ref["sha256"] and (scope is None or item["chat_id"] in scope):
+                if iid in canonical and iid not in merged and excluded.get(iid) != ref["sha256"] and (scope is None or item["chat_id"] in scope):
                     merged[iid] = item
             if not incidents_only:
                 for key, model in data["models"].items():
