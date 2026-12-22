@@ -6581,7 +6581,7 @@ class GroupProtection:
             if (not row[6] and not legacy_gap) or (scope and row[1] != scope):
                 continue
             item = await self.records.incident(bot, row[0], activate=False)
-            if not item or item.get("corrected_decision"):
+            if not item or self.records.is_excluded(row[0]) or item.get("corrected_decision"):
                 continue
             # Re-evaluate old summary rows with the current pending logic. This
             # makes historical detected-but-unaccounted cases reachable instead
@@ -6618,7 +6618,7 @@ class GroupProtection:
         changes = []
         for iid, proof in snapshot:
             item = await self.records.incident(bot, iid)
-            if not item:
+            if not item or self.records.is_excluded(iid):
                 continue
             legacy_gap = proof is None
             if proof is not None and item.get("proof") != proof:
@@ -6886,6 +6886,8 @@ class GroupProtection:
         if bucket == "h" and self.h["_is_bot_owner"](uid):
             rows.append([("السجلات المستبعدة", "protect:record_list:0")])
         if bucket == "p" and records:
+            if self.h["_is_bot_owner"](uid):
+                rows.append([("🗃️ مراجعة وإغلاق الحالات التاريخية", f"protect:histbatch:p:{scope}")])
             rows.insert(0, [(f"✅ اعتماد ومعالجة الجميع ({len(records)})", f"protect:casebatch:{bucket}:{scope}")])
         elif bucket == "r":
             ready = await self.all_review_cases(bot, uid, scope, bucket)
@@ -6907,7 +6909,8 @@ class GroupProtection:
                    "👇 اختر الحالة من الأزرار لعرض الأدلة واتخاذ القرار.")
         if notice:
             summary += f"\nℹ️ {notice}"
-        await self.h["_panel_replace"](query, summary, reply_markup=self.markup(rows))
+        if not await self.h["_panel_replace"](query, summary, reply_markup=self.markup(rows)):
+            raise RuntimeError("security_cases_render_unconfirmed")
         self.h["logger"].info("security_cases_rendered uid=%s bucket=%s count=%s page=%s", uid, bucket, len(records), page)
 
     async def case_page(self, query, bot, uid, iid, bucket, page, scope=0):
@@ -7545,10 +7548,12 @@ class GroupProtection:
 
     async def _callback(self, query, context, uid, data, *, notice=""):
         action = data[1]
-        if action in ("record_manage", "record_apply", "record_list"):
+        if action in ("record_home", "record_manage", "record_apply", "record_list"):
             if not self.h["_is_bot_owner"](uid):
                 return
             bot = context.bot
+            if action == "record_home":
+                return await self.h["_panel_replace"](query, "إدارة السجلات | اختر المسار. الاستبعاد لا يحذف الأدلة ولا يرفع القيود.", reply_markup=self.markup([[ ("السجلات المعلقة", "protect:cases:p:0:0") ], [("سجل المعالجات", "protect:cases:h:0:0")], [("السجلات المستبعدة", "protect:record_list:0")], [("إغلاق إداري للحالات التاريخية", "protect:histbatch:p:0")], [("رجوع", "protect:home")]]))
             if action == "record_list":
                 page = max(0, int(data[2]))
                 ids = sorted(k for k,v in self.records.management().items() if v.get("excluded"))

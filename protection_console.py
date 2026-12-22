@@ -362,6 +362,7 @@ class ProtectionConsole:
                 rows.append([("📊 إصدار تقرير أمني 📅", "protect:live:report")])
             if self.h["_is_bot_owner"](uid):
                 rows.append([("👥 إدارة المشرفين", "protect:live:delegates")])
+                rows.append([("🗂️ إدارة السجلات", "protect:record_home")])
         if self.h.get("_support_allowed", lambda _: False)(uid):
             rows.append([("📨 إدارة طلبات الدعم التقني والاعتراض", "oks:staff")])
         # Retain the stable token needed to recover an uncertain panel send.
