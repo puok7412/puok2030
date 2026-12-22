@@ -36,7 +36,6 @@ from telegram import (
     InlineKeyboardButton,
     InputMediaPhoto,
     InputMediaVideo,
-    ChatPermissions as ChatPermissions,
 )
 from telegram.constants import ParseMode, ChatType
 from telegram.error import BadRequest, RetryAfter, NetworkError, TimedOut
@@ -289,6 +288,10 @@ def _is_security_panel_owner(user_id):
 _SAVE_DEBOUNCE = float(
     os.getenv("SAVE_DEBOUNCE_SEC", "1.0")
 )  # يمكنك ضبطها مثلاً إلى 0.3
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
 def ksa_time(dt: datetime) -> str:
@@ -828,8 +831,8 @@ def _stage_persist_snapshot(data: Dict[str, Any], *, verify_metadata=False):
                 exp = rec.get("expires")
                 if isinstance(exp, str):
                     exp = datetime.fromisoformat(exp.replace("Z", "+00:00"))
-                if isinstance(exp, datetime) and exp.tzinfo is not None:
-                    exp = exp.astimezone(timezone.utc).replace(tzinfo=None)
+                if isinstance(exp, datetime):
+                    exp = _as_utc(exp)
                 if exp is not None:
                     rec["expires"] = exp
         if bucket == "active_rebroadcasts":
@@ -1941,7 +1944,7 @@ async def chats_where_user_is_admin(
 def add_log(user_id: int, text: str) -> None:
     s = get_settings(user_id)
     logs = s.setdefault("logs", [])
-    logs.append({"ts": datetime.utcnow().isoformat(), "text": text})
+    logs.append({"ts": datetime.now(timezone.utc).isoformat(), "text": text})
     save_state()
 
 
@@ -2880,7 +2883,7 @@ def _user_has_active_grant(user_id: int) -> bool:
     if not g or g.get("used"):
         return False
     exp = g.get("expires")
-    return (exp is None) or (datetime.utcnow() <= exp)
+    return (exp is None) or (datetime.now(timezone.utc) <= _as_utc(exp))
 
 
 def _grant_active_for(user_id: int, chat_id: int) -> bool:
@@ -2890,7 +2893,7 @@ def _grant_active_for(user_id: int, chat_id: int) -> bool:
     if g.get("chat_id") != chat_id:
         return False
     exp = g.get("expires")
-    return (exp is None) or (datetime.utcnow() <= exp)
+    return (exp is None) or (datetime.now(timezone.utc) <= _as_utc(exp))
 
 
 globals()["_grant_active_for"] = _grant_active_for
@@ -2949,7 +2952,7 @@ async def start_publishing_session(user, context: ContextTypes.DEFAULT_TYPE, *, 
         g = temp_grants.get(user_id)
         if (
             g and not g.get("used")
-            and (not g.get("expires") or datetime.utcnow() <= g["expires"])
+            and (not g.get("expires") or datetime.now(timezone.utc) <= _as_utc(g["expires"]))
         ):
             sess.allowed_chats = {g["chat_id"]}
             sess.is_temp_granted = True
@@ -3067,7 +3070,7 @@ async def cmd_temp_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # إنشاء التصريح المؤقت
     token = secrets.token_urlsafe(16)
-    expires = datetime.utcnow() + timedelta(minutes=GRANT_TTL_MINUTES)
+    expires = datetime.now(timezone.utc) + timedelta(minutes=GRANT_TTL_MINUTES)
     start_tokens[token] = {"user_id": target.id, "chat_id": chat.id, "expires": expires}
     temp_grants[target.id] = {
         "chat_id": chat.id,
@@ -3144,7 +3147,7 @@ async def cmd_temp_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-    delay = max(0, int((expires - datetime.utcnow()).total_seconds()))
+    delay = max(0, int((expires - datetime.now(timezone.utc)).total_seconds()))
     try:
         context.application.job_queue.run_once(_delete_when_expired, when=delay)
     except Exception:
@@ -3218,7 +3221,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if datetime.utcnow() > rec["expires"]:
+    if datetime.now(timezone.utc) > _as_utc(rec["expires"]):
         await update.message.reply_text("⌛ انتهت صلاحية الرابط.")
         start_tokens.pop(token, None)
         temp_grants.pop(user.id, None)
@@ -3789,11 +3792,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         active_ids = [cid for cid in source_ids if cid not in s_user.get("disabled_chats", set())]
         page_count = max(1, (len(set(active_ids)) + 9) // 10)
         if not 0 <= page < page_count:
-            await query.answer("??? ?????? ?? ??? ?????.", show_alert=True)
+            await query.answer("رقم الصفحة خارج النطاق المتاح.", show_alert=True)
             return
         sess.picker_page = page
         await push_panel(
-            context, user_id, sess, "???? ??????? ?????????:",
+            context, user_id, sess, "اختر المجموعات المطلوبة:",
             reply_markup=build_chats_keyboard(active_ids, sess.chosen_chats, s_user, page),
         )
         sess.picker_msg_id = sess.panel_msg_id
@@ -6020,7 +6023,7 @@ async def health():
 
 @app.get("/uptime")
 async def uptime():
-    return {"ok": True, "ts": datetime.utcnow().isoformat()}
+    return {"ok": True, "ts": datetime.now(timezone.utc).isoformat()}
 
 
 @app.post("/webhook/{secret}")
@@ -6777,11 +6780,6 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         except Exception:
             pass
         return
-    if (
-        query.message.chat_id != query.from_user.id
-    ) or not await _can_use_admin_panel(context.bot, query.from_user.id):
-        await query.answer(_ADMIN_DENIED, show_alert=True)
-        return
     if data.startswith("panel:access") and (
         not _is_bot_owner(query.from_user.id)
         or query.message.chat_id != query.from_user.id
@@ -6820,8 +6818,6 @@ async def handle_control_buttons(update: Update, context: ContextTypes.DEFAULT_T
         else get_settings(user_id)
     )
 
-    if not await _can_use_admin_panel(context.bot, user_id):
-        return
 
     if data == "panel:service":
         status = "مقفل للتحويل" if _release_locked() else "التشغيل متاح"
@@ -8959,7 +8955,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                     )
                 )
             except TelegramError:
-                logger.warning("?? ??? ??????? ??? ???? ????? ?????? ?? ????????")
+                logger.warning("تعذر تثبيت رسالة النسخة الاحتياطية في مجموعة النسخ")
             description = _backup_description(
                 getattr(chat, "description", ""),
                 sent["file_id"],
@@ -9042,7 +9038,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                     protection.checkpoint_ack(bot, sent["lineage"], sent["revision"])
                 except Exception as exc:
                     logger.warning(
-                        "???? ????? ???? ??? ??????? (%s)",
+                        "تعذر تأكيد حفظ نقطة الاستعادة للحماية (%s)",
                         type(exc).__name__,
                     )
             if _STARTED:
@@ -9061,7 +9057,7 @@ async def backup_to_tg(bot, *, reason: str = "manual") -> bool:
                 try:
                     _schedule_backup_failure(application)
                 except Exception:
-                    logger.error("???? ????? ????? ?????? ????? ?????????")
+                    logger.error("تعذر جدولة إعادة محاولة النسخ الاحتياطي")
             return False
 
 
@@ -10600,38 +10596,6 @@ async def _retry_webhook_soon():
 
 
 # ======= استبدل حدث الإقلاع الحالي بهذا الإصدار المحسّن =======
-_BOT_PROFILE_DESCRIPTION = None
-
-async def _sync_bot_profile_description(bot, *, force=False):
-    """Keep Telegram's bot profile statistics on the same source as the security panel."""
-    global _BOT_PROFILE_DESCRIPTION
-    try:
-        metrics = protection.console.global_metrics()
-        description = (
-            "🛡️ مركز إدارة النشر وحماية المحتوى\n"
-            "📢 إدارة النشر والإعلان\n"
-            "📅 جدولة المنشورات والحملات\n"
-            "🗳️ الاستطلاعات وجمع الآراء\n"
-            "🔍 رصد المخالفات ومعالجتها\n"
-            "📊 الإحصائيات والتقارير الأمنية\n"
-            "🎧 مركز الدعم التقني\n\n"
-            f"🌐 المجموعات المحمية: {metrics['network_groups']}\n"
-            f"🔎 المخالفات المرصودة: {metrics['detected']}\n"
-            f"✅ المخالفات المعالجة: {metrics['processed']}\n"
-            f"⏳ بانتظار المراجعة: {metrics['pending']}\n\n"
-            "🔐 جميع الحقوق محفوظة © 2026\n"
-            "👤 أبَوًّ ثَاَمَرَ اَلَطَيَبَ"
-        )
-        if not force and description == _BOT_PROFILE_DESCRIPTION:
-            return True
-        await bot.set_my_description(description=description)
-        _BOT_PROFILE_DESCRIPTION = description
-        logger.info("bot_profile_description_sync_ok")
-        return True
-    except Exception as exc:
-        logger.warning("bot_profile_description_sync_failed type=%s", type(exc).__name__)
-        return False
-
 async def _notify_persistent_state_gate(bot, reason):
     """Best-effort private alert; never include backup contents or credentials."""
     safe_reason = reason if reason in ("restore_conflict", "restore_unavailable", "knowledge_invalid", "knowledge_checkpoint_failed") else "state_unverified"
@@ -10772,7 +10736,7 @@ async def _startup():
             async def _protection_rearm_tick(context):
                 try:
                     await protection.restore_configured_protection(context.bot)
-                    await _sync_bot_profile_description(context.bot)
+
                 except Exception as exc:
                     logger.warning("protection_rearm_tick_failed type=%s", type(exc).__name__)
             application.job_queue.run_repeating(
@@ -10781,10 +10745,10 @@ async def _startup():
                 job_kwargs={"misfire_grace_time": 15, "coalesce": True, "max_instances": 1},
             )
         _STARTED = True
-        async def _initial_protection_restore_and_profile():
+        async def _initial_protection_restore():
             await protection.restore_configured_protection(application.bot)
-            await _sync_bot_profile_description(application.bot, force=True)
-        _background_task(_initial_protection_restore_and_profile(), service=True)
+
+        _background_task(_initial_protection_restore(), service=True)
         if application.job_queue:
             try:
                 daily_reports.install(application)
