@@ -263,11 +263,19 @@ class ProtectionRecords:
             movable_entries = dict(list(movable_entries.items())[:PAGE_RECORDS])
             if not any((selected, movable_models, movable_entries)):
                 return False
-            # Preserve sample bodies in the same page, independently of later
-            # model pruning or cache eviction. Pending cases never lose text.
+            # Preserve the evidence body in the same durable page before the
+            # original Telegram message can disappear.  This is the canonical
+            # evidence copy used by notices after a case moves out of hot RAM.
             for item in selected.values():
-                if not item.get("sample"):
-                    item["sample"] = copy.deepcopy(self.p.incident_sample(item))
+                sample = copy.deepcopy(item.get("sample") or self.p.incident_sample(item) or {})
+                if sample and not item.get("sample"):
+                    item["sample"] = copy.deepcopy(sample)
+                if not item.get("evidence_snapshot"):
+                    item["evidence_snapshot"] = {
+                        "text": str(sample.get("text") or "")[:8192],
+                        "analysis_text": str(sample.get("analysis_text") or "")[:2048],
+                        "attachments": copy.deepcopy(list(sample.get("attachments") or [])),
+                    }
             selected_events = [copy.deepcopy(event) for event in state["events"] if event.get("incident_id") in selected]
             document = {"schema": "ok-protection-records-v1", "incidents": selected, "models": movable_models, "entries": movable_entries,
                         "events": selected_events}

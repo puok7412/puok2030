@@ -2135,7 +2135,7 @@ class GroupProtection:
         return f'<a href="tg://user?id={uid}">{label}</a>' if uid > 0 else label
 
     def execution_notice_html(self, incident, *, fresh=True):
-        """Unified executive notification: evidence + verified actions + clickable identities."""
+        """Unified executive notification: one evidence block, one decision owner and one final time."""
         if incident.get("context_resolved_by"):
             parent = (self.state() or {}).get("incidents", {}).get(incident.get("context_resolved_by"))
             if parent and not parent.get("context_resolved_by"):
@@ -2152,30 +2152,40 @@ class GroupProtection:
         else:
             status = "🟠 تم تسجيل قرار المخالفة"
 
-        sample = self.incident_sample(incident) or incident.get("review_evidence") or {}
+        sample = self.incident_sample(incident) or incident.get("review_evidence") or incident.get("evidence_snapshot") or {}
         evidence = str(sample.get("text") or "").strip()
         if not evidence:
             evidence = str(sample.get("analysis_text") or "").strip()
         if not evidence and sample.get("attachments"):
-            evidence = "صورة أو وسائط — القرينة الأصلية محفوظة في السجل."
+            evidence = "صورة أو وسائط — القرينة محفوظة في سجل الحماية."
         if not evidence:
             evidence = "القرينة النصية غير متاحة، والمرجع محفوظ في سجل الحماية."
         if len(evidence) > 1800:
             evidence = evidence[:1800].rstrip() + "…"
 
+        source = incident.get("source") or {}
+        detected = source.get("date") or incident.get("at")
+        evidence_stamp = ""
+        if isinstance(detected, (int, float)) and detected > 0:
+            tm = time.gmtime(float(detected) + 10800)
+            months = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+            evidence_stamp = f"<i>رُصدت: {tm.tm_mday} {months[tm.tm_mon - 1]} {tm.tm_year} • {time.strftime('%H:%M:%S', tm)}</i>"
+
         offender = self.account_link(incident.get("user_id"), incident.get("sender_name") or "غير متاح")
         group = html.escape(self.group_title(incident.get("chat_id")))
+        quote = html.escape(evidence)
+        if evidence_stamp:
+            quote += "\n" + evidence_stamp
         lines = [
             "<b>🛡️ " + html.escape(OK_IDENTITY) + "</b>",
             "",
             "<b>" + status + "</b>",
             "",
             "👤 الحساب: " + offender,
-            "",
             "📍 المجموعة: " + group,
             "",
-            "📋 <b>محتوى المخالفة:</b>",
-            "<blockquote>" + html.escape(evidence) + "</blockquote>",
+            "📎 <b>القرينة:</b>",
+            "<blockquote>" + quote + "</blockquote>",
         ]
 
         if decision == "violation":
@@ -2192,32 +2202,16 @@ class GroupProtection:
         else:
             lines += ["", "🤖 صاحب القرار: نظام الحماية الآلي"]
 
-        def clock(stamp):
-            return time.strftime("%H:%M:%S", time.gmtime(float(stamp) + 10800))
-
-        source = incident.get("source") or {}
-        detected = source.get("date") or incident.get("at")
-        if isinstance(detected, (int, float)) and detected > 0:
-            lines.append("🕒 الرصد: " + clock(detected))
-
-        decided = incident.get("decided_at")
-        if isinstance(decided, (int, float)) and decided > 0:
-            lines.append("🕒 القرار: " + clock(decided))
-
         action_times = incident.get("confirmed_action_at") or {}
-        deleted_at = action_times.get("delete")
-        if isinstance(deleted_at, (int, float)) and deleted_at > 0:
-            lines.append("🕒 الحذف: " + clock(deleted_at))
         times = [stamp for stamp in action_times.values()
                  if isinstance(stamp, (int, float)) and stamp > 0]
         executed = max(times) if times else None
-        if executed:
-            lines.append("🕒 التنفيذ: " + clock(executed))
-
-        stamp = executed or (decided if isinstance(decided, (int, float)) and decided > 0 else detected) or time.time()
-        tm = time.gmtime(float(stamp) + 10800)
-        months = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
-        lines += ["", f"{tm.tm_mday} {months[tm.tm_mon - 1]} {tm.tm_year} | توقيت السعودية"]
+        decided = incident.get("decided_at")
+        final_stamp = executed or (decided if isinstance(decided, (int, float)) and decided > 0 else None)
+        if final_stamp:
+            final_time = time.strftime("%H:%M:%S", time.gmtime(float(final_stamp) + 10800))
+            label = "تم التنفيذ" if executed else "تم اعتماد القرار"
+            lines += ["", f"🕒 <b>{label}:</b> {final_time} | توقيت السعودية"]
         return "\n".join(lines)
 
     def actor_name(self, uid):
