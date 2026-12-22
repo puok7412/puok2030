@@ -6937,8 +6937,11 @@ class GroupProtection:
         # pending/processed flags and is enough to draw the list immediately;
         # the full incident body is fetched only after a specific case is opened.
         if bucket == "p":
-            review_entries = await self.review_case_rows(bot, uid, scope, bucket)
-            records = [row for row, _item, _saved in review_entries]
+            # Display only locally authorized index entries; execution still
+            # uses review_case_rows and live authorization on the actual case.
+            records = [row for row in self.records.summaries()
+                       if row[1] in allowed and (not scope or row[1] == scope) and bool(row[6])]
+            records.sort(key=lambda row: (row[2], row[0]), reverse=True)
         elif bucket == "r":
             # Intervention cases need the saved-decision distinction which is
             # not encoded in the compact archive index, so retain the strict
@@ -6987,6 +6990,7 @@ class GroupProtection:
         if notice:
             summary += f"\nℹ️ {notice}"
         await self.h["_panel_replace"](query, summary, reply_markup=self.markup(rows))
+        self.h["logger"].info("security_cases_rendered uid=%s bucket=%s count=%s page=%s", uid, bucket, len(records), page)
 
     async def case_page(self, query, bot, uid, iid, bucket, page, scope=0):
         item = await self.records.incident(bot, iid, activate=False)
@@ -7563,7 +7567,7 @@ class GroupProtection:
                     pass
             return
         if data[1] == "cases" and len(data) >= 5 and str(query.message.message_id) == str(panel.get("message_id")):
-            allowed = (await self.pending_scope(context.bot, uid, "decide") | await self.pending_scope(context.bot, uid, "execute")) if data[2] == "p" else await self.pending_scope(context.bot, uid, "execute") if data[2] == "r" else await self.console.allowed(context.bot, uid, "details")
+            allowed = (await self.console.allowed(context.bot, uid, "decide") | await self.console.allowed(context.bot, uid, "execute")) if data[2] == "p" else await self.console.allowed(context.bot, uid, "execute") if data[2] == "r" else await self.console.allowed(context.bot, uid, "details")
             if not allowed:
                 await answer("انتهت صلاحية الوصول", show_alert=True)
                 await self.console.remove_panel(context.bot, uid)
