@@ -2198,7 +2198,7 @@ class GroupProtection:
         decided = incident.get("decided_at")
         final_stamp = executed or (decided if isinstance(decided, (int, float)) and decided > 0 else None)
         if final_stamp:
-            final_time = time.strftime("%H:%M:%S", time.gmtime(float(final_stamp) + 10800))
+            final_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(float(final_stamp) + 10800))
             label = "تم التنفيذ" if executed else "تم اعتماد القرار"
             lines += ["", f"🕒 <b>{label}:</b> {final_time} | توقيت السعودية"]
         return "\n".join(lines)
@@ -3730,6 +3730,8 @@ class GroupProtection:
                     and incident.get("manual_authorized") is True and results.get("knowledge") is True):
                 self.h["_background_task"](self.replay_approved_exact(bot, incident), service=True)
             self.queue_review_refresh(bot, incident)
+            if committed and (incident.get("forward_reporter_id") or incident.get("forward_reporter_ids")):
+                await self.notify_forward_reporters(bot, incident)
             return True
 
     async def replay_approved_exact(self, bot, parent):
@@ -4018,6 +4020,9 @@ class GroupProtection:
         elif not item.get("decision") and not item.get("context_resolved_by"):
             rows.append([Button("اعتماد مخالفة", callback_data=f"protect:decision:{iid}:violation:{token}")])
             rows.append([Button("اعتماد رسالة سليمة", callback_data=f"protect:decision:{iid}:safe:{token}")])
+        reporter_id = item.get("forward_reporter_id")
+        if reporter_id:
+            rows.append([Button("💬 التواصل مع المشرف", url=f"tg://user?id={int(reporter_id)}")])
         return self.h["InlineKeyboardMarkup"](rows)
 
     async def send_review_photo(self, bot, uid, item):
@@ -4059,6 +4064,11 @@ class GroupProtection:
                  "<b>الحساب:</b> " + self.account_link(item.get("user_id"), item.get("sender_name") or "غير متاح"),
                  "<b>السبب:</b> " + html.escape(decision_explanation(item.get("review_reason") or item.get("category"))),
                  *[html.escape(line) for line in action_lines]]
+        if item.get("forward_reporter_id"):
+            lines.append("👤 المبلّغ: " + self.account_link(item.get("forward_reporter_id"), item.get("forward_reporter_name")))
+            stamp = (item.get("source") or {}).get("date") or item.get("at")
+            if isinstance(stamp, (int, float)) and stamp > 0:
+                lines.append("📅 تاريخ القرينة: " + time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(stamp + 10800)))
         if item.get("target_is_admin"):
             lines.append("⚠️ المخالفة صادرة من حساب مشرف؛ إزالة الإشراف مسؤولية الإدارة.")
         if item.get("corrected_decision") or item.get("decision"):
@@ -4873,8 +4883,7 @@ class GroupProtection:
                             return None
                         text, keyboard = self.review_message([iid])
                         if incident.get("forward_reported_at"):
-                            text = ("<b>🛡️ OK | مركز الرصد والحماية</b>\n\n<b>🟠 بلاغ إشرافي يتطلب مراجعة</b>\n👤 المبلغ: " + html.escape(str(incident.get("forward_reporter_name") or "غير متاح")) + "\n📍 المجموعة: " + html.escape(self.group_title(cid)) + "\n📅 " + self.saudi_time(time.time()))
-                            keyboard = self.markup([[ ("فتح اللوحة الأمنية", "protect:live:invite") ]])
+                            text = "<b>🟠 بلاغ إشرافي يتطلب مراجعة</b>\n" + text
                         started = time.perf_counter()
                         if (self.incident_sample(incident) or {}).get("attachments"):
                             attached = await self.send_review_photo(context.bot, uid, incident)
@@ -7626,7 +7635,7 @@ class GroupProtection:
                 await query.message.reply_text("⚠️ OK | هذا البلاغ لم يعد موجوداً في سجل المراجعة.")
                 return
             if report.get("status") not in (None, "open"):
-                await query.message.reply_text("ℹ️ OK | سبق حسم هذا البلاغ بواسطة " + html.escape(str(self.actor_name(report.get("actor_id"), report.get("actor_name")))) + ".", parse_mode="HTML")
+                await query.message.reply_text("ℹ️ OK | سبق حسم هذا البلاغ\n👤 صاحب القرار: " + self.account_link(report.get("actor_id"), self.actor_name(report.get("actor_id"), report.get("actor_name")), role=True) + "\n📅 " + (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(report["decided_at"] + 10800)) if report.get("decided_at") else "غير موثق"), parse_mode="HTML")
                 return
             sample = report.get("sample") or {}
             if op == "close":
@@ -7658,7 +7667,7 @@ class GroupProtection:
             reporter_id = int(report.get("reporter_id") or 0)
             if reporter_id:
                 try:
-                    await context.bot.send_message(reporter_id, "🛡️ OK | تم حسم بلاغك\n" + result_text)
+                    await context.bot.send_message(reporter_id, self.reporter_result(sample, op, reporter_name=report.get("reporter_name")))
                 except Exception:
                     pass
             try:
@@ -9201,6 +9210,58 @@ class GroupProtection:
     def queue_member_forward(self, update, context):
         return True  # Ordinary member forwards are silently discarded.
 
+    def reporter_result(self, sample, decision, incident=None, cid=None, reporter_name=None):
+        # Public-facing receipt: deliberately never include decision actor metadata.
+        sample = sample or {}
+        label = {"safe": "🟢 تم حسم بلاغك — المحتوى سليم", "violation": "🔴 تم حسم بلاغك — محتوى مخالف", "close": "تم إغلاق البلاغ دون اعتماد مخالفة"}.get(decision, "🟠 البلاغ بانتظار المراجعة")
+        lines = ["🛡️ OK | مركز الرصد والحماية", "", label,
+                 "👤 المبلّغ: " + str(reporter_name or (incident or {}).get("forward_reporter_name") or "غير موثق"),
+                 "📍 المجموعة: " + (self.group_title(cid) if cid else "المصدر الأصلي غير موثق"),
+                 "📝 القرينة: " + str(sample.get("text") or sample.get("analysis_text") or "مرفق بدون نص")[:1200]]
+        if decision == "violation":
+            lines.extend(self.verified_action_summary(incident) if incident else ("لم يُنفذ حذف أو تقييد لعدم توفر مصدر موثق.",))
+        lines.extend(("", "شكرًا لحرصك ومساهمتك في حماية المجموعة."))
+        return "\n".join(lines)
+
+    async def notify_forward_reporters(self, bot, incident):
+        decision = incident.get("corrected_decision") or incident.get("decision")
+        if decision not in ("safe", "violation") or incident.get("outcome_saved") is False:
+            return
+        ids = set(incident.get("forward_reporter_ids") or [])
+        if incident.get("forward_reporter_id"):
+            ids.add(incident["forward_reporter_id"])
+        sent = incident.setdefault("forward_report_notified", {})
+        for uid in ids:
+            if sent.get(str(uid)) == decision:
+                continue
+            try:
+                await asyncio.wait_for(bot.send_message(uid, self.reporter_result(self.incident_sample(incident), decision, incident, incident.get("chat_id"), (incident.get("forward_reporter_names") or {}).get(str(uid)))), timeout=5)
+                sent[str(uid)] = decision
+            except Exception as exc:
+                self.trace("forward_report_notice", incident.get("chat_id", 0), result="failed", error=api_failure(exc))
+        if ids:
+            await self.persist(bot, wait_remote=False)
+
+    async def classify_forward_report(self, bot, sample, cid):
+        state = self.state() or {}
+        knowledge = await self.auto_knowledge_view(bot, sample, self.knowledge())
+        rules = state.get("models", {})
+        try:
+            rules, knowledge = await self.records.classification_view(bot, sample, rules, knowledge)
+        except Exception:
+            return Verdict("suspect", "archived pattern requires verified recall")
+        index = adaptive.build_fingerprint_index(rules, knowledge.get("entries", {}))
+        verdict = await asyncio.to_thread(classify, sample, rules, cid, False, knowledge, index)
+        text = sample.get("analysis_text") or sample.get("text", "")
+        if verdict.level != "confirmed" and verdict.reason not in ("archived pattern requires verified recall", "archived correction requires review", "accepted exact weak context; no new danger"):
+            signal = await asyncio.to_thread(semantic_analysis.review_signal, text)
+            category = semantic_analysis.corroborated_enforcement_overlay(verdict.level, verdict.reason, signal, text)
+            if category:
+                return Verdict("confirmed", "corroborated semantic " + category, adaptive.context_model_key(category))
+            if verdict.level == "safe" and semantic_analysis.review_only_overlay(verdict.level, verdict.reason, signal):
+                verdict = Verdict("suspect", "semantic review")
+        return verdict
+
     async def private_input(self, update, context):
         """Private forwarded evidence: human authorization and Telegram source are distinct.
 
@@ -9297,16 +9358,17 @@ class GroupProtection:
                     state = self.initialized()
                     rid = hashlib.sha256((str(uid) + ":" + sample["source_fingerprint"]).encode()).hexdigest()[:12]
                     reports = state.setdefault("forward_reports", {})
+                    if rid in reports:
+                        previous = reports[rid]
+                        if previous.get("status") not in (None, "open"):
+                            await message.reply_text(self.reporter_result(previous.get("sample"), previous.get("status"), reporter_name=str(user.full_name)))
+                        return True
                     reports[rid] = {
                         "id": rid, "reporter_id": int(uid),
                         "reporter_name": str(user.full_name)[:120],
                         "sample": copy.deepcopy(sample),
                         "created_at": time.time(), "status": "open",
                     }
-                    if len(reports) > 500:
-                        oldest = sorted(reports.items(), key=lambda row: float(row[1].get("created_at", 0)))[:100]
-                        for old_id, _ in oldest:
-                            reports.pop(old_id, None)
                     await self.persist(context.bot, wait_remote=False)
                     for admin_id in self.h.get("BOT_OWNER_IDS", ()):
                         try:
@@ -9371,7 +9433,7 @@ class GroupProtection:
             return True
         if incident.get("decision"):
             await message.reply_text(
-                self.execution_notice_html(incident, fresh=False),
+                self.execution_notice_html(incident, fresh=False) if decision_scope else html.escape(self.reporter_result(sample, incident.get("corrected_decision") or incident.get("decision"), incident, cid, str(user.full_name))),
                 parse_mode="HTML", disable_web_page_preview=True,
             )
             return True
@@ -9390,10 +9452,15 @@ class GroupProtection:
             return True
         # Group supervisors do not acquire the ability to approve content just
         # by forwarding it. A confirmed independent detection may act in ENFORCE.
-        await receipt("📨 تم استلام البلاغ", "🔎 يجري تقييم المخالفة وفق سياسة المجموعة؛ القرار النهائي ليس تلقائياً لمجرد التحويل.")
-        state = self.state() or {}
-        verdict = await asyncio.to_thread(classify, sample, state.get("models", {}), cid,
-                                          False, self.knowledge())
+        await message.reply_text("🛡️ OK | مركز الرصد والحماية\n\n📨 تم استلام بلاغك.\n👤 المبلّغ: " + str(user.full_name) + "\n📍 المجموعة: " + self.group_title(cid) + "\n🔍 جارٍ فحص المحتوى والتحقق منه.\nشكرًا لتعاونك في حماية المجموعة.")
+        incident.setdefault("forward_reporter_names", {})[str(uid)] = str(user.full_name)
+        ids = incident.setdefault("forward_reporter_ids", [])
+        if uid not in ids:
+            ids.append(uid)
+        incident["forward_reporter_id"] = uid
+        incident["forward_reporter_name"] = str(user.full_name)
+        await self.persist(context.bot, wait_remote=False)
+        verdict = await self.classify_forward_report(context.bot, sample, cid)
         if sample.get("attachments"):
             # Preserve the production image-review path. The acknowledgement
             # was already delivered so these bounded calls do not block intake.
@@ -9423,7 +9490,9 @@ class GroupProtection:
                 except Exception as exc:
                     self.trace("forward_media", cid, result="failed", error=api_failure(exc))
         if verdict.level == "safe":
-            await receipt("✅ انتهى فحص البلاغ", "لا توجد مخالفة مثبتة في الدليل النصي الحالي؛ لم يُتخذ إجراء ضد المرسل.")
+            await self.decide(context.bot, incident, "safe", 0, verdict=verdict)
+            if not incident.get("decision"):
+                await message.reply_text("🟠 تعذر تثبيت نتيجة الفحص؛ البلاغ يحتاج مراجعة.")
             return True
         if verdict.level == "confirmed" and self.mode(cid) == "ENFORCE" and self.current_proof(cid, source["message_id"], sample, self.generation) and not self._r2_exempt(source["user_id"]):
             incident["automatic_forward"] = True
@@ -9437,9 +9506,8 @@ class GroupProtection:
             self.event(cid, source["user_id"], source["message_id"], Verdict("suspect", incident["review_reason"]), "review_only", notify=True, persist=False)
             await self.persist(context.bot, wait_remote=False)
             self.arm_notice(cid)
-        summary = self.verified_action_summary(incident) if incident.get("decision") else ("🟠 أحيلت المخالفة للمراجعة الأمنية",)
-        await receipt("✅ نتيجة البلاغ" if incident.get("decision") else "🔎 البلاغ بانتظار مراجعة الإدارة",
-                      "\n".join(map(html.escape, summary)) + "\n📍 المجموعة: " + html.escape(self.group_title(cid)))
+        if not incident.get("decision"):
+            await message.reply_text("🟠 البلاغ بانتظار مراجعة الإدارة.\n📍 المجموعة: " + self.group_title(cid))
         return True
 
     async def training_targets(self, message, bot, uid, pending, page=0):
