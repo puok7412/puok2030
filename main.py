@@ -10907,3 +10907,63 @@ async def _shutdown():
     _REBROADCAST_JOBS.clear()
     _BACKUP_CHECK_JOB = None
     await application.shutdown()
+
+# OK WEB-01: Telegram-authenticated read-only dashboard.
+import hmac as _web_hmac
+from fastapi.responses import HTMLResponse as _OKWebHTML, JSONResponse as _OKWebJSON, RedirectResponse as _OKWebRedirect
+from pathlib import Path as _OKWebPath
+_OK_WEB_HEADERS = {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'}
+_WEB_SESSIONS = {}
+_WEB_USED = {}
+_WEB_ORIGIN = 'https://puok2030.onrender.com'
+
+def _web_uid(request):
+    entry = _WEB_SESSIONS.get(request.cookies.get('ok_web_session',''))
+    if not entry or entry[1] < time.time() or not _is_security_panel_owner(entry[0]):
+        raise HTTPException(status_code=401)
+    return entry[0]
+
+@app.get('/ok-web/login', include_in_schema=False)
+async def ok_web_login():
+    return _OKWebHTML('<html lang="ar" dir="rtl"><meta charset="utf-8"><body style="background:#091426;color:white;text-align:center;padding:12vh;font-family:Arial"><h1>OK | تسجيل الدخول الآمن</h1><p>الدخول بالحساب المصرح له في البوت</p><script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="okpuokbot" data-size="large" data-auth-url="https://puok2030.onrender.com/ok-web/auth"></script></body></html>',headers=_OK_WEB_HEADERS)
+
+@app.get('/ok-web/auth', include_in_schema=False)
+async def ok_web_auth(request: Request):
+    q = dict(request.query_params)
+    sig = q.pop('hash','')
+    try:
+        uid = int(q['id']); stamp = int(q['auth_date'])
+    except (KeyError, ValueError):
+        raise HTTPException(status_code=403)
+    now = time.time()
+    if not TOKEN or not 0 <= now-stamp <= 300 or not _is_security_panel_owner(uid):
+        raise HTTPException(status_code=403)
+    check = '\n'.join(k+'='+q[k] for k in sorted(q))
+    expected = _web_hmac.new(hashlib.sha256(TOKEN.encode()).digest(),check.encode(),hashlib.sha256).hexdigest()
+    if not _web_hmac.compare_digest(expected,sig):
+        raise HTTPException(status_code=403)
+    for key, expiry in list(_WEB_USED.items()):
+        if expiry < now: _WEB_USED.pop(key,None)
+    for key, entry in list(_WEB_SESSIONS.items()):
+        if entry[1] < now: _WEB_SESSIONS.pop(key,None)
+    if sig in _WEB_USED: raise HTTPException(status_code=403)
+    _WEB_USED[sig] = stamp+300
+    sid = secrets.token_urlsafe(32)
+    _WEB_SESSIONS[sid] = (uid,now+3600)
+    response = _OKWebRedirect('/ok-web',headers=_OK_WEB_HEADERS)
+    response.set_cookie('ok_web_session',sid,max_age=3600,secure=True,httponly=True,samesite='lax',path='/ok-web')
+    return response
+
+@app.get('/ok-web', include_in_schema=False)
+async def ok_web_page(request: Request):
+    try: _web_uid(request)
+    except HTTPException: return _OKWebRedirect('/ok-web/login',headers=_OK_WEB_HEADERS)
+    return _OKWebHTML(_OKWebPath(__file__).with_name('ok_web.html').read_text(encoding='utf-8'),headers=_OK_WEB_HEADERS)
+
+@app.get('/ok-web/api/status', include_in_schema=False)
+async def ok_web_status(request: Request):
+    uid = _web_uid(request)
+    if not _STARTED: raise HTTPException(status_code=503)
+    data = await protection.console.projection(application.bot,uid)
+    if not data: raise HTTPException(status_code=403)
+    return _OKWebJSON({'active':len(data.get('groups',[])), **{k:data.get(k) for k in ('detected','processed','pending')}},headers=_OK_WEB_HEADERS)
