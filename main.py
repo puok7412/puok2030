@@ -10919,14 +10919,41 @@ async def _shutdown():
 from fastapi.responses import HTMLResponse as _OKWebHTML, JSONResponse as _OKWebJSON, RedirectResponse as _OKWebRedirect
 from pathlib import Path as _OKWebPath
 _OK_WEB_HEADERS = {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'}
-_WEB_SESSIONS = {}
 _WEB_ORIGIN = 'https://puok2030.onrender.com'
+_WEB_SESSION_TTL = 30 * 86400
+_WEB_AVATARS = {}
+
+def _web_session_key():
+    import hmac
+    secret = os.getenv('TELEGRAM_OIDC_CLIENT_SECRET', '').strip()
+    if not secret:
+        raise HTTPException(status_code=503)
+    return hmac.digest(secret.encode(), b'OK-web-session-v1', 'sha256')
+
+def _web_session(request):
+    import jwt
+    try:
+        entry = jwt.decode(request.cookies.get('ok_web_session',''), _web_session_key(), algorithms=['HS256'], audience='ok-web', issuer=_WEB_ORIGIN, options={'require':['exp','iat','jti','uid']})
+        uid = int(entry['uid'])
+        if entry['jti'] in global_settings.get('ok_web_revoked_sessions', {}) or not _is_security_panel_owner(uid):
+            raise ValueError('revoked')
+        return entry
+    except Exception:
+        raise HTTPException(status_code=401)
 
 def _web_uid(request):
-    entry = _WEB_SESSIONS.get(request.cookies.get('ok_web_session',''))
-    if not entry or entry[1] < time.time() or not _is_security_panel_owner(entry[0]):
-        raise HTTPException(status_code=401)
-    return entry[0]
+    return int(_web_session(request)['uid'])
+
+def _web_revoke(request):
+    try:
+        entry = _web_session(request)
+    except HTTPException:
+        return
+    now = time.time()
+    revoked = {k:v for k,v in global_settings.get('ok_web_revoked_sessions', {}).items() if v > now}
+    revoked[entry['jti']] = entry['exp']
+    global_settings['ok_web_revoked_sessions'] = revoked
+    save_state(sync=True)
 
 # Official Telegram OIDC: authorization code + PKCE, browser-bound state.
 import base64 as _oidc_b64
@@ -10961,6 +10988,11 @@ def _oidc_error(message, status=400):
 
 @app.get('/ok-web/login', include_in_schema=False)
 async def ok_web_login(request: Request):
+    try:
+        _web_uid(request)
+        return _OKWebRedirect('/ok-web',headers=_OK_WEB_HEADERS)
+    except HTTPException:
+        pass
     client, secret = _oidc_config()
     if not client or not secret:
         return _oidc_error('لم تكتمل إعدادات المصادقة الرسمية. راجع إدارة النظام.', 503)
@@ -11018,13 +11050,10 @@ async def ok_web_oidc_callback(request: Request):
     if not _is_security_panel_owner(uid):
         return _oidc_error('هذا الحساب غير مصرح له بالدخول إلى لوحة OK.',403)
     now = time.time()
-    for key, entry in list(_WEB_SESSIONS.items()):
-        if entry[1] < now: _WEB_SESSIONS.pop(key,None)
-    _WEB_SESSIONS.pop(request.cookies.get('ok_web_session',''),None)
-    sid = secrets.token_urlsafe(32)
-    _WEB_SESSIONS[sid] = (uid,now+3600,str(claims.get('name',''))[:120])
+    _web_revoke(request)
+    sid = jwt.encode({'uid':uid,'name':str(claims.get('name',''))[:120], 'picture':str(claims.get('picture') or '')[:900], 'iat':int(now),'exp':int(now)+_WEB_SESSION_TTL,'jti':secrets.token_urlsafe(24),'aud':'ok-web','iss':_WEB_ORIGIN}, _web_session_key(), algorithm='HS256')
     response = _OKWebRedirect('/ok-web',headers=_OK_WEB_HEADERS)
-    response.set_cookie('ok_web_session',sid,max_age=3600,secure=True,httponly=True,samesite='lax',path='/ok-web')
+    response.set_cookie('ok_web_session',sid,max_age=_WEB_SESSION_TTL,secure=True,httponly=True,samesite='lax',path='/ok-web')
     response.delete_cookie('ok_oidc_state',path='/ok-web',secure=True,httponly=True,samesite='lax')
     return response
 
@@ -11054,8 +11083,8 @@ async def ok_web_status(request: Request):
             if day in days:
                 pair = days[day]; pair[0] += detected; pair[1] += processed; pair[2] += pending
 
-    entry = _WEB_SESSIONS[request.cookies.get('ok_web_session','')]
-    return _OKWebJSON({'can_manage_supervisors':_is_bot_owner(uid), 'active':active, 'series':sorted(days.items()), 'active_groups':[{'id':cid,'name':protection.group_title(cid)} for cid in sorted(active_ids)], 'can_details':bool(await protection.console.allowed(application.bot,uid,'details')), 'name':entry[2] if len(entry)>2 and entry[2] else data.get('delegate_name'), 'role':data.get('delegate_role'), 'can_review':bool(await protection.console.allowed(application.bot,uid,'decide')), **{k:data.get(k) for k in ('detected','processed','pending')}},headers=_OK_WEB_HEADERS)
+    entry = _web_session(request)
+    return _OKWebJSON({'can_manage_supervisors':_is_bot_owner(uid), 'active':active, 'series':sorted(days.items()), 'active_groups':[{'id':cid,'name':protection.group_title(cid)} for cid in sorted(active_ids)], 'can_details':bool(await protection.console.allowed(application.bot,uid,'details')), 'name':entry.get('name') or data.get('delegate_name'), 'role':data.get('delegate_role'), 'can_review':bool(await protection.console.allowed(application.bot,uid,'decide')), **{k:data.get(k) for k in ('detected','processed','pending')}},headers=_OK_WEB_HEADERS)
 
 
 def _web_post_guard(request):
@@ -11068,7 +11097,7 @@ async def ok_web_logout(request: Request):
     # Logout must also clear expired or revoked sessions. Keep CSRF protection.
     if request.headers.get("origin") != _WEB_ORIGIN:
         raise HTTPException(status_code=403)
-    _WEB_SESSIONS.pop(request.cookies.get('ok_web_session',''),None)
+    _web_revoke(request)
     response = _OKWebJSON({'ok':True},headers=_OK_WEB_HEADERS)
     response.delete_cookie('ok_web_session',path='/ok-web',secure=True,httponly=True,samesite='lax')
     return response
@@ -11163,19 +11192,46 @@ async def ok_web_records(request:Request,page:int=0):
 async def ok_web_avatar(request: Request):
     uid = _web_uid(request)
     if not _STARTED: raise HTTPException(status_code=503)
+    from urllib.parse import urlsplit
+    now = time.time()
+    cached = _WEB_AVATARS.get(uid)
+    if cached and cached[0] > now:
+        return _OKWebResponse(cached[1],media_type=cached[2],headers=_OK_WEB_HEADERS)
+    def remember(raw, kind):
+        if len(_WEB_AVATARS) >= 128:
+            _WEB_AVATARS.pop(next(iter(_WEB_AVATARS)), None)
+        _WEB_AVATARS[uid] = (now+3600, raw, kind)
+        return _OKWebResponse(raw,media_type=kind,headers=_OK_WEB_HEADERS)
+    picture = _web_session(request).get('picture','')
+    try:
+        url = urlsplit(picture)
+        if url.scheme == 'https' and url.hostname in {'t.me','telegram.org','cdn.telegram.org','cdn4.telesco.pe','cdn5.telesco.pe','cdn1.telesco.pe','cdn2.telesco.pe','cdn3.telesco.pe'} and not url.username and not url.password and url.port in (None,443):
+            async with _oidc_http.AsyncClient(timeout=5,follow_redirects=False) as http:
+                async with http.stream('GET',picture) as r:
+                    if r.status_code == 200:
+                        raw = bytearray()
+                        async for chunk in r.aiter_bytes():
+                            raw.extend(chunk)
+                            if len(raw)>1024*1024: raise ValueError('size')
+                        if raw.startswith(b'\xff\xd8\xff'): return remember(bytes(raw),'image/jpeg')
+                        if raw.startswith(b'\x89PNG\r\n\x1a\n'): return remember(bytes(raw),'image/png')
+                        if raw[:4]==b'RIFF' and raw[8:12]==b'WEBP': return remember(bytes(raw),'image/webp')
+    except Exception as exc:
+        logger.info('web_avatar_oidc_unavailable type=%s',type(exc).__name__)
     try:
         photos = await application.bot.get_user_profile_photos(uid, limit=1)
         if not photos.photos: raise HTTPException(status_code=404)
-        sizes = photos.photos[0]
-        photo = max((p for p in sizes if not p.file_size or p.file_size <= 1024*1024), key=lambda p: p.width*p.height, default=None)
+        photo = max((p for p in photos.photos[0] if not p.file_size or p.file_size <= 1024*1024), key=lambda p: p.width*p.height, default=None)
         if photo is None: raise HTTPException(status_code=404)
         f = await application.bot.get_file(photo.file_id)
         if f.file_size and f.file_size > 1024*1024: raise HTTPException(status_code=404)
         raw = bytes(await f.download_as_bytearray())
         if len(raw) > 1024*1024 or not raw.startswith(b'\xff\xd8\xff'): raise HTTPException(status_code=404)
-        return _OKWebResponse(raw,media_type='image/jpeg',headers=_OK_WEB_HEADERS)
+        return remember(raw,'image/jpeg')
     except HTTPException: raise
-    except Exception: raise HTTPException(status_code=404)
+    except Exception as exc:
+        logger.info('web_avatar_bot_unavailable type=%s',type(exc).__name__)
+        raise HTTPException(status_code=503)
 
 @app.get('/ok-web/api/supervisors', include_in_schema=False)
 async def ok_web_supervisors(request: Request):
