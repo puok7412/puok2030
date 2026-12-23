@@ -136,6 +136,8 @@ class _SafeOperationalLog(logging.Filter):
             path = re.sub(
                 r"/webhook/[^\s?\"']+", "/webhook/[REDACTED]", str(record.args[2])
             )
+            if path.startswith("/ok-web/auth?"):
+                path = "/ok-web/auth?[REDACTED]"
             path = re.sub(
                 r"([?&](?:key|token|secret|setup_key|webhook_secret)=)[^&\s]+",
                 r"\1[REDACTED]",
@@ -10925,7 +10927,7 @@ def _web_uid(request):
 
 @app.get('/ok-web/login', include_in_schema=False)
 async def ok_web_login():
-    return _OKWebHTML('<html lang="ar" dir="rtl"><meta charset="utf-8"><body style="background:#091426;color:white;text-align:center;padding:12vh;font-family:Arial"><h1>OK | تسجيل الدخول الآمن</h1><p>الدخول بالحساب المصرح له في البوت</p><script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="okpuokbot" data-size="large" data-auth-url="https://puok2030.onrender.com/ok-web/auth"></script></body></html>',headers=_OK_WEB_HEADERS)
+    return _OKWebHTML('<html lang="ar" dir="rtl"><meta charset="utf-8"><body style="background:#091426;color:white;text-align:center;padding:12vh;font-family:Arial"><h1>OK | تسجيل الدخول الآمن</h1><p>الدخول بالحساب المصرح له في البوت</p><script>function okWebAuth(user){if(!user || !user.hash){document.getElementById("login-status").textContent="تعذر استلام المصادقة";return;}document.getElementById("login-status").textContent="جارٍ التحقق من الصلاحيات...";window.location.replace("/ok-web/auth?"+new URLSearchParams(user).toString());}</script><p id="login-status" role="status"></p><script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="okpuokbot" data-size="large" data-onauth="okWebAuth(user)"></script></body></html>',headers=_OK_WEB_HEADERS)
 
 @app.get('/ok-web/auth', include_in_schema=False)
 async def ok_web_auth(request: Request):
