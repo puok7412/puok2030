@@ -10951,7 +10951,7 @@ async def ok_web_auth(request: Request):
     if sig in _WEB_USED: raise HTTPException(status_code=403)
     _WEB_USED[sig] = stamp+300
     sid = secrets.token_urlsafe(32)
-    _WEB_SESSIONS[sid] = (uid,now+3600)
+    _WEB_SESSIONS[sid] = (uid,now+3600, str(q.get('first_name','')+' '+q.get('last_name','')).strip()[:120])
     response = _OKWebRedirect('/ok-web',headers=_OK_WEB_HEADERS)
     response.set_cookie('ok_web_session',sid,max_age=3600,secure=True,httponly=True,samesite='lax',path='/ok-web')
     return response
@@ -10968,4 +10968,66 @@ async def ok_web_status(request: Request):
     if not _STARTED: raise HTTPException(status_code=503)
     data = await protection.console.projection(application.bot,uid)
     if not data: raise HTTPException(status_code=403)
-    return _OKWebJSON({'active':len(data.get('groups',[])), **{k:data.get(k) for k in ('detected','processed','pending')}},headers=_OK_WEB_HEADERS)
+    scope = data.get('groups', [])
+    active = sum(1 for cid in scope if str(cid) != str(TG_BACKUP_CHAT_ID) and cid in protection.armed and protection.mode(cid) == 'ENFORCE')
+    entry = _WEB_SESSIONS[request.cookies.get('ok_web_session','')]
+    return _OKWebJSON({'active':active, 'name':entry[2] if len(entry)>2 and entry[2] else data.get('delegate_name'), 'role':data.get('delegate_role'), 'can_review':bool(await protection.console.allowed(application.bot,uid,'decide')), **{k:data.get(k) for k in ('detected','processed','pending')}},headers=_OK_WEB_HEADERS)
+
+
+def _web_post_guard(request):
+    if request.headers.get('origin') != _WEB_ORIGIN:
+        raise HTTPException(status_code=403)
+    return _web_uid(request)
+
+@app.post('/ok-web/logout', include_in_schema=False)
+async def ok_web_logout(request: Request):
+    _web_post_guard(request)
+    _WEB_SESSIONS.pop(request.cookies.get('ok_web_session',''),None)
+    response = _OKWebJSON({'ok':True},headers=_OK_WEB_HEADERS)
+    response.delete_cookie('ok_web_session',path='/ok-web',secure=True,httponly=True,samesite='lax')
+    return response
+
+@app.get('/ok-web/api/reviews', include_in_schema=False)
+async def ok_web_reviews(request: Request):
+    uid = _web_uid(request)
+    if not _STARTED: raise HTTPException(status_code=503)
+    bot = application.bot
+    scope = await protection.console.allowed(bot,uid,'decide')
+    if not scope: raise HTTPException(status_code=403)
+    rows = await protection.review_case_rows(bot,uid)
+    result = []
+    for row, item, saved in rows[:20]:
+        if row[1] not in scope: continue
+        item = item or await protection.records.incident(bot,row[0],activate=False)
+        if not item or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): continue
+        sample = protection.incident_sample(item) or item.get('review_evidence') or {}
+        visual = bool(sample.get('attachments') or item.get('review_photo_id'))
+        eligible = bool(item.get('proof') and not item.get('decision') and not item.get('corrected_decision') and not (item.get('administrative_closure') or {}).get('verdict') and not visual and (protection.mode(item['chat_id']) != 'OFF' or protection.historical_source_missing(item)))
+        result.append({'id':row[0],'proof':item.get('proof'),'group':protection.group_title(item['chat_id']),'sender':item.get('sender_name') or 'غير متاح','reason':decision_explanation(item.get('review_reason') or item.get('category')),'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800],'visual':visual,'eligible':eligible})
+    return _OKWebJSON({'items':result},headers=_OK_WEB_HEADERS)
+
+@app.post('/ok-web/api/reviews/{iid}', include_in_schema=False)
+async def ok_web_decision(iid: str, request: Request):
+    uid = _web_post_guard(request)
+    if not _STARTED or _release_locked(): raise HTTPException(status_code=503)
+    body = await request.json()
+    if not isinstance(body,dict) or body.get('decision') not in ('safe','violation'): raise HTTPException(status_code=400)
+    bot = application.bot
+    rows = await protection.review_case_rows(bot,uid)
+    row = next((r for r,_,_ in rows if r[0]==iid),None)
+    if not row: raise HTTPException(status_code=409)
+    if row[1] not in await protection.console.allowed(bot,uid,'decide'): raise HTTPException(status_code=403)
+    item = await protection.records.incident(bot,iid,activate=False)
+    if not item or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): raise HTTPException(status_code=403)
+    sample = protection.incident_sample(item) or item.get('review_evidence') or {}
+    if not item.get('proof') or item['proof'] != body.get('proof') or item.get('decision') or item.get('corrected_decision') or (item.get('administrative_closure') or {}).get('verdict') or sample.get('attachments') or item.get('review_photo_id'): raise HTTPException(status_code=409)
+    if protection.mode(item['chat_id']) == 'OFF' and not protection.historical_source_missing(item): raise HTTPException(status_code=409)
+    item = await protection.records.incident(bot,iid)
+    if not item or item.get('proof') != body.get('proof') or item.get('decision') or item.get('corrected_decision'): raise HTTPException(status_code=409)
+    if item.get('target_is_admin') or protection.historical_source_missing(item):
+        count,_ = await protection.close_historical_batch(bot,uid,[(iid,item['proof'])],verdict=body['decision'])
+        ok = bool(count)
+    else:
+        ok = bool(await protection.decide(bot,item,body['decision'],uid))
+        protection.queue_review_refresh(bot,item)
+    return _OKWebJSON({'recorded':ok},headers=_OK_WEB_HEADERS)
