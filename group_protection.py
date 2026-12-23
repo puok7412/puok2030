@@ -2175,7 +2175,7 @@ class GroupProtection:
             "📍 المجموعة: " + group,
             "",
             "📎 <b>القرينة:</b>",
-            "<blockquote>" + quote + "</blockquote>",
+            "<blockquote expandable>" + quote + "</blockquote>",
         ]
 
         if decision == "violation":
@@ -4081,7 +4081,7 @@ class GroupProtection:
             lines.append("صاحب القرار: " + self.account_link(item["actor_id"], item.get("actor_name"), role=True))
         if not item.get("context_resolved_by"):
             lines += ["<b>دليل المخالفة</b>",
-                      "<blockquote>" + html.escape(body[:1800]) + ("…" if len(body) > 1800 else "") + "</blockquote>"]
+                      "<blockquote expandable>" + html.escape(body[:1800]) + ("…" if len(body) > 1800 else "") + "</blockquote>"]
         _, link_note = self.original_message_link(item)
         if not item.get("decision") and not item.get("context_resolved_by"):
             lines.append(html.escape(link_note))
@@ -7007,7 +7007,7 @@ class GroupProtection:
             if recorded or (fresh.get("decision") and fresh.get("decision_saved") is not False):
                 receipt = self.execution_notice_html(fresh, fresh=recorded)
                 await self.h["_panel_replace"](
-                    query, receipt,
+                    query, receipt, parse_mode="HTML",
                     reply_markup=self.markup([[ ("↩️ رجوع للمراجعات", f"protect:cases:{origin['bucket']}:{origin['page']}:{origin['scope']}") ]]),
                 )
             else:
