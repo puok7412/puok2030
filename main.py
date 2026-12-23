@@ -10968,10 +10968,22 @@ async def ok_web_status(request: Request):
     if not _STARTED: raise HTTPException(status_code=503)
     data = await protection.console.projection(application.bot,uid)
     if not data: raise HTTPException(status_code=403)
-    scope = data.get('groups', [])
-    active = sum(1 for cid in scope if str(cid) != str(TG_BACKUP_CHAT_ID) and cid in protection.armed and protection.mode(cid) == 'ENFORCE')
+    scope = {int(cid) for cid in data.get('groups', [])}
+    active_ids = {int(cid) for cid in protection.active_group_ids()} - {TG_BACKUP_CHAT_ID}
+    if not _is_bot_owner(uid):
+        active_ids &= scope
+    active = len(active_ids)
+    from datetime import timedelta
+    today = datetime.now(KSA_TZ).date()
+    days = {(today-timedelta(days=i)).isoformat(): [0,0,0] for i in range(6,-1,-1)}
+    for _, cid, stamp, _, detected, processed, pending in protection.records.summaries():
+        if int(cid) in scope and stamp:
+            day = datetime.fromtimestamp(stamp,KSA_TZ).date().isoformat()
+            if day in days:
+                pair = days[day]; pair[0] += detected; pair[1] += processed; pair[2] += pending
+
     entry = _WEB_SESSIONS[request.cookies.get('ok_web_session','')]
-    return _OKWebJSON({'active':active, 'name':entry[2] if len(entry)>2 and entry[2] else data.get('delegate_name'), 'role':data.get('delegate_role'), 'can_review':bool(await protection.console.allowed(application.bot,uid,'decide')), **{k:data.get(k) for k in ('detected','processed','pending')}},headers=_OK_WEB_HEADERS)
+    return _OKWebJSON({'can_manage_supervisors':_is_bot_owner(uid), 'active':active, 'series':sorted(days.items()), 'active_groups':[{'id':cid,'name':protection.group_title(cid)} for cid in sorted(active_ids)], 'can_details':bool(await protection.console.allowed(application.bot,uid,'details')), 'name':entry[2] if len(entry)>2 and entry[2] else data.get('delegate_name'), 'role':data.get('delegate_role'), 'can_review':bool(await protection.console.allowed(application.bot,uid,'decide')), **{k:data.get(k) for k in ('detected','processed','pending')}},headers=_OK_WEB_HEADERS)
 
 
 def _web_post_guard(request):
@@ -11002,8 +11014,8 @@ async def ok_web_reviews(request: Request):
         if not item or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): continue
         sample = protection.incident_sample(item) or item.get('review_evidence') or {}
         visual = bool(sample.get('attachments') or item.get('review_photo_id'))
-        eligible = bool(item.get('proof') and not item.get('decision') and not item.get('corrected_decision') and not (item.get('administrative_closure') or {}).get('verdict') and not visual and (protection.mode(item['chat_id']) != 'OFF' or protection.historical_source_missing(item)))
-        result.append({'id':row[0],'proof':item.get('proof'),'group':protection.group_title(item['chat_id']),'sender':item.get('sender_name') or 'غير متاح','reason':decision_explanation(item.get('review_reason') or item.get('category')),'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800],'visual':visual,'eligible':eligible})
+        eligible = bool(item.get('proof') and not item.get('decision') and not item.get('corrected_decision') and not (item.get('administrative_closure') or {}).get('verdict') and (not visual or bool(await _web_photo_id(bot,uid,item))) and (protection.mode(item['chat_id']) != 'OFF' or protection.historical_source_missing(item)))
+        result.append({'id':row[0],'proof':item.get('proof'),'group':protection.group_title(item['chat_id']),'sender':item.get('sender_name') or 'غير متاح','reason':decision_explanation(item.get('review_reason') or item.get('category')),'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800],'visual':visual,'photo':bool(await _web_photo_id(bot,uid,item)) if visual else False,'eligible':eligible})
     return _OKWebJSON({'items':result},headers=_OK_WEB_HEADERS)
 
 @app.post('/ok-web/api/reviews/{iid}', include_in_schema=False)
@@ -11020,7 +11032,8 @@ async def ok_web_decision(iid: str, request: Request):
     item = await protection.records.incident(bot,iid,activate=False)
     if not item or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): raise HTTPException(status_code=403)
     sample = protection.incident_sample(item) or item.get('review_evidence') or {}
-    if not item.get('proof') or item['proof'] != body.get('proof') or item.get('decision') or item.get('corrected_decision') or (item.get('administrative_closure') or {}).get('verdict') or sample.get('attachments') or item.get('review_photo_id'): raise HTTPException(status_code=409)
+    if not item.get('proof') or item['proof'] != body.get('proof') or item.get('decision') or item.get('corrected_decision') or (item.get('administrative_closure') or {}).get('verdict'): raise HTTPException(status_code=409)
+    if (sample.get('attachments') or item.get('review_photo_id')) and not await _web_photo_id(bot,uid,item): raise HTTPException(status_code=409)
     if protection.mode(item['chat_id']) == 'OFF' and not protection.historical_source_missing(item): raise HTTPException(status_code=409)
     item = await protection.records.incident(bot,iid)
     if not item or item.get('proof') != body.get('proof') or item.get('decision') or item.get('corrected_decision'): raise HTTPException(status_code=409)
@@ -11031,3 +11044,83 @@ async def ok_web_decision(iid: str, request: Request):
         ok = bool(await protection.decide(bot,item,body['decision'],uid))
         protection.queue_review_refresh(bot,item)
     return _OKWebJSON({'recorded':ok},headers=_OK_WEB_HEADERS)
+
+
+from fastapi.responses import Response as _OKWebResponse
+async def _web_photo_id(bot,uid,item):
+    import semantic_analysis
+    sample = protection.incident_sample(item) or {}
+    evidence = getattr(protection,'review_photos',{}).get(f"{item['chat_id']}:{item['message_id']}")
+    photo = evidence[1] if evidence and evidence[0] == item.get('proof') else item.get('review_photo_id')
+    if not photo or (not item.get('review_photo_id') and (item.get('source') or {}).get('proof') != item.get('proof')): return None
+    if semantic_analysis.free_visual_child_hold(sample.get('text','')) or 'sexual/minors' in (sample.get('free_ai_scores') or {}): return None
+    if item['chat_id'] not in await protection.console.allowed(bot,uid,'details') or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): return None
+    return photo
+
+@app.get('/ok-web/api/photo/{iid}',include_in_schema=False)
+async def ok_web_photo(iid:str,request:Request):
+    uid = _web_uid(request); bot = application.bot
+    if not _STARTED: raise HTTPException(status_code=503)
+    rows = await protection.review_case_rows(bot,uid)
+    if not any(row[0]==iid for row,_,_ in rows): raise HTTPException(status_code=404)
+    item = await protection.records.incident(bot,iid,activate=False)
+    photo = await _web_photo_id(bot,uid,item) if item else None
+    if not photo: raise HTTPException(status_code=404)
+    f = await bot.get_file(photo)
+    if not f.file_size or f.file_size > 5*1024*1024: raise HTTPException(status_code=413)
+    raw = bytes(await f.download_as_bytearray())
+    if not raw.startswith(b'\xff\xd8\xff'): raise HTTPException(status_code=415)
+    return _OKWebResponse(raw,media_type='image/jpeg',headers=_OK_WEB_HEADERS)
+
+@app.get('/ok-web/api/records',include_in_schema=False)
+async def ok_web_records(request:Request,page:int=0):
+    uid = _web_uid(request)
+    if not _STARTED: raise HTTPException(status_code=503)
+    scope = await protection.console.allowed(application.bot,uid,'details')
+    if not scope: raise HTTPException(status_code=403)
+    rows = sorted((r for r in protection.records.summaries() if r[1] in scope and not r[6]),key=lambda r:r[2],reverse=True)
+    page=max(0,page); items=[]
+    for iid,cid,stamp,mid,d,p,n in rows[page*20:page*20+20]:
+        items.append({'group':protection.group_title(cid),'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'detected':d,'processed':p})
+    return _OKWebJSON({'items':items,'total':len(rows)},headers=_OK_WEB_HEADERS)
+
+
+@app.get('/ok-web/api/avatar', include_in_schema=False)
+async def ok_web_avatar(request: Request):
+    uid = _web_uid(request)
+    if not _STARTED: raise HTTPException(status_code=503)
+    try:
+        photos = await application.bot.get_user_profile_photos(uid, limit=1)
+        if not photos.photos: raise HTTPException(status_code=404)
+        f = await application.bot.get_file(photos.photos[0][0].file_id)
+        if not f.file_size or f.file_size > 1024*1024: raise HTTPException(status_code=404)
+        raw = bytes(await f.download_as_bytearray())
+        if not raw.startswith(b'\xff\xd8\xff'): raise HTTPException(status_code=404)
+        return _OKWebResponse(raw,media_type='image/jpeg',headers=_OK_WEB_HEADERS)
+    except HTTPException: raise
+    except Exception: raise HTTPException(status_code=404)
+
+@app.get('/ok-web/api/supervisors', include_in_schema=False)
+async def ok_web_supervisors(request: Request):
+    uid = _web_uid(request)
+    if not _is_bot_owner(uid):
+        raise HTTPException(status_code=403)
+    if not _STARTED:
+        raise HTTPException(status_code=503)
+    console = protection.console
+    grants = console.grants()
+    delegates = _admin_delegates()
+    staff = {str(x) for x in global_settings.get('ok_support_staff', [])}
+    items = []
+    for key in sorted(set(grants) | set(delegates), key=str):
+        if not str(key).isdigit() or _is_bot_owner(key):
+            continue
+        grant = grants.get(key, {})
+        delegate = delegates.get(key, {})
+        if not (grant.get('active') or delegate.get('active')):
+            continue
+        target = int(key)
+        scopes = {cap: await console.allowed(application.bot, target, cap) for cap in ('live','details','decide','execute')}
+        groups = [{'name': protection.group_title(cid), 'caps': [cap for cap, ids in scopes.items() if cid in ids]} for cid in sorted(set().union(*scopes.values()))]
+        items.append({'id':target,'name':protection.actor_name(target),'web_access':_is_security_panel_owner(target),'support':str(key) in staff,'groups':groups})
+    return _OKWebJSON({'items':items},headers=_OK_WEB_HEADERS)
