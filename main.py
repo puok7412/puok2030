@@ -11166,10 +11166,13 @@ async def ok_web_avatar(request: Request):
     try:
         photos = await application.bot.get_user_profile_photos(uid, limit=1)
         if not photos.photos: raise HTTPException(status_code=404)
-        f = await application.bot.get_file(photos.photos[0][0].file_id)
-        if not f.file_size or f.file_size > 1024*1024: raise HTTPException(status_code=404)
+        sizes = photos.photos[0]
+        photo = max((p for p in sizes if not p.file_size or p.file_size <= 1024*1024), key=lambda p: p.width*p.height, default=None)
+        if photo is None: raise HTTPException(status_code=404)
+        f = await application.bot.get_file(photo.file_id)
+        if f.file_size and f.file_size > 1024*1024: raise HTTPException(status_code=404)
         raw = bytes(await f.download_as_bytearray())
-        if not raw.startswith(b'\xff\xd8\xff'): raise HTTPException(status_code=404)
+        if len(raw) > 1024*1024 or not raw.startswith(b'\xff\xd8\xff'): raise HTTPException(status_code=404)
         return _OKWebResponse(raw,media_type='image/jpeg',headers=_OK_WEB_HEADERS)
     except HTTPException: raise
     except Exception: raise HTTPException(status_code=404)
