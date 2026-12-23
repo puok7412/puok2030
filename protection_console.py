@@ -638,7 +638,16 @@ class ProtectionConsole:
                 return False
         if record.get("send_uncertain") and not record.get("message_id"):
             if not await self.recover_panel(bot, uid):
-                return False
+                if not explicit:
+                    return False
+                # Explicit user request permits one replacement after cooldown.
+                # Rotate identity so an unconfirmed old card cannot be adopted.
+                record.pop("send_uncertain", None)
+                record.pop("recovery_checked_at", None)
+                record.pop("fingerprint", None)
+                record["panel_key"] = secrets.token_hex(12)
+                if not await self.save_panel(bot, uid):
+                    return False
         fingerprint = hashlib.sha256(json.dumps({"identity": "monitoring_protection_ok_v2", "data": data}, sort_keys=True).encode()).hexdigest()
         unchanged = bool(record and record.get("message_id") and record.get("fingerprint") == fingerprint and not record.get("disabled"))
         if unchanged:
@@ -763,15 +772,12 @@ class ProtectionConsole:
                     if record.get("message_id"):
                         await self.remove_panel(context.bot, uid, workspace=True)
                         record = self.panels().setdefault(str(uid), {})
-                    record.pop("send_uncertain", None)
+                    # Preserve uncertain identity until recovery is attempted.
                     # Do not bypass Telegram rate limits or hard delivery blocks, but
                     # allow a user-initiated retry after transient transport/render
                     # failures restored from an older runtime.
                     err = record.get("last_delivery_error", {}) or {}
-                    if (not record.get("delivery_blocked")
-                            and record.get("rate_limit_until", 0) <= time.time()
-                            and err.get("reason") in ("transport_or_unknown", "preparation_failed")):
-                        record.pop("retry_at", None)
+                    # Respect existing cooldowns even on repeated explicit requests.
 
                 if not record.get("delivery_blocked") and record.get("retry_at", 0) <= time.time():
                     message = update.effective_message

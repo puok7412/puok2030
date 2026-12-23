@@ -7492,7 +7492,8 @@ class GroupProtection:
             elif data[2] == "open":
                 feedback = await query.message.reply_text("🔄 OK | جاري تحديث لوحة الحماية…")
                 async with self.console.user_lock(uid):
-                    await self.console.remove_panel(context.bot, uid, workspace=True)
+                    self.console.resume_delivery(uid)
+                    await self.console.recover_panel(context.bot, uid, query.message)
                     ok = await self.console.update_panel(context.bot, uid, explicit=True)
                 try:
                     await feedback.edit_text("✅ OK | تم تحديث لوحة الحماية." if ok else "⚠️ OK | تعذر تحديث اللوحة الآن؛ أعد المحاولة بعد قليل.")

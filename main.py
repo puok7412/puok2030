@@ -287,7 +287,11 @@ def _is_security_panel_owner(user_id):
         return True
     grants = global_settings.get("protection_access", {})
     grant = grants.get(str(uid), {}) if isinstance(grants, dict) else {}
-    return isinstance(grant, dict) and grant.get("active") is True
+    if isinstance(grant, dict) and grant.get("active") is True:
+        return True
+    delegate = _admin_delegates().get(str(uid))
+    return (isinstance(delegate, dict) and delegate.get("active") is True
+            and delegate.get("protection_central", True) is True)
 _SAVE_DEBOUNCE = float(
     os.getenv("SAVE_DEBOUNCE_SEC", "1.0")
 )  # يمكنك ضبطها مثلاً إلى 0.3
