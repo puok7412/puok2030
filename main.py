@@ -10936,20 +10936,37 @@ _OIDC_CALLBACK = _WEB_ORIGIN + "/ok-web/oidc/callback"
 def _oidc_config():
     return os.getenv("TELEGRAM_OIDC_CLIENT_ID", "").strip(), os.getenv("TELEGRAM_OIDC_CLIENT_SECRET", "").strip()
 
+from fastapi.responses import FileResponse as _OKAssetResponse
+
+@app.get('/ok-web/assets/{name}', include_in_schema=False)
+async def ok_web_brand_asset(name: str):
+    types = {'OK_WELCOME_2026.webp': 'image/webp', 'nook.jpg': 'image/jpeg'}
+    if name not in types:
+        raise HTTPException(status_code=404)
+    path = _OKWebPath(__file__).with_name(name)
+    if not path.is_file():
+        raise HTTPException(status_code=404)
+    return _OKAssetResponse(path, media_type=types[name], headers={'Cache-Control':'public, max-age=3600','X-Content-Type-Options':'nosniff'})
+
+_OK_LOGIN_TEMPLATE = '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OK | تسجيل الدخول الآمن</title><link rel="icon" href="/ok-web/assets/nook.jpg"><style>\n*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at top,#14385b,#071222 65%);color:#eef7ff;font-family:Tahoma,Arial,sans-serif;text-align:center;padding:28px 18px}main{max-width:1100px;margin:auto} .banner{width:100%;display:block;border-radius:24px;border:1px solid #38bdf8;box-shadow:0 0 36px #149fe74d;animation:glow 5s ease-in-out infinite}h1{font-size:clamp(25px,4vw,42px);margin:26px 0 10px}p{font-size:clamp(16px,2vw,20px);line-height:1.8;color:#b9d5e9}.features{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;margin:22px 0}.feature{background:#102b43;border:1px solid #265b79;border-radius:14px;padding:15px 20px;font-size:17px}.feature span{display:inline-block;color:#57dfff;animation:float 3s ease-in-out infinite}.feature:nth-child(2) span{animation-delay:.5s}.feature:nth-child(3) span{animation-delay:1s}button,.back{display:inline-flex;align-items:center;justify-content:center;gap:12px;background:linear-gradient(120deg,#087dbb,#229ed9);color:white;border:1px solid #70d9ff;border-radius:15px;padding:19px 35px;font:bold 21px Tahoma,Arial;cursor:pointer;text-decoration:none;min-width:min(100%,340px);box-shadow:0 8px 30px #009fe34d}button:hover{filter:brightness(1.15)}button:focus-visible,a:focus-visible{outline:3px solid white;outline-offset:4px}small{display:block;color:#9bb7cd;margin:20px 0;font-size:14px}.error{color:#ffd0a0}@keyframes glow{50%{box-shadow:0 0 55px #149fe788}}@keyframes float{50%{transform:translateY(-4px)}}@media(prefers-reduced-motion:reduce){*{animation:none!important}}@media(max-width:600px){body{padding:15px 12px}.banner{border-radius:14px}.feature{padding:10px;font-size:14px}button{font-size:18px;padding:16px}}\n</style></head><body><main><img class="banner" src="/ok-web/assets/OK_WELCOME_2026.webp" alt="OK | مركز إدارة النشر وحماية المحتوى"><h1>مركز القيادة والتحكم المركزي</h1><p>منصة موحدة لإدارة النشر والرصد وحماية المحتوى ومتابعة العمليات والتقارير.</p><div class="features"><div class="feature"><span>◈</span> إدارة النشر</div><div class="feature"><span>⬡</span> الرصد والحماية</div><div class="feature"><span>▥</span> الإحصائيات والتقارير</div></div>__ACTION__<small>مصادقة تلجرام الرسمية • الدخول للحسابات المصرح لها فقط</small></main></body></html>'
+_OK_LOGIN_ACTION = '<form method="post" action="/ok-web/oidc/start"><button type="submit"><svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22 2 2 10l7 3 3 8 10-19zM9 13l9-7-6 10"/></svg> تسجيل الدخول عبر تلجرام</button></form>'
+
 def _oidc_error(message, status=400):
-    return _OKWebHTML('<html lang="ar" dir="rtl"><meta charset="utf-8"><body style="background:#091426;color:white;text-align:center;padding:12vh;font-family:Arial"><h1>OK | تسجيل الدخول الآمن</h1><p>'+html.escape(message)+'</p><a style="color:#54c9ff" href="/ok-web/login">العودة لتسجيل الدخول</a></body></html>', status_code=status, headers=_OK_WEB_HEADERS)
+    action = '<p class="error">'+html.escape(message)+'</p><a class="back" href="/ok-web/login">العودة لتسجيل الدخول</a>'
+    return _OKWebHTML(_OK_LOGIN_TEMPLATE.replace('__ACTION__',action), status_code=status, headers={**_OK_WEB_HEADERS,'Referrer-Policy':'same-origin'})
 
 @app.get('/ok-web/login', include_in_schema=False)
 async def ok_web_login(request: Request):
     client, secret = _oidc_config()
     if not client or not secret:
         return _oidc_error('لم تكتمل إعدادات المصادقة الرسمية. راجع إدارة النظام.', 503)
-    return _OKWebHTML('<html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="background:#091426;color:white;text-align:center;padding:12vh;font-family:Arial"><h1 style="color:#38bdf8">OK</h1><h2>مركز القيادة والتحكم المركزي</h2><p>الدخول للحسابات المصرح لها فقط</p><form method="post" action="/ok-web/oidc/start"><button style="background:#229ed9;color:white;border:0;border-radius:12px;padding:16px;font-size:18px;cursor:pointer">تسجيل الدخول عبر تلجرام</button></form><p>اختر حسابك في صفحة مصادقة تلجرام.</p></body></html>', headers=_OK_WEB_HEADERS)
+    return _OKWebHTML(_OK_LOGIN_TEMPLATE.replace('__ACTION__',_OK_LOGIN_ACTION), headers={**_OK_WEB_HEADERS,'Referrer-Policy':'same-origin'})
 
 @app.post('/ok-web/oidc/start', include_in_schema=False)
 async def ok_web_oidc_start(request: Request):
     if request.headers.get('origin') != _WEB_ORIGIN:
-        raise HTTPException(status_code=403)
+        logger.warning('web_oidc_start_origin_rejected missing=%s null=%s', not request.headers.get('origin'), request.headers.get('origin') == 'null')
+        return _oidc_error('تعذر بدء المصادقة من هذه الصفحة. عد إلى صفحة الدخول وحاول مجددًا.', 403)
     client, secret = _oidc_config()
     if not client or not secret:
         return _oidc_error('لم تكتمل إعدادات المصادقة.', 503)
