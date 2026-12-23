@@ -136,8 +136,8 @@ class _SafeOperationalLog(logging.Filter):
             path = re.sub(
                 r"/webhook/[^\s?\"']+", "/webhook/[REDACTED]", str(record.args[2])
             )
-            if path.startswith("/ok-web/auth?"):
-                path = "/ok-web/auth?[REDACTED]"
+            if path.startswith(("/ok-web/auth?", "/ok-web/oidc/callback?")):
+                path = path.split("?", 1)[0] + "?[REDACTED]"
             path = re.sub(
                 r"([?&](?:key|token|secret|setup_key|webhook_secret)=)[^&\s]+",
                 r"\1[REDACTED]",
@@ -3177,6 +3177,7 @@ async def start_with_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user = update.effective_user
     args = context.args or []
+
 
     if not args:
         # /start is a publishing welcome, never an admin-panel shortcut.
@@ -10911,12 +10912,10 @@ async def _shutdown():
     await application.shutdown()
 
 # OK WEB-01: Telegram-authenticated read-only dashboard.
-import hmac as _web_hmac
 from fastapi.responses import HTMLResponse as _OKWebHTML, JSONResponse as _OKWebJSON, RedirectResponse as _OKWebRedirect
 from pathlib import Path as _OKWebPath
 _OK_WEB_HEADERS = {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'}
 _WEB_SESSIONS = {}
-_WEB_USED = {}
 _WEB_ORIGIN = 'https://puok2030.onrender.com'
 
 def _web_uid(request):
@@ -10925,36 +10924,87 @@ def _web_uid(request):
         raise HTTPException(status_code=401)
     return entry[0]
 
+# Official Telegram OIDC: authorization code + PKCE, browser-bound state.
+import base64 as _oidc_b64
+from urllib.parse import urlencode as _oidc_query
+import httpx as _oidc_http
+
+_OIDC_PENDING = {}
+_OIDC_ISSUER = "https://oauth.telegram.org"
+_OIDC_CALLBACK = _WEB_ORIGIN + "/ok-web/oidc/callback"
+
+def _oidc_config():
+    return os.getenv("TELEGRAM_OIDC_CLIENT_ID", "").strip(), os.getenv("TELEGRAM_OIDC_CLIENT_SECRET", "").strip()
+
+def _oidc_error(message, status=400):
+    return _OKWebHTML('<html lang="ar" dir="rtl"><meta charset="utf-8"><body style="background:#091426;color:white;text-align:center;padding:12vh;font-family:Arial"><h1>OK | تسجيل الدخول الآمن</h1><p>'+html.escape(message)+'</p><a style="color:#54c9ff" href="/ok-web/login">العودة لتسجيل الدخول</a></body></html>', status_code=status, headers=_OK_WEB_HEADERS)
+
 @app.get('/ok-web/login', include_in_schema=False)
 async def ok_web_login(request: Request):
-    return _OKWebHTML('<html lang="ar" dir="rtl"><meta charset="utf-8"><body style="background:#091426;color:white;text-align:center;padding:12vh;font-family:Arial"><h1>OK | تسجيل الدخول الآمن</h1><p>الدخول بالحساب المصرح له في البوت</p><script>function okWebAuth(user){if(!user || !user.hash){document.getElementById("login-status").textContent="تعذر استلام المصادقة";return;}document.getElementById("login-status").textContent="جارٍ التحقق من الصلاحيات...";window.location.replace("/ok-web/auth?"+new URLSearchParams(user).toString());}</script><p id="login-status" role="status"></p><p>لتبديل حساب تلجرام، اختر حساباً آخر من نافذة المصادقة. إذا ظهر الحساب السابق فقط، سجّل الخروج من جلسة تلجرام في المتصفح أو استخدم نافذة خاصة.</p><script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="okpuokbot" data-size="large" data-onauth="okWebAuth(user)"></script></body></html>',headers=_OK_WEB_HEADERS)
+    client, secret = _oidc_config()
+    if not client or not secret:
+        return _oidc_error('لم تكتمل إعدادات المصادقة الرسمية. راجع إدارة النظام.', 503)
+    return _OKWebHTML('<html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="background:#091426;color:white;text-align:center;padding:12vh;font-family:Arial"><h1 style="color:#38bdf8">OK</h1><h2>مركز القيادة والتحكم المركزي</h2><p>الدخول للحسابات المصرح لها فقط</p><form method="post" action="/ok-web/oidc/start"><button style="background:#229ed9;color:white;border:0;border-radius:12px;padding:16px;font-size:18px;cursor:pointer">تسجيل الدخول عبر تلجرام</button></form><p>اختر حسابك في صفحة مصادقة تلجرام.</p></body></html>', headers=_OK_WEB_HEADERS)
 
-@app.get('/ok-web/auth', include_in_schema=False)
-async def ok_web_auth(request: Request):
-    q = dict(request.query_params)
-    sig = q.pop('hash','')
-    try:
-        uid = int(q['id']); stamp = int(q['auth_date'])
-    except (KeyError, ValueError):
+@app.post('/ok-web/oidc/start', include_in_schema=False)
+async def ok_web_oidc_start(request: Request):
+    if request.headers.get('origin') != _WEB_ORIGIN:
         raise HTTPException(status_code=403)
+    client, secret = _oidc_config()
+    if not client or not secret:
+        return _oidc_error('لم تكتمل إعدادات المصادقة.', 503)
     now = time.time()
-    if not TOKEN or not 0 <= now-stamp <= 300 or not _is_security_panel_owner(uid):
-        raise HTTPException(status_code=403)
-    check = '\n'.join(k+'='+q[k] for k in sorted(q))
-    expected = _web_hmac.new(hashlib.sha256(TOKEN.encode()).digest(),check.encode(),hashlib.sha256).hexdigest()
-    if not _web_hmac.compare_digest(expected,sig):
-        raise HTTPException(status_code=403)
-    for key, expiry in list(_WEB_USED.items()):
-        if expiry < now: _WEB_USED.pop(key,None)
+    for key, value in list(_OIDC_PENDING.items()):
+        if value[0] < now: _OIDC_PENDING.pop(key, None)
+    if len(_OIDC_PENDING) >= 2048:
+        return _oidc_error('النظام مشغول، أعد المحاولة.', 503)
+    _OIDC_PENDING.pop(request.cookies.get('ok_oidc_state', ''), None)
+    state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
+    challenge = _oidc_b64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+    _OIDC_PENDING[state] = (now+300, verifier)
+    url = _OIDC_ISSUER+'/auth?'+_oidc_query({'client_id':client,'redirect_uri':_OIDC_CALLBACK,'response_type':'code','scope':'openid profile','state':state,'code_challenge':challenge,'code_challenge_method':'S256'})
+    response = _OKWebRedirect(url, status_code=303, headers=_OK_WEB_HEADERS)
+    response.set_cookie('ok_oidc_state',state,max_age=300,secure=True,httponly=True,samesite='lax',path='/ok-web')
+    return response
+
+@app.get('/ok-web/oidc/callback', include_in_schema=False)
+async def ok_web_oidc_callback(request: Request):
+    state = request.query_params.get('state','')
+    cookie = request.cookies.get('ok_oidc_state','')
+    if not state or not secrets.compare_digest(state,cookie):
+        return _oidc_error('طلب دخول غير صالح أو منتهي.')
+    item = _OIDC_PENDING.pop(state,None)
+    if not item or item[0] < time.time() or not request.query_params.get('code') or request.query_params.get('error'):
+        return _oidc_error('انتهت محاولة الدخول أو تم إلغاؤها.')
+    client, secret = _oidc_config()
+    try:
+        import jwt
+        async with _oidc_http.AsyncClient(timeout=12, follow_redirects=False) as http:
+            token = await http.post(_OIDC_ISSUER+'/token',auth=(client,secret),data={'grant_type':'authorization_code','code':request.query_params['code'],'redirect_uri':_OIDC_CALLBACK,'client_id':client,'code_verifier':item[1]})
+            token.raise_for_status()
+            raw = token.json()['id_token']
+            header = jwt.get_unverified_header(raw)
+            if header.get('alg') != 'RS256' or not header.get('kid'): raise ValueError('algorithm')
+            keys = await http.get(_OIDC_ISSUER+'/.well-known/jwks.json')
+            keys.raise_for_status()
+            key = next(k for k in keys.json()['keys'] if k.get('kid') == header['kid'] and k.get('kty') == 'RSA')
+            claims = jwt.decode(raw,jwt.PyJWK.from_dict(key,algorithm='RS256').key,algorithms=['RS256'],audience=client,issuer=_OIDC_ISSUER,options={'require':['exp','iat','sub','id']},leeway=15)
+            uid = int(claims['id'])
+            if uid <= 0: raise ValueError('identity')
+    except Exception as exc:
+        logger.warning('web_oidc_failed type=%s',type(exc).__name__)
+        return _oidc_error('تعذر التحقق من مصادقة تلجرام. أعد المحاولة.', 401)
+    if not _is_security_panel_owner(uid):
+        return _oidc_error('هذا الحساب غير مصرح له بالدخول إلى لوحة OK.',403)
+    now = time.time()
     for key, entry in list(_WEB_SESSIONS.items()):
         if entry[1] < now: _WEB_SESSIONS.pop(key,None)
-    if sig in _WEB_USED: raise HTTPException(status_code=403)
-    _WEB_USED[sig] = stamp+300
-    _WEB_SESSIONS.pop(request.cookies.get('ok_web_session',''), None)
+    _WEB_SESSIONS.pop(request.cookies.get('ok_web_session',''),None)
     sid = secrets.token_urlsafe(32)
-    _WEB_SESSIONS[sid] = (uid,now+3600, str(q.get('first_name','')+' '+q.get('last_name','')).strip()[:120])
+    _WEB_SESSIONS[sid] = (uid,now+3600,str(claims.get('name',''))[:120])
     response = _OKWebRedirect('/ok-web',headers=_OK_WEB_HEADERS)
     response.set_cookie('ok_web_session',sid,max_age=3600,secure=True,httponly=True,samesite='lax',path='/ok-web')
+    response.delete_cookie('ok_oidc_state',path='/ok-web',secure=True,httponly=True,samesite='lax')
     return response
 
 @app.get('/ok-web', include_in_schema=False)
