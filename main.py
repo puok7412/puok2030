@@ -10926,8 +10926,8 @@ def _web_uid(request):
     return entry[0]
 
 @app.get('/ok-web/login', include_in_schema=False)
-async def ok_web_login():
-    return _OKWebHTML('<html lang="ar" dir="rtl"><meta charset="utf-8"><body style="background:#091426;color:white;text-align:center;padding:12vh;font-family:Arial"><h1>OK | تسجيل الدخول الآمن</h1><p>الدخول بالحساب المصرح له في البوت</p><script>function okWebAuth(user){if(!user || !user.hash){document.getElementById("login-status").textContent="تعذر استلام المصادقة";return;}document.getElementById("login-status").textContent="جارٍ التحقق من الصلاحيات...";window.location.replace("/ok-web/auth?"+new URLSearchParams(user).toString());}</script><p id="login-status" role="status"></p><script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="okpuokbot" data-size="large" data-onauth="okWebAuth(user)"></script></body></html>',headers=_OK_WEB_HEADERS)
+async def ok_web_login(request: Request):
+    return _OKWebHTML('<html lang="ar" dir="rtl"><meta charset="utf-8"><body style="background:#091426;color:white;text-align:center;padding:12vh;font-family:Arial"><h1>OK | تسجيل الدخول الآمن</h1><p>الدخول بالحساب المصرح له في البوت</p><script>function okWebAuth(user){if(!user || !user.hash){document.getElementById("login-status").textContent="تعذر استلام المصادقة";return;}document.getElementById("login-status").textContent="جارٍ التحقق من الصلاحيات...";window.location.replace("/ok-web/auth?"+new URLSearchParams(user).toString());}</script><p id="login-status" role="status"></p><p>لتبديل حساب تلجرام، اختر حساباً آخر من نافذة المصادقة. إذا ظهر الحساب السابق فقط، سجّل الخروج من جلسة تلجرام في المتصفح أو استخدم نافذة خاصة.</p><script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="okpuokbot" data-size="large" data-onauth="okWebAuth(user)"></script></body></html>',headers=_OK_WEB_HEADERS)
 
 @app.get('/ok-web/auth', include_in_schema=False)
 async def ok_web_auth(request: Request):
@@ -10950,6 +10950,7 @@ async def ok_web_auth(request: Request):
         if entry[1] < now: _WEB_SESSIONS.pop(key,None)
     if sig in _WEB_USED: raise HTTPException(status_code=403)
     _WEB_USED[sig] = stamp+300
+    _WEB_SESSIONS.pop(request.cookies.get('ok_web_session',''), None)
     sid = secrets.token_urlsafe(32)
     _WEB_SESSIONS[sid] = (uid,now+3600, str(q.get('first_name','')+' '+q.get('last_name','')).strip()[:120])
     response = _OKWebRedirect('/ok-web',headers=_OK_WEB_HEADERS)
@@ -10993,7 +10994,9 @@ def _web_post_guard(request):
 
 @app.post('/ok-web/logout', include_in_schema=False)
 async def ok_web_logout(request: Request):
-    _web_post_guard(request)
+    # Logout must also clear expired or revoked sessions. Keep CSRF protection.
+    if request.headers.get("origin") != _WEB_ORIGIN:
+        raise HTTPException(status_code=403)
     _WEB_SESSIONS.pop(request.cookies.get('ok_web_session',''),None)
     response = _OKWebJSON({'ok':True},headers=_OK_WEB_HEADERS)
     response.delete_cookie('ok_web_session',path='/ok-web',secure=True,httponly=True,samesite='lax')
