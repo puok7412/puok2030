@@ -4832,15 +4832,15 @@ class GroupProtection:
             if not pending:
                 return
             humans, bots = {}, set()
-            for uid in {int(value) for value in self.h.get("BOT_OWNER_IDS", ())} | {int(value) for value, grant in self.h["_admin_delegates"]().items() if str(value).isdigit() and grant.get("active")}:
-                if cid in await self.console.central_scope(context.bot, uid):
+            for uid in {int(value) for value in self.h.get("BOT_OWNER_IDS", ())} | {int(value) for value, grant in self.h["_admin_delegates"]().items() if str(value).isdigit() and grant.get("active")} | {int(value) for value, grant in self.console.grants().items() if str(value).isdigit() and isinstance(grant, dict) and grant.get("active")}:
+                if await self.console.may(context.bot, uid, cid, "decide") and await self.console.may(context.bot, uid, cid, "execute"):
                     humans[uid] = SimpleNamespace(id=uid, is_bot=False)
             listed = list(humans.values())
             events = pending[:5]
             plan = {}
             for event in events:
                 for uid in sorted(humans):
-                    if str(uid) not in event.get("notice_attempts", {}):
+                    if event.get("notice_attempts", {}).get(str(uid)) in (None, "retryable"):
                         event.setdefault("notice_attempts", {})[str(uid)] = "pending"
                         plan.setdefault(uid, []).append(event)
             if plan and not await self.persist(context.bot, wait_remote=False):
@@ -4861,7 +4861,7 @@ class GroupProtection:
                     if self.mode(cid) == "OFF":
                         event["notice_attempts"][str(uid)] = "cancelled"
                         continue
-                    if cid not in await self.console.central_scope(context.bot, uid):
+                    if not (await self.console.may(context.bot, uid, cid, "decide") and await self.console.may(context.bot, uid, cid, "execute")):
                         revoked.add(uid)
                         event["notice_attempts"][str(uid)] = "revoked"
                         continue
@@ -4874,7 +4874,7 @@ class GroupProtection:
                         continue
 
                     async def send(**kwargs):
-                        if self.mode(cid) == "OFF" or cid not in await self.console.central_scope(context.bot, uid):
+                        if self.mode(cid) == "OFF" or not (await self.console.may(context.bot, uid, cid, "decide") and await self.console.may(context.bot, uid, cid, "execute")):
                             return None
                         if self.mode(cid) == "OFF" or (
                             self.review_complete(incident)
@@ -4936,7 +4936,7 @@ class GroupProtection:
                             "chat_not_found", "Forbidden", "BadRequest", "RetryAfter",
                         )
                         event["notice_attempts"][str(uid)] = (
-                            "not_delivered" if definitive else "failed_or_uncertain"
+                            "retryable" if failure == "RetryAfter" else ("not_delivered" if definitive else "failed_or_uncertain")
                         )
                         event.setdefault("notice_errors", {})[str(uid)] = failure
                         self.trace(
@@ -4955,7 +4955,7 @@ class GroupProtection:
                 # No eligible recipient: retain pending for bounded worker retries.
                 # A send rejected by Telegram is distinguishable from a timeout;
                 # unknown/pending attempts must never be resent blindly.
-                event["notice_closed"] = bool(attempts) or bool(incident and incident.get("decision"))
+                event["notice_closed"] = bool(incident and self.review_complete(incident)) or bool(humans and all(attempts.get(str(uid)) == "sent" for uid in humans))
                 if not any(value == "sent" for value in attempts.values()):
                     self.trace("notification", cid, event["message_id"],
                                result="not_confirmed", eligible=len(humans),
@@ -9505,10 +9505,13 @@ class GroupProtection:
             incident["forward_reporter_id"] = uid
             incident["forward_reporter_name"] = str(user.full_name)
             self.event(cid, source["user_id"], source["message_id"], Verdict("suspect", incident["review_reason"]), "review_only", notify=True, persist=False)
-            await self.persist(context.bot, wait_remote=False)
+            saved = await self.persist(context.bot, wait_remote=False)
+            if not saved:
+                await message.reply_text("⚠️ تعذر تثبيت البلاغ محلياً؛ يرجى إعادة التحويل.")
+                return True
             self.arm_notice(cid)
         if not incident.get("decision"):
-            await message.reply_text("🟠 البلاغ بانتظار مراجعة الإدارة.\n📍 المجموعة: " + self.group_title(cid))
+            await message.reply_text("🟠 البلاغ بانتظار المراجعة؛ لم يتأكد تسليم الإشعار بعد.\n📍 المجموعة: " + self.group_title(cid))
         return True
 
     async def training_targets(self, message, bot, uid, pending, page=0):
