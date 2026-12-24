@@ -11124,14 +11124,20 @@ async def ok_web_reviews(request: Request):
     if not scope: raise HTTPException(status_code=403)
     rows = await protection.review_case_rows(bot,uid)
     result = []
-    for row, item, saved in rows[:20]:
+    execute = await protection.console.allowed(bot,uid,'execute')
+    for row, item, saved in rows:
         if row[1] not in scope: continue
         item = item or await protection.records.incident(bot,row[0],activate=False)
         if not item or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): continue
         sample = protection.incident_sample(item) or item.get('review_evidence') or {}
         visual = bool(sample.get('attachments') or item.get('review_photo_id'))
-        eligible = bool(item.get('proof') and not item.get('decision') and not item.get('corrected_decision') and not (item.get('administrative_closure') or {}).get('verdict') and (not visual or bool(await _web_photo_id(bot,uid,item))) and (protection.mode(item['chat_id']) != 'OFF' or protection.historical_source_missing(item)))
-        result.append({'id':row[0],'proof':item.get('proof'),'group':protection.group_title(item['chat_id']),'sender':item.get('sender_name') or 'غير متاح','reason':decision_explanation(item.get('review_reason') or item.get('category')),'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800],'visual':visual,'photo':bool(await _web_photo_id(bot,uid,item)) if visual else False,'eligible':eligible})
+        photo = bool(await _web_photo_id(bot,uid,item)) if visual else False
+        historical = protection.historical_source_missing(item) or bool(item.get('target_is_admin'))
+        prior = item.get('decision')
+        eligible = bool(item.get('proof') and not item.get('corrected_decision') and not item.get('context_resolved_by') and not (item.get('administrative_closure') or {}).get('verdict') and (not visual or photo) and (protection.mode(item['chat_id']) != 'OFF' or historical))
+        actions = (['safe','violation'] if not prior else ['violation'] if prior == 'violation' and (historical or row[1] in execute) else []) if eligible else []
+        result.append({'id':row[0],'proof':item.get('proof'),'group':protection.group_title(item['chat_id']),'sender':item.get('sender_name') or 'غير متاح','reason':decision_explanation(item.get('review_reason') or item.get('category')),'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800],'visual':visual,'photo':photo,'eligible':bool(actions),'actions':actions,'historical':historical,'prior':prior})
+        if len(result) >= 20: break
     return _OKWebJSON({'items':result},headers=_OK_WEB_HEADERS)
 
 @app.post('/ok-web/api/reviews/{iid}', include_in_schema=False)
@@ -11148,18 +11154,22 @@ async def ok_web_decision(iid: str, request: Request):
     item = await protection.records.incident(bot,iid,activate=False)
     if not item or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): raise HTTPException(status_code=403)
     sample = protection.incident_sample(item) or item.get('review_evidence') or {}
-    if not item.get('proof') or item['proof'] != body.get('proof') or item.get('decision') or item.get('corrected_decision') or (item.get('administrative_closure') or {}).get('verdict'): raise HTTPException(status_code=409)
+    if not item.get('proof') or item['proof'] != body.get('proof') or item.get('corrected_decision') or item.get('context_resolved_by') or (item.get('administrative_closure') or {}).get('verdict'): raise HTTPException(status_code=409)
     if (sample.get('attachments') or item.get('review_photo_id')) and not await _web_photo_id(bot,uid,item): raise HTTPException(status_code=409)
-    if protection.mode(item['chat_id']) == 'OFF' and not protection.historical_source_missing(item): raise HTTPException(status_code=409)
+    historical = protection.historical_source_missing(item) or bool(item.get('target_is_admin'))
+    prior = item.get('decision')
+    if prior and (prior != 'violation' or body['decision'] != prior): raise HTTPException(status_code=409)
+    if prior and not historical and not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='execute'): raise HTTPException(status_code=403)
+    if protection.mode(item['chat_id']) == 'OFF' and not historical: raise HTTPException(status_code=409)
     item = await protection.records.incident(bot,iid)
-    if not item or item.get('proof') != body.get('proof') or item.get('decision') or item.get('corrected_decision'): raise HTTPException(status_code=409)
-    if item.get('target_is_admin') or protection.historical_source_missing(item):
+    if not item or item.get('proof') != body.get('proof') or item.get('decision') != prior or item.get('corrected_decision'): raise HTTPException(status_code=409)
+    if historical:
         count,_ = await protection.close_historical_batch(bot,uid,[(iid,item['proof'])],verdict=body['decision'])
         ok = bool(count)
     else:
-        ok = bool(await protection.decide(bot,item,body['decision'],uid))
+        ok = bool(await protection.decide(bot,item,body['decision'],uid,retry_partial=bool(prior)))
         protection.queue_review_refresh(bot,item)
-    return _OKWebJSON({'recorded':ok},headers=_OK_WEB_HEADERS)
+    return _OKWebJSON({'recorded':ok,'historical':historical,'complete':bool(ok and (historical or protection.review_complete(item)))},headers=_OK_WEB_HEADERS)
 
 
 from fastapi.responses import Response as _OKWebResponse
@@ -11200,6 +11210,45 @@ async def ok_web_records(request:Request,page:int=0):
         items.append({'group':protection.group_title(cid),'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'detected':d,'processed':p})
     return _OKWebJSON({'items':items,'total':len(rows)},headers=_OK_WEB_HEADERS)
 
+
+@app.get('/ok-web/api/historical', include_in_schema=False)
+async def ok_web_historical(request: Request, page: int = 0):
+    uid = _web_uid(request)
+    if not _STARTED: raise HTTPException(status_code=503)
+    bot = application.bot
+    scope = await protection.console.allowed(bot, uid, 'details')
+    if not scope: raise HTTPException(status_code=403)
+    rows = await protection.historical_review_cases(bot, uid)
+    items = []
+    for iid, proof in rows:
+        item = await protection.records.incident(bot, iid, activate=False)
+        if not item or item['chat_id'] not in scope: continue
+        sample = protection.incident_sample(item) or item.get('review_evidence') or {}
+        items.append({'id':iid,'proof':proof,'group':protection.group_title(item['chat_id']), 'sender':item.get('sender_name') or 'غير متاح','evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800], 'prior':item.get('decision')})
+    page=max(0,page)
+    return _OKWebJSON({'items':items[page*20:page*20+20],'total':len(items)},headers=_OK_WEB_HEADERS)
+
+@app.post('/ok-web/api/historical', include_in_schema=False)
+async def ok_web_historical_apply(request: Request):
+    uid = _web_post_guard(request)
+    if not _STARTED or _release_locked(): raise HTTPException(status_code=503)
+    body = await request.json()
+    if not isinstance(body,dict) or body.get('decision') not in ('safe','violation') or not isinstance(body.get('items'),list) or not 1 <= len(body['items']) <= 20: raise HTTPException(status_code=400)
+    bot = application.bot
+    scope = await protection.console.allowed(bot,uid,'details')
+    if not scope: raise HTTPException(status_code=403)
+    allowed = dict(await protection.historical_review_cases(bot,uid))
+    snapshot = []
+    for entry in body['items']:
+        if not isinstance(entry,dict) or not isinstance(entry.get('id'),str): raise HTTPException(status_code=400)
+        iid=entry['id']
+        if iid not in allowed or allowed[iid] != entry.get('proof'): raise HTTPException(status_code=409)
+        item=await protection.records.incident(bot,iid,activate=False)
+        if not item or item['chat_id'] not in scope or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): raise HTTPException(status_code=403)
+        if item.get('decision') and item['decision'] != body['decision']: raise HTTPException(status_code=409)
+        if (iid,allowed[iid]) not in snapshot: snapshot.append((iid,allowed[iid]))
+    count, result = await protection.close_historical_batch(bot,uid,snapshot,verdict=body['decision'])
+    return _OKWebJSON({'count':count,'total':len(snapshot),'result':result},headers=_OK_WEB_HEADERS)
 
 @app.get('/ok-web/api/avatar', include_in_schema=False)
 async def ok_web_avatar(request: Request):

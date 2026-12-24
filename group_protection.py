@@ -3383,7 +3383,7 @@ class GroupProtection:
     async def decide(
         self, bot, incident, decision, actor, *, verdict=None, retry_partial=False
     ):
-        if actor and decision in ("safe", "violation") and self.historical_source_missing(incident) and self.historical_eligible(incident, actor):
+        if actor and not incident.get("explicit_x") and decision in ("safe", "violation") and self.historical_source_missing(incident) and self.historical_eligible(incident, actor):
             self.trace("historical_decision", incident["chat_id"], incident["message_id"], result="started", actor=actor)
             count, reason = await self.close_historical_batch(bot, actor, [(incident["id"], incident["proof"])], verdict=decision)
             self.trace("historical_decision", incident["chat_id"], incident["message_id"], result=reason, actor=actor)
@@ -3430,8 +3430,10 @@ class GroupProtection:
             # A waiting callback must use the canonical, freshly saved record.
             incident = (self.state() or {}).get("incidents", {}).get(iid)
             if not incident or self.records.is_excluded(iid) or incident.get("proof") != expected_proof:
+                self.trace("decision_blocked", cid, result="missing_excluded_or_proof_changed")
                 return False
             if incident.get("context_resolved_by") or (incident.get("administrative_closure") or {}).get("remote_confirmed") is True:
+                self.trace("decision_blocked", cid, incident["message_id"], result="previously_resolved")
                 return False
             prior_decision = incident.get("decision")
             results = incident.setdefault("results", {})
@@ -3563,13 +3565,17 @@ class GroupProtection:
             elif incident.get("automatic_forward") is True and not actor and verdict and verdict.level == "confirmed":
                 # Machine verdict is not human training evidence.
                 await self.enforce_incident(bot, incident, verdict, incident["claim_generation"])
-            elif incident.get("moderator_review") is True and incident.get("actor_id"):
+            elif incident.get("actor_id") and incident.get("manual_authorized") is True:
                 # A persisted explicit moderator decision is authority to act;
                 # it must not first create a punitive learning rule.
                 action_verdict = verdict or Verdict("confirmed", "authorized moderator report", incident.get("model") or "")
+                can_execute = await self.authorized(bot, actor, cid, capability="execute")
                 try:
-                    await self.enforce_incident(bot, incident, action_verdict, incident["claim_generation"])
-                    if self.moderator_retry_allowed(incident):
+                    if can_execute:
+                        await self.enforce_incident(bot, incident, action_verdict, incident["claim_generation"])
+                    else:
+                        incident["status"] = "approved_pending_execution"
+                    if can_execute and self.moderator_retry_allowed(incident):
                         incident["moderator_retry_attempts"] = 1
                         if await self.persist(bot, wait_remote=False):
                             await self.enforce_incident(bot, incident, action_verdict, incident["claim_generation"])
@@ -3742,7 +3748,7 @@ class GroupProtection:
             self.queue_review_refresh(bot, incident)
             if committed and (incident.get("forward_reporter_id") or incident.get("forward_reporter_ids")):
                 await self.notify_forward_reporters(bot, incident)
-            return True
+            return bool(committed)
 
     async def replay_approved_exact(self, bot, parent):
         sample = self.incident_sample(parent) or {}
@@ -4280,6 +4286,10 @@ class GroupProtection:
             return
         incident["source"] = copy.deepcopy(source)
         incident["sample"] = copy.deepcopy(sample)
+        # A direct reply authorizes this exact message, not stale contextual siblings.
+        if not incident.get("decision") and not incident.get("context_resolved_by"):
+            incident.pop("context_evidence", None)
+            incident.pop("context_delete_results", None)
         if command_deleted:
             incident.setdefault("command_deleted_ids", [])
             if message.message_id not in incident["command_deleted_ids"]:
@@ -4386,8 +4396,9 @@ class GroupProtection:
                    command=incident.get("results", {}).get("command"),
                    knowledge=incident.get("results", {}).get("knowledge"),
                    reason=incident.get("restriction_failure") or incident.get("failure_reason"))
-        result = incident.get("results", {})
-        complete = bool(fresh and self.review_complete(incident))
+        if not fresh and not incident.get("decision"):
+            await report_failure("لم يثبت اعتماد القرار؛ راجع سجل decision_blocked أو حالة الحفظ.")
+            return
         await private_result(self.execution_notice_html(incident, fresh=bool(fresh)))
 
     def appeal_authorized(self, actor, parent, ticket):
@@ -5829,7 +5840,7 @@ class GroupProtection:
     async def enforce_incident(self, bot, incident, verdict, generation):
         cid, uid, mid = incident["chat_id"], incident["user_id"], incident["message_id"]
         results = incident.setdefault("results", {})
-        moderator_review = incident.get("moderator_review") is True and bool(incident.get("actor_id"))
+        moderator_review = incident.get("manual_authorized") is True and bool(incident.get("actor_id"))
         if moderator_review:
             incident["review_retryable"] = False
         uncertain = incident.setdefault("uncertain_operations", {})
