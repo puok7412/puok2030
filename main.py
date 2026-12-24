@@ -11076,6 +11076,14 @@ async def ok_web_page(request: Request):
     except HTTPException: return _OKWebRedirect('/ok-web/login',headers=_OK_WEB_HEADERS)
     return _OKWebHTML(_OKWebPath(__file__).with_name('ok_web.html').read_text(encoding='utf-8'),headers=_OK_WEB_HEADERS)
 
+@app.get('/ok-web/api/review-count', include_in_schema=False)
+async def ok_web_review_count(request: Request):
+    uid = _web_uid(request)
+    if not _STARTED: raise HTTPException(status_code=503)
+    scope = await protection.console.allowed(application.bot, uid, 'decide')
+    pending = sum(row[6] for row in protection.records.summaries() if row[1] in scope) if scope else 0
+    return _OKWebJSON({'can_review': bool(scope), 'pending': pending}, headers=_OK_WEB_HEADERS)
+
 @app.get('/ok-web/api/status', include_in_schema=False)
 async def ok_web_status(request: Request):
     uid = _web_uid(request)
@@ -11209,9 +11217,27 @@ async def ok_web_records(request:Request,page:int=0):
     for iid,cid,stamp,mid,d,p,n in rows[page*20:page*20+20]:
         item = await protection.records.incident(application.bot,iid,activate=False) or {}
         closure = item.get('administrative_closure') or {}
-        items.append({'group':protection.group_title(cid),'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'detected':d,'processed':p,'channel':closure.get('channel') if closure.get('remote_confirmed') else item.get('decision_channel')})
+        items.append({'id':iid,'group':protection.group_title(cid),'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'detected':d,'processed':p,'channel':closure.get('channel') if closure.get('remote_confirmed') else item.get('decision_channel')})
     return _OKWebJSON({'items':items,'total':len(rows)},headers=_OK_WEB_HEADERS)
 
+
+@app.get('/ok-web/api/records/{iid}', include_in_schema=False)
+async def ok_web_record_detail(iid: str, request: Request):
+    uid = _web_uid(request)
+    if not _STARTED: raise HTTPException(status_code=503)
+    bot = application.bot
+    scope = await protection.console.allowed(bot, uid, 'details')
+    row = next((r for r in protection.records.summaries() if r[0] == iid and r[1] in scope), None)
+    if not row: raise HTTPException(status_code=404)
+    item = await protection.records.incident(bot, iid, activate=False)
+    if not item or item.get('chat_id') != row[1] or not await protection.authorized(bot, uid, row[1], group_only=True, capability='details'):
+        raise HTTPException(status_code=404)
+    sample = protection.incident_sample(item) or item.get('review_evidence') or {}
+    closure = item.get('administrative_closure') or {}
+    closed = closure.get('remote_confirmed') is True and closure.get('phase') == 'committed'
+    verdict = closure.get('verdict') if closed else item.get('corrected_decision') or item.get('decision')
+    outcome = 'اعتماد إداري دون عقوبة جديدة' if closed else ' | '.join(protection.verified_action_summary(item)) if verdict == 'violation' else 'لا توجد عقوبة مثبتة لهذا القرار'
+    return _OKWebJSON({'id':iid, 'group':protection.group_title(row[1]), 'sender':item.get('sender_name') or 'غير متاح', 'reporter':item.get('forward_reporter_name'), 'reporter_id':item.get('forward_reporter_id'), 'actor':closure.get('actor_name') if closed else item.get('actor_name'), 'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:4000], 'reason':decision_explanation(item.get('review_reason') or item.get('category')), 'verdict':verdict, 'outcome':outcome, 'date':datetime.fromtimestamp(row[2],KSA_TZ).isoformat(), 'channel':closure.get('channel') if closed else item.get('decision_channel'), 'pending':bool(row[6])},headers=_OK_WEB_HEADERS)
 
 @app.get('/ok-web/api/historical', include_in_schema=False)
 async def ok_web_historical(request: Request, page: int = 0):
