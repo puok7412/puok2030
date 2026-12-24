@@ -11206,13 +11206,87 @@ async def ok_web_photo(iid:str,request:Request):
     if not raw.startswith(b'\xff\xd8\xff'): raise HTTPException(status_code=415)
     return _OKWebResponse(raw,media_type='image/jpeg',headers=_OK_WEB_HEADERS)
 
+@app.get('/ok-web/api/security/groups/{cid}', include_in_schema=False)
+async def ok_web_group_detail(cid: int, request: Request):
+    uid = _web_uid(request)
+    if not _STARTED: raise HTTPException(status_code=503)
+    bot = application.bot
+    scope = await protection.console.allowed(bot, uid, 'live')
+    if not scope:
+        scope = await protection.console.allowed(bot, uid, 'details')
+    if cid not in scope or cid == TG_BACKUP_CHAT_ID:
+        raise HTTPException(status_code=404)
+    rows = [r for r in protection.records.summaries() if r[1] == cid]
+    restrictions = (protection.state() or {}).get('restrictions', {}).values()
+    restricted = {r.get('user_id') for r in restrictions if r.get('chat_id') == cid and r.get('restriction_confirmed') is True and r.get('status') not in ('restored', 'externally_changed') and r.get('user_id')}
+    stamp = max((r[2] for r in rows), default=0)
+    details = cid in await protection.console.allowed(bot, uid, 'details')
+    return _OKWebJSON({'name': protection.group_title(cid), 'active': cid in protection.active_group_ids(), 'mode': protection.mode_label(cid), 'detected': sum(r[4] for r in rows), 'processed': sum(r[5] for r in rows), 'pending': sum(r[6] for r in rows), 'restricted': len(restricted), 'last': datetime.fromtimestamp(stamp,KSA_TZ).isoformat() if stamp else None, 'can_details': details}, headers=_OK_WEB_HEADERS)
+
+
+@app.get('/ok-web/api/security/groups/{cid}/report', include_in_schema=False)
+async def ok_web_group_report(cid: int, request: Request, start: str, end: str, part: int = 0):
+    uid = _web_uid(request)
+    if not _STARTED: raise HTTPException(status_code=503)
+    bot = application.bot
+    if cid == TG_BACKUP_CHAT_ID or cid not in await protection.console.allowed(bot, uid, 'details') or not await protection.authorized(bot, uid, cid, group_only=True, capability='details'):
+        raise HTTPException(status_code=403)
+    # Identity-bearing exports require central security authority for this group.
+    if uid not in BOT_OWNER_IDS and cid not in await protection.console.central_scope(bot, uid):
+        raise HTTPException(status_code=403)
+    def identity(actor_id, name=None):
+        if actor_id is None and not name:
+            return 'غير موثق'
+        label = protection.actor_name(actor_id, name)
+        role = _owner_display_role(actor_id) if actor_id is not None else ''
+        if actor_id == 0:
+            role = 'آلي'
+        if not role and actor_id is not None:
+            grant = _admin_delegates().get(str(actor_id), {})
+            if isinstance(grant, dict) and grant.get('active') and grant.get('protection_central', True):
+                role = 'مشرف تنفيذي (الصفة الحالية)'
+        return label + (' | ' + role if role else ' | الصفة غير موثقة')
+    try:
+        first = datetime.strptime(start, '%Y-%m-%d').replace(tzinfo=KSA_TZ)
+        last = datetime.strptime(end, '%Y-%m-%d').replace(tzinfo=KSA_TZ)
+        days = (last-first).days
+        if not 0 <= days <= 6 or part < 0: raise ValueError()
+    except (ValueError, OverflowError):
+        raise HTTPException(status_code=400)
+    rows = sorted((r for r in protection.records.summaries() if r[1] == cid and not r[6] and first.timestamp() <= r[2] < last.timestamp()+86400), key=lambda r:r[2], reverse=True)
+    items = []
+    for iid, _, stamp, mid, detected, processed, pending in rows[part*30:part*30+30]:
+        item = await protection.records.incident(bot, iid, activate=False) or {}
+        if item.get('chat_id') != cid:
+            items.append({'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'verdict':'غير متاح','outcome':'تعذر استرجاع التفاصيل','channel':''})
+            continue
+        closure = item.get('administrative_closure') or {}
+        closed = closure.get('remote_confirmed') is True and closure.get('phase') == 'committed'
+        verdict = closure.get('verdict') if closed else item.get('corrected_decision') or item.get('decision')
+        sample = protection.incident_sample(item) or item.get('review_evidence') or {}
+        correction = (item.get('corrections') or [{}])[-1] if item.get('corrected_decision') and not closed else {}
+        actor_id = closure.get('actor_id') if closed else correction.get('actor_id') if correction else item.get('actor_id')
+        actor_name = closure.get('actor_name') if closed else None if correction else item.get('actor_name')
+        decided = closure.get('at') if closed else correction.get('at') if correction else item.get('decided_at')
+        reporter_names = item.get('forward_reporter_names') or {}
+        reporters = [identity(k, v) for k,v in reporter_names.items() if str(k).isdigit()] if isinstance(reporter_names, dict) else []
+        if not reporters and (item.get('forward_reporter_id') or item.get('forward_reporter_name')):
+            reporters = [identity(item.get('forward_reporter_id'), item.get('forward_reporter_name'))]
+        execution_id = item.get('execution_actor_id')
+        execution_name = item.get('execution_actor_name')
+        executor = 'لا تنفيذ جديد' if closed else identity(execution_id, execution_name) if execution_id is not None or execution_name else 'غير موثق'
+        decision_date = datetime.fromtimestamp(decided,KSA_TZ).isoformat() if isinstance(decided,(int,float)) and decided > 0 else None
+        items.append({'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'sender':item.get('sender_name') or '', 'reporter':'؛ '.join(reporters) or 'غير موثق', 'actor':identity(actor_id, actor_name), 'executor':executor, 'decision_date':decision_date, 'evidence':str(sample.get('text') or sample.get('analysis_text') or '')[:4000], 'verdict':verdict, 'outcome':'اعتماد إداري دون عقوبة جديدة' if closed else ' | '.join(protection.verified_action_summary(item)) if verdict == 'violation' else 'لا توجد عقوبة مثبتة لهذا القرار', 'channel':closure.get('channel') if closed else None if correction else item.get('decision_channel')})
+    return _OKWebJSON({'group':protection.group_title(cid),'start':start,'end':end,'part':part,'total':len(rows),'items':items,'issued_by':identity(uid), 'issued':datetime.now(KSA_TZ).isoformat()},headers=_OK_WEB_HEADERS)
+
+
 @app.get('/ok-web/api/records',include_in_schema=False)
-async def ok_web_records(request:Request,page:int=0):
+async def ok_web_records(request:Request,page:int=0,group_id:int|None=None):
     uid = _web_uid(request)
     if not _STARTED: raise HTTPException(status_code=503)
     scope = await protection.console.allowed(application.bot,uid,'details')
     if not scope: raise HTTPException(status_code=403)
-    rows = sorted((r for r in protection.records.summaries() if r[1] in scope and not r[6]),key=lambda r:r[2],reverse=True)
+    rows = sorted((r for r in protection.records.summaries() if r[1] in scope and not r[6] and (group_id is None or r[1] == group_id)),key=lambda r:r[2],reverse=True)
     page=max(0,page); items=[]
     for iid,cid,stamp,mid,d,p,n in rows[page*20:page*20+20]:
         item = await protection.records.incident(application.bot,iid,activate=False) or {}
