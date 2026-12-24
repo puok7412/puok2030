@@ -2182,6 +2182,8 @@ class GroupProtection:
             "<blockquote expandable>" + quote + "</blockquote>",
         ]
 
+        if incident.get("forward_reporter_id"):
+            lines.insert(5, "👤 المبلّغ: " + self.account_link(incident["forward_reporter_id"], incident.get("forward_reporter_name")))
         if decision == "violation":
             lines += ["", "<b>الإجراءات المتخذة:</b>"]
             for action in self.verified_action_summary(incident):
@@ -4846,9 +4848,13 @@ class GroupProtection:
             if not pending:
                 return
             humans, bots = {}, set()
+            excluded = set()
             for uid in {int(value) for value in self.h.get("BOT_OWNER_IDS", ())} | {int(value) for value, grant in self.h["_admin_delegates"]().items() if str(value).isdigit() and grant.get("active")} | {int(value) for value, grant in self.console.grants().items() if str(value).isdigit() and isinstance(grant, dict) and grant.get("active")}:
-                if await self.console.may(context.bot, uid, cid, "decide") and await self.console.may(context.bot, uid, cid, "execute"):
+                if await self.console.may(context.bot, uid, cid, "decide"):
                     humans[uid] = SimpleNamespace(id=uid, is_bot=False)
+                else:
+                    excluded.add(uid)
+                    self.trace("notification", cid, recipient=uid, result="excluded_decide_scope")
             listed = list(humans.values())
             events = pending[:5]
             plan = {}
@@ -4875,23 +4881,23 @@ class GroupProtection:
                     if self.mode(cid) == "OFF":
                         event["notice_attempts"][str(uid)] = "cancelled"
                         continue
-                    if not (await self.console.may(context.bot, uid, cid, "decide") and await self.console.may(context.bot, uid, cid, "execute")):
+                    if not (await self.console.may(context.bot, uid, cid, "decide")):
                         revoked.add(uid)
                         event["notice_attempts"][str(uid)] = "revoked"
                         continue
                     if not incident:
                         event["notice_attempts"][str(uid)] = "source_unavailable"
                         continue
-                    if event.get("notice_closed") or self.review_complete(incident):
+                    if event.get("notice_closed") or self.review_result_ready(incident):
                         event["notice_closed"] = True
                         event["notice_attempts"][str(uid)] = "cancelled"
                         continue
 
                     async def send(**kwargs):
-                        if self.mode(cid) == "OFF" or not (await self.console.may(context.bot, uid, cid, "decide") and await self.console.may(context.bot, uid, cid, "execute")):
+                        if self.mode(cid) == "OFF" or not (await self.console.may(context.bot, uid, cid, "decide")):
                             return None
                         if self.mode(cid) == "OFF" or (
-                            self.review_complete(incident)
+                            self.review_result_ready(incident)
                             or event.get("notice_closed")
                         ):
                             return None
@@ -4969,7 +4975,7 @@ class GroupProtection:
                 # No eligible recipient: retain pending for bounded worker retries.
                 # A send rejected by Telegram is distinguishable from a timeout;
                 # unknown/pending attempts must never be resent blindly.
-                event["notice_closed"] = bool(incident and self.review_complete(incident)) or bool(humans and all(attempts.get(str(uid)) == "sent" for uid in humans))
+                event["notice_closed"] = bool(incident and self.review_result_ready(incident)) or bool(humans and all(attempts.get(str(uid)) in ("sent", "acknowledged") for uid in humans))
                 if not any(value == "sent" for value in attempts.values()):
                     self.trace("notification", cid, event["message_id"],
                                result="not_confirmed", eligible=len(humans),
@@ -4980,7 +4986,7 @@ class GroupProtection:
                 listed=len(listed),
                 eligible=len(humans),
                 excluded_bots=len(bots),
-                excluded_roles=len(revoked),
+                excluded_roles=len(revoked | excluded),
                 **counts,
             )
             await self.persist(context.bot, wait_remote=False)
@@ -8029,7 +8035,7 @@ class GroupProtection:
                 )
                 return
             if not await self.authorized(
-                context.bot, uid, incident["chat_id"], group_only=True
+                context.bot, uid, incident["chat_id"], group_only=True, capability="decide"
             ):
                 await query.message.reply_text("لم تعد مخولًا بمراجعة هذه المجموعة.")
                 return
@@ -9458,9 +9464,12 @@ class GroupProtection:
         if incident.get("proof") != source.get("proof"):
             await receipt("⚠️ مصدر غير مطابق", "اختلفت بصمة الدليل عن الأصل المحفوظ؛ لم يُنفذ إجراء.")
             return True
-        if incident.get("decision"):
+        closure = incident.get("administrative_closure") or {}
+        closed = closure.get("phase") == "committed" and closure.get("remote_confirmed") is True
+        if incident.get("decision") or closed:
+            decision = closure.get("verdict") if closed else incident.get("corrected_decision") or incident.get("decision")
             await message.reply_text(
-                self.execution_notice_html(incident, fresh=False) if decision_scope else html.escape(self.reporter_result(sample, incident.get("corrected_decision") or incident.get("decision"), incident, cid, str(user.full_name))),
+                self.execution_notice_html(incident, fresh=False) if decision_scope else html.escape(self.reporter_result(sample, decision, incident, cid, str(user.full_name))),
                 parse_mode="HTML", disable_web_page_preview=True,
             )
             return True
