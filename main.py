@@ -11217,7 +11217,7 @@ async def ok_web_records(request:Request,page:int=0):
     for iid,cid,stamp,mid,d,p,n in rows[page*20:page*20+20]:
         item = await protection.records.incident(application.bot,iid,activate=False) or {}
         closure = item.get('administrative_closure') or {}
-        items.append({'id':iid,'group':protection.group_title(cid),'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'detected':d,'processed':p,'channel':closure.get('channel') if closure.get('remote_confirmed') else item.get('decision_channel')})
+        items.append({'id':iid,'group':protection.group_title(cid),'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'detected':d,'processed':p,'verdict':closure.get('verdict') if closure.get('remote_confirmed') is True and closure.get('phase') == 'committed' else item.get('corrected_decision') or item.get('decision'),'channel':closure.get('channel') if closure.get('remote_confirmed') else item.get('decision_channel')})
     return _OKWebJSON({'items':items,'total':len(rows)},headers=_OK_WEB_HEADERS)
 
 
