@@ -615,7 +615,7 @@ def incident_pending(item):
     if item.get("record_excluded") or (item.get("corrected_decision") or item.get("decision")) == "safe":
         return False
     closure = item.get("administrative_closure") or {}
-    if closure.get("kind") == "historical_verdict_only" and closure.get("phase") == "committed" and closure.get("verdict") == "violation" and closure.get("remote_confirmed") is True:
+    if closure.get("kind") == "historical_verdict_only" and closure.get("phase") == "committed" and closure.get("verdict") in ("violation", "safe") and closure.get("remote_confirmed") is True:
         return False
     if item.get("context_resolution_saved") and item.get("context_resolved_proof") == item.get("proof") and item.get("decision") == "violation":
         return False
@@ -2131,9 +2131,13 @@ class GroupProtection:
             if parent and not parent.get("context_resolved_by"):
                 incident = parent
 
-        decision = incident.get("corrected_decision") or incident.get("decision")
+        closure = incident.get("administrative_closure") or {}
+        closed = closure.get("phase") == "committed" and closure.get("remote_confirmed") is True
+        decision = closure.get("verdict") if closed else incident.get("corrected_decision") or incident.get("decision")
         complete = self.review_complete(incident)
-        if decision == "safe":
+        if closed and decision == "violation":
+            status = "🟠 تم اعتماد المخالفة إدارياً؛ دون تنفيذ عقوبة جديدة"
+        elif decision == "safe":
             status = "🟢 تم اعتماد المحتوى سليماً"
         elif complete:
             status = "🟢 تم تنفيذ المخالفة"
@@ -2185,17 +2189,19 @@ class GroupProtection:
         elif decision == "safe":
             lines += ["", "✅ لم يُنفذ حذف أو تقييد بموجب قرار المحتوى السليم"]
 
-        actor_id, actor_name = self.incident_actor(incident)
+        actor_id, actor_name = (closure.get("actor_id"), closure.get("actor_name")) if closed else self.incident_actor(incident)
         lines += ["", "👤 صاحب القرار: " + self.account_link(actor_id, actor_name, role=True)]
         executor_id, executor_name = self.incident_actor(incident, execution=True)
-        if (executor_id, executor_name) != (actor_id, actor_name):
+        if not closed and (executor_id, executor_name) != (actor_id, actor_name):
             lines.append("👤 المنفذ: " + self.account_link(executor_id, executor_name, role=True))
 
         action_times = incident.get("confirmed_action_at") or {}
         times = [stamp for stamp in action_times.values()
                  if isinstance(stamp, (int, float)) and stamp > 0]
         executed = max(times) if times else None
-        decided = incident.get("decided_at")
+        decided = closure.get("at") if closed else incident.get("decided_at")
+        if closed:
+            executed = None
         final_stamp = executed or (decided if isinstance(decided, (int, float)) and decided > 0 else None)
         if final_stamp:
             final_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(float(final_stamp) + 10800))
@@ -3376,7 +3382,9 @@ class GroupProtection:
         self, bot, incident, decision, actor, *, verdict=None, retry_partial=False
     ):
         if actor and decision in ("safe", "violation") and self.historical_source_missing(incident) and self.historical_eligible(incident, actor):
-            count, _ = await self.close_historical_batch(bot, actor, [(incident["id"], incident["proof"])], verdict=decision)
+            self.trace("historical_decision", incident["chat_id"], incident["message_id"], result="started", actor=actor)
+            count, reason = await self.close_historical_batch(bot, actor, [(incident["id"], incident["proof"])], verdict=decision)
+            self.trace("historical_decision", incident["chat_id"], incident["message_id"], result=reason, actor=actor)
             return bool(count)
         if len(self.initialized()["models"]) >= MAX_MODELS-1 or len(self.knowledge()["entries"]) >= MAX_KNOWLEDGE_ENTRIES-1:
             await self.records.archive(bot, exclude={incident["id"]})
@@ -3871,6 +3879,9 @@ class GroupProtection:
         return "\n".join(lines)
 
     def review_result_ready(self, incident):
+        closure = incident.get("administrative_closure") or {}
+        if closure.get("phase") == "committed" and closure.get("remote_confirmed") is True:
+            return True
         if incident.get("corrected_decision"):
             return self.review_complete(incident)
         if incident.get("context_resolved_by"):
@@ -4013,7 +4024,7 @@ class GroupProtection:
         Button = self.h["InlineKeyboardButton"]
         rows = []
         link, _ = self.original_message_link(item)
-        if link and not item.get("decision") and not item.get("context_resolved_by"):
+        if link and not self.review_result_ready(item) and not item.get("decision") and not item.get("context_resolved_by"):
             rows.append([Button("مشاهدة الرسالة الأصلية ↗", url=link)])
         if self.review_result_ready(item):
             rows.append([Button("حسناً", callback_data=f"protect:ack:{iid}:{token}")])
@@ -4049,6 +4060,9 @@ class GroupProtection:
         item = state.get("incidents", {}).get(ids[0]) if len(ids)==1 else None
         if not item:
             return "الحالة غير متاحة؛ ارجع إلى قائمة المخالفات.", None
+        closure = item.get("administrative_closure") or {}
+        if closure.get("phase") == "committed" and closure.get("remote_confirmed") is True:
+            return self.execution_notice_html(item, fresh=False), self.review_controls(item)
         sample = self.incident_sample(item) or item.get("review_evidence") or {}
         body = sample.get("text") or ("صورة أو وسائط — الأصل غير متاح في هذه البطاقة." if sample.get("attachments") else sample.get("analysis_text") or "لا يوجد نص محفوظ.")
         body = re.sub(r"https?://[^\s<>]+", "[رابط في الأصل]", body).replace("@", "＠")
@@ -6677,6 +6691,8 @@ class GroupProtection:
             if item.get("proof"):
                 self.learn_context(item, verdict, uid)
             self.queue_review_refresh(bot, item)
+            if item.get("forward_reporter_id") or item.get("forward_reporter_ids"):
+                await self.notify_forward_reporters(bot, item)
         await self.persist(bot, wait_remote=False)
         self.h["logger"].info("security_disposition_committed actor=%s count=%s remote_confirmed=true", uid, len(changes))
         return len(changes), "remote_committed"
@@ -7777,11 +7793,16 @@ class GroupProtection:
         if action in iid_position:
             item = await self.records.incident(context.bot, data[iid_position[action]])
             if not item:
+                if action in ("decision", "resume"):
+                    await query.message.reply_text("الحالة غير متاحة؛ لم يُتخذ إجراء.")
                 return
             allowed = (await self.pending_scope(context.bot, uid, "execute" if item.get("decision") or item.get("corrected_decision") else "decide")
                        if incident_pending(item) or action == "resume" or item.get("outcome_saved") is False
                        else await self.console.allowed(context.bot, uid, "details"))
             if item["chat_id"] not in allowed:
+                if action in ("decision", "resume"):
+                    self.trace("decision_callback", item["chat_id"], item["message_id"], result="scope_denied", actor=uid)
+                    await query.message.reply_text("لا تملك صلاحية اتخاذ القرار لهذه الحالة.")
                 return
         if action in ("groups", "cases", "case", "ca", "restricted", "reporthub", "settingshub"):
             await self.dashboard_callback(query, context, uid, data)
@@ -8038,6 +8059,9 @@ class GroupProtection:
             else:
                 incident["moderator_review"] = True
                 fresh = await self.decide(context.bot, incident, decision, uid)
+                self.trace("decision_callback", incident["chat_id"], incident["message_id"], result="accepted" if fresh else "not_committed", actor=uid)
+                if not fresh and not self.review_result_ready(incident):
+                    await query.message.reply_text("⚠️ OK | لم يتأكد اعتماد القرار؛ الحالة باقية للمراجعة.")
             incident = (self.state() or {}).get("incidents", {}).get(incident["id"])
             if not incident or not await self.authorized(context.bot, uid, incident["chat_id"], group_only=True):
                 return
@@ -9225,8 +9249,10 @@ class GroupProtection:
         return "\n".join(lines)
 
     async def notify_forward_reporters(self, bot, incident):
-        decision = incident.get("corrected_decision") or incident.get("decision")
-        if decision not in ("safe", "violation") or incident.get("outcome_saved") is False:
+        closure = incident.get("administrative_closure") or {}
+        closed = closure.get("phase") == "committed" and closure.get("remote_confirmed") is True
+        decision = closure.get("verdict") if closed else incident.get("corrected_decision") or incident.get("decision")
+        if decision not in ("safe", "violation") or (not closed and incident.get("outcome_saved") is False):
             return
         ids = set(incident.get("forward_reporter_ids") or [])
         if incident.get("forward_reporter_id"):
