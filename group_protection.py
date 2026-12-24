@@ -2785,7 +2785,7 @@ class GroupProtection:
         ):
             return True
         if getattr(member, "status", None) in ("creator", "administrator", "owner"):
-            return False
+            return True
         if getattr(member, "status", None) in ("member", "restricted"):
             return False
         return None
@@ -5142,6 +5142,13 @@ class GroupProtection:
                 getattr(sender, "id", None),
             )
             self.remember_source(message, chat.id, user, sender, sample)
+            # Standalone symbols are not content evidence; keep flood detection above.
+            body = sample.get("text", "").strip()
+            if (not behavior and body and not sample.get("attachments") and not sample.get("links")
+                    and not any(ch.isalnum() for ch in body)
+                    and not getattr(message, "entities", None)):
+                self.trace("intake", chat.id, message.message_id, result="skipped", reason="standalone_symbols")
+                return
             sample["sender_kind"] = (
                 "channel"
                 if sender
@@ -5523,7 +5530,7 @@ class GroupProtection:
         if verdict.level == "safe" and semantic_analysis.free_child_safety_hold(free_text):
             verdict = Verdict("suspect", "child_safety_local_review")
         if verdict.level == "safe" and sample.get("media_analysis_status") == "partial":
-            verdict = Verdict("suspect", "media_ocr_unavailable")
+            self.trace("media_analysis", cid, mid, status="partial_ocr_no_independent_signal")
         if verdict.level == "safe":
             self.trace("classification", cid, mid, level="safe", reason=verdict.reason or "no_actionable_context",
                        scope="text", media_status=sample.get("media_analysis_status", "not_analyzed"))
@@ -7556,7 +7563,7 @@ class GroupProtection:
                 await self.cases_page(workspace, context.bot, uid, "p", 0)
             return
         active = self.h.get("_ACTIVE_ADMIN_UI", {}).get(uid)
-        review_action = data[1] in ("ack", "decision", "resume", "open")
+        review_action = data[1] in ("ack", "decision", "resume", "open", "forwardreport")
         if (
             active
             and not review_action
@@ -7644,10 +7651,10 @@ class GroupProtection:
             return
         if action == "forwardreport":
             # Source-less moderator reports are review tickets, not incidents.
-            # Only system owners/managers receive these alerts and may close or
+            # Only system-wide reviewers receive these unscoped alerts and may
             # classify them.  A violation decision teaches the content but never
             # fabricates deletion/restriction of an unavailable Telegram source.
-            if not self.h["_is_bot_owner"](uid) or len(data) != 4:
+            if len(data) != 4 or uid not in await self.unscoped_report_reviewers(context.bot):
                 return
             rid, op = data[2], data[3]
             if op not in ("violation", "safe", "close"):
@@ -9249,8 +9256,6 @@ class GroupProtection:
                  "👤 المبلّغ: " + str(reporter_name or (incident or {}).get("forward_reporter_name") or "غير موثق"),
                  "📍 المجموعة: " + (self.group_title(cid) if cid else "المصدر الأصلي غير موثق"),
                  "📝 القرينة: " + str(sample.get("text") or sample.get("analysis_text") or "مرفق بدون نص")[:1200]]
-        if decision == "violation":
-            lines.extend(self.verified_action_summary(incident) if incident else ("لم يُنفذ حذف أو تقييد لعدم توفر مصدر موثق.",))
         lines.extend(("", "شكرًا لحرصك ومساهمتك في حماية المجموعة."))
         return "\n".join(lines)
 
@@ -9294,6 +9299,12 @@ class GroupProtection:
             if verdict.level == "safe" and semantic_analysis.review_only_overlay(verdict.level, verdict.reason, signal):
                 verdict = Verdict("suspect", "semantic review")
         return verdict
+
+    async def unscoped_report_reviewers(self, bot):
+        groups = set(self.console.groups())
+        owners = {int(value) for value in self.h.get("BOT_OWNER_IDS", ())}
+        candidates = {int(value) for value, grant in self.h["_admin_delegates"]().items() if str(value).isdigit() and isinstance(grant, dict) and grant.get("active") and grant.get("protection_central", True) is True and grant.get("protection_groups") is None}
+        return owners | {uid for uid in candidates - owners if groups and groups <= await self.console.allowed(bot, uid, "decide")}
 
     async def private_input(self, update, context):
         """Private forwarded evidence: human authorization and Telegram source are distinct.
@@ -9373,7 +9384,7 @@ class GroupProtection:
                     break
         if not source:
             if not decision_scope:
-                await receipt("📨 تم استلام البلاغ", "🔎 لم يوفّر Telegram رابطاً موثقاً إلى الرسالة الأصلية؛ لم تُنفذ عقوبة، وأُحيل الدليل للإدارة.")
+
                 # A source-less supervisor report must still be actionable from
                 # the alert itself.  Persist a small review ticket so the
                 # authorized administrator can classify it without hunting for
@@ -9381,47 +9392,49 @@ class GroupProtection:
                 # violation decision teaches the content only; it does not claim
                 # that deletion/restriction happened when the original source is
                 # unavailable.
-                report_key = (uid, sample["source_fingerprint"])
-                seen = self.member_report_ingress_seen
-                if report_key not in seen or time.monotonic() - seen[report_key] > 3600:
-                    seen[report_key] = time.monotonic()
-                    seen.move_to_end(report_key)
-                    while len(seen) > MEMBER_REPORT_SEEN_LIMIT:
-                        seen.popitem(last=False)
-                    state = self.initialized()
-                    rid = hashlib.sha256((str(uid) + ":" + sample["source_fingerprint"]).encode()).hexdigest()[:12]
-                    reports = state.setdefault("forward_reports", {})
-                    if rid in reports:
-                        previous = reports[rid]
-                        if previous.get("status") not in (None, "open"):
-                            await message.reply_text(self.reporter_result(previous.get("sample"), previous.get("status"), reporter_name=str(user.full_name)))
+                state = self.initialized()
+                rid = hashlib.sha256((str(uid) + ":" + sample["source_fingerprint"]).encode()).hexdigest()[:12]
+                reports = state.setdefault("forward_reports", {})
+                if rid in reports:
+                    previous = reports[rid]
+                    if previous.get("status") not in (None, "open"):
+                        await message.reply_text(self.reporter_result(previous.get("sample"), previous.get("status"), reporter_name=str(user.full_name)))
                         return True
+                else:
                     reports[rid] = {
                         "id": rid, "reporter_id": int(uid),
                         "reporter_name": str(user.full_name)[:120],
                         "sample": copy.deepcopy(sample),
                         "created_at": time.time(), "status": "open",
                     }
-                    await self.persist(context.bot, wait_remote=False)
-                    for admin_id in self.h.get("BOT_OWNER_IDS", ()):
-                        try:
-                            keyboard = self.h["InlineKeyboardMarkup"]([
-                                [self.h["InlineKeyboardButton"]("✅ اعتماد مخالفة", callback_data=f"protect:forwardreport:{rid}:violation"),
-                                 self.h["InlineKeyboardButton"]("🟢 محتوى سليم", callback_data=f"protect:forwardreport:{rid}:safe")],
-                                [self.h["InlineKeyboardButton"]("👤 فتح حساب المشرف والرد عليه", url=f"tg://user?id={uid}")],
-                                [self.h["InlineKeyboardButton"]("❌ إغلاق البلاغ", callback_data=f"protect:forwardreport:{rid}:close")],
-                            ])
-                            await asyncio.wait_for(context.bot.send_message(
-                                chat_id=admin_id, parse_mode="HTML",
-                                text=header + "\n🔎 <b>بلاغ مشرف يحتاج مراجعة</b>\n" +
-                                     "👤 المشرف: " + reporter + "\n" +
-                                     "📎 الدليل: " + html.escape((sample.get("text") or "مرفق بدون نص")[:500]) +
-                                     "\n📍 المصدر الأصلي غير موثق؛ لا تنفيذ تلقائياً.\n" +
-                                     "اختر القرار من الأزرار أدناه.\n📅 " + self.saudi_time(time.time()),
-                                reply_markup=keyboard,
-                            ), timeout=5.0)
-                        except Exception as exc:
-                            self.trace("forward_admin_notice", 0, actor=uid, result="failed", error=api_failure(exc))
+                if not await self.persist(context.bot, wait_remote=False):
+                    await receipt("⚠️ تعذر تسجيل البلاغ", "يرجى إعادة التحويل.")
+                    return True
+                delivered = reports[rid].setdefault("notice_delivered", {})
+                for admin_id in sorted(await self.unscoped_report_reviewers(context.bot)):
+                    if delivered.get(str(admin_id)):
+                        continue
+                    try:
+                        keyboard = self.h["InlineKeyboardMarkup"]([
+                            [self.h["InlineKeyboardButton"]("✅ اعتماد مخالفة", callback_data=f"protect:forwardreport:{rid}:violation"),
+                             self.h["InlineKeyboardButton"]("🟢 محتوى سليم", callback_data=f"protect:forwardreport:{rid}:safe")],
+                            [self.h["InlineKeyboardButton"]("👤 فتح حساب المشرف والرد عليه", url=f"tg://user?id={uid}")],
+                            [self.h["InlineKeyboardButton"]("❌ إغلاق البلاغ", callback_data=f"protect:forwardreport:{rid}:close")],
+                        ])
+                        sent_notice = await asyncio.wait_for(context.bot.send_message(
+                            chat_id=admin_id, parse_mode="HTML",
+                            text=header + "\n🔎 <b>بلاغ مشرف يحتاج مراجعة</b>\n" +
+                                 "👤 المشرف: " + reporter + "\n" +
+                                 "📎 الدليل: " + html.escape((sample.get("text") or "مرفق بدون نص")[:500]) +
+                                 "\n📍 المصدر الأصلي غير موثق؛ لا تنفيذ تلقائياً.\n" +
+                                 "اختر القرار من الأزرار أدناه.\n📅 " + self.saudi_time(time.time()),
+                            reply_markup=keyboard,
+                        ), timeout=5.0)
+                        delivered[str(admin_id)] = sent_notice.message_id
+                        self.h["save_state"](sync=True)
+                    except Exception as exc:
+                        self.trace("forward_admin_notice", 0, actor=uid, recipient=admin_id, result="failed", error=api_failure(exc))
+                await receipt("📨 تم تسجيل البلاغ", "البلاغ بانتظار المراجعة." if delivered else "تم حفظ البلاغ؛ لم يتأكد تسليم الإشعار بعد.")
                 return True
             # Accept a trusted forward as a content reference only. It cannot
             # establish who to punish or which message to delete.
@@ -9500,8 +9513,7 @@ class GroupProtection:
         if sample.get("attachments"):
             # Preserve the production image-review path. The acknowledgement
             # was already delivered so these bounded calls do not block intake.
-            if verdict.level == "safe":
-                verdict = Verdict("suspect", "media requires evidence review")
+            visual_checked = False
             if not semantic_analysis.free_visual_child_hold(sample.get("text", "")):
                 try:
                     for ref in media_analysis.file_refs(message)[:1]:
@@ -9517,6 +9529,7 @@ class GroupProtection:
                             continue
                         status, flags = await self.free_ai.scan_image(jpeg, sample.get("text", ""))
                         if status in ("ok", "cached"):
+                            visual_checked = True
                             overlay = semantic_analysis.free_visual_overlay(
                                 flags, sample.get("text", ""),
                                 adaptive.features(sample.get("text", "")),
@@ -9525,6 +9538,8 @@ class GroupProtection:
                                 verdict = Verdict(overlay[0], overlay[2])
                 except Exception as exc:
                     self.trace("forward_media", cid, result="failed", error=api_failure(exc))
+            if not visual_checked and verdict.level == "safe":
+                verdict = Verdict("suspect", "forwarded media requires evidence review")
         if verdict.level == "safe":
             await self.decide(context.bot, incident, "safe", 0, verdict=verdict)
             if not incident.get("decision"):
@@ -9540,6 +9555,15 @@ class GroupProtection:
             incident["forward_reporter_id"] = uid
             incident["forward_reporter_name"] = str(user.full_name)
             self.event(cid, source["user_id"], source["message_id"], Verdict("suspect", incident["review_reason"]), "review_only", notify=True, persist=False)
+            for event in (self.state() or {}).get("events", []):
+                if event.get("incident_id") != incident["id"]:
+                    continue
+                retried = event.setdefault("forward_notice_retried", {})
+                for recipient, attempt in event.get("notice_attempts", {}).items():
+                    if attempt in ("pending", "failed_or_uncertain", "not_delivered", "revoked") and not retried.get(recipient):
+                        if not (self.notice_group_locks.get(cid) and self.notice_group_locks[cid].locked()):
+                            event["notice_attempts"][recipient] = "retryable"
+                            retried[recipient] = True
             saved = await self.persist(context.bot, wait_remote=False)
             if not saved:
                 await message.reply_text("⚠️ تعذر تثبيت البلاغ محلياً؛ يرجى إعادة التحويل.")

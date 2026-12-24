@@ -3269,11 +3269,19 @@ def build_next_hint(sess: Session, saved_type: str) -> str:
 async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if _release_locked():
         return
+    # Explicit active delegation/support sessions retain their existing input contract.
+    forwarded = bool(getattr(update.effective_message, "forward_origin", None))
     if await protection.console.input(update, context):
+        if forwarded:
+            logger.info("ok_forward_route consumed=delegation_session")
         return
     if await _support_input(update, context):
+        if forwarded:
+            logger.info("ok_forward_route consumed=support_session")
         return
     if await protection.private_input(update, context):
+        if forwarded:
+            logger.info("ok_forward_route consumed=protection")
         return
     if await _admin_access_input(update, context):
         return
@@ -10848,8 +10856,13 @@ async def _log_operational_heartbeat(context=None):
         logger.info("ok_runtime_heartbeat state=%s service=%s", "ready" if _STARTED else "starting", "webhook")
         if _STARTED:
             _security_record_reconciliation()
+            # Recover explicitly retryable deliveries without replaying accepted
+            # or ambiguous sends. Existing per-group worker locks prevent overlap.
+            for event in (protection.state() or {}).get("events", []):
+                if not event.get("notice_closed") and "retryable" in event.get("notice_attempts", {}).values():
+                    protection.arm_notice(event["chat_id"])
     except Exception:
-        pass
+        logger.exception("ok_runtime_heartbeat_failed")
 
 
 async def _log_resource_usage(context=None):
