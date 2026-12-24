@@ -3381,11 +3381,11 @@ class GroupProtection:
         return sample
 
     async def decide(
-        self, bot, incident, decision, actor, *, verdict=None, retry_partial=False
+        self, bot, incident, decision, actor, *, verdict=None, retry_partial=False, channel="telegram"
     ):
         if actor and not incident.get("explicit_x") and decision in ("safe", "violation") and self.historical_source_missing(incident) and self.historical_eligible(incident, actor):
             self.trace("historical_decision", incident["chat_id"], incident["message_id"], result="started", actor=actor)
-            count, reason = await self.close_historical_batch(bot, actor, [(incident["id"], incident["proof"])], verdict=decision)
+            count, reason = await self.close_historical_batch(bot, actor, [(incident["id"], incident["proof"])], verdict=decision, channel=channel)
             self.trace("historical_decision", incident["chat_id"], incident["message_id"], result=reason, actor=actor)
             return bool(count)
         if len(self.initialized()["models"]) >= MAX_MODELS-1 or len(self.knowledge()["entries"]) >= MAX_KNOWLEDGE_ENTRIES-1:
@@ -3394,7 +3394,7 @@ class GroupProtection:
         if deferred is None:
             try:
                 return await self._decide(
-                    bot, incident, decision, actor, verdict=verdict, retry_partial=retry_partial,
+                    bot, incident, decision, actor, verdict=verdict, retry_partial=retry_partial, channel=channel,
                 )
             finally:
                 self.schedule_auto_archive(bot)
@@ -3420,7 +3420,7 @@ class GroupProtection:
                 self.schedule_auto_archive(bot)
 
     async def _decide(
-        self, bot, incident, decision, actor, *, verdict=None, retry_partial=False
+        self, bot, incident, decision, actor, *, verdict=None, retry_partial=False, channel="telegram"
     ):
         started = time.perf_counter()
         iid, cid = incident["id"], incident["chat_id"]
@@ -3513,7 +3513,7 @@ class GroupProtection:
                 incident["source"] = copy.deepcopy(current)
             claim_fields = ("decision", "actor_id", "decided_at", "status", "claim_generation",
                             "mode_at_decision", "manual_authorized", "actor_name", "decision_saved", "outcome_saved",
-                            "execution_actor_id", "execution_actor_name")
+                            "execution_actor_id", "execution_actor_name", "decision_channel")
             prior_claim = {key: copy.deepcopy(incident[key]) for key in claim_fields if key in incident}
             names = self.h.get("known_chats_admins", {}).get(cid, {})
             verified_name = self.actor_name(actor) if actor in (1543083749, 7300565709) else names.get(actor, names.get(str(actor))) if actor else None
@@ -3534,7 +3534,7 @@ class GroupProtection:
                                 execution_actor_id=actor,
                                 execution_actor_name=(verified_name if isinstance(verified_name, str) and verified_name.strip()
                                                       else self.actor_name(actor) if actor is not None else None))
-            incident.update(decision_saved=True, outcome_saved=False)
+            incident.update(decision_saved=True, outcome_saved=False, decision_channel=channel if actor else "automatic")
             for name in ("delete", "restrict", "command", "knowledge"):
                 results.setdefault(name, None)
             if retryable and incident.get("command_message_id"):
@@ -6646,11 +6646,11 @@ class GroupProtection:
             rows.append((item["id"], item.get("proof")))
         return rows
 
-    async def close_historical_batch(self, bot, uid, snapshot, verdict="violation"):
+    async def close_historical_batch(self, bot, uid, snapshot, verdict="violation", channel="telegram"):
         async with self.decision_locks.setdefault("__historical_batch__", asyncio.Lock()):
-            return await self._close_historical_batch(bot, uid, snapshot, verdict)
+            return await self._close_historical_batch(bot, uid, snapshot, verdict, channel)
 
-    async def _close_historical_batch(self, bot, uid, snapshot, verdict):
+    async def _close_historical_batch(self, bot, uid, snapshot, verdict, channel):
         """Two-phase, fail-closed historical disposition.
 
         A historical verdict never asserts a Telegram delete or restriction.
@@ -6691,7 +6691,7 @@ class GroupProtection:
                 "telegram_delete_verified": item.get("results", {}).get("delete") is True,
                 "telegram_restrict_verified": item.get("results", {}).get("restrict") is True,
                 "prior_status": item.get("status"), "proof": item.get("proof"),
-                "verdict": verdict, "actor_name": self.actor_name(uid),
+                "verdict": verdict, "actor_name": self.actor_name(uid), "channel": channel,
             }
         for item, _ in changes:
             item["administrative_closure"].update(phase="committed", closed=True, remote_confirmed=True,

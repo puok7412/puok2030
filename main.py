@@ -11136,7 +11136,7 @@ async def ok_web_reviews(request: Request):
         prior = item.get('decision')
         eligible = bool(item.get('proof') and not item.get('corrected_decision') and not item.get('context_resolved_by') and not (item.get('administrative_closure') or {}).get('verdict') and (not visual or photo) and (protection.mode(item['chat_id']) != 'OFF' or historical))
         actions = (['safe','violation'] if not prior else ['violation'] if prior == 'violation' and (historical or row[1] in execute) else []) if eligible else []
-        result.append({'id':row[0],'proof':item.get('proof'),'group':protection.group_title(item['chat_id']),'sender':item.get('sender_name') or 'غير متاح','reason':decision_explanation(item.get('review_reason') or item.get('category')),'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800],'visual':visual,'photo':photo,'eligible':bool(actions),'actions':actions,'historical':historical,'prior':prior})
+        result.append({'id':row[0],'proof':item.get('proof'),'group':protection.group_title(item['chat_id']),'sender':item.get('sender_name') or 'غير متاح','reason':decision_explanation(item.get('review_reason') or item.get('category')),'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800],'visual':visual,'photo':photo,'eligible':bool(actions),'actions':actions,'historical':historical,'prior':prior,'reporter':item.get('forward_reporter_name'),'reporter_id':item.get('forward_reporter_id'),'actor':item.get('actor_name')})
         if len(result) >= 20: break
     return _OKWebJSON({'items':result},headers=_OK_WEB_HEADERS)
 
@@ -11164,10 +11164,10 @@ async def ok_web_decision(iid: str, request: Request):
     item = await protection.records.incident(bot,iid)
     if not item or item.get('proof') != body.get('proof') or item.get('decision') != prior or item.get('corrected_decision'): raise HTTPException(status_code=409)
     if historical:
-        count,_ = await protection.close_historical_batch(bot,uid,[(iid,item['proof'])],verdict=body['decision'])
+        count,_ = await protection.close_historical_batch(bot,uid,[(iid,item['proof'])],verdict=body['decision'], channel='web')
         ok = bool(count)
     else:
-        ok = bool(await protection.decide(bot,item,body['decision'],uid,retry_partial=bool(prior)))
+        ok = bool(await protection.decide(bot,item,body['decision'],uid,retry_partial=bool(prior), channel='web'))
         protection.queue_review_refresh(bot,item)
     return _OKWebJSON({'recorded':ok,'historical':historical,'complete':bool(ok and (historical or protection.review_complete(item)))},headers=_OK_WEB_HEADERS)
 
@@ -11207,7 +11207,9 @@ async def ok_web_records(request:Request,page:int=0):
     rows = sorted((r for r in protection.records.summaries() if r[1] in scope and not r[6]),key=lambda r:r[2],reverse=True)
     page=max(0,page); items=[]
     for iid,cid,stamp,mid,d,p,n in rows[page*20:page*20+20]:
-        items.append({'group':protection.group_title(cid),'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'detected':d,'processed':p})
+        item = await protection.records.incident(application.bot,iid,activate=False) or {}
+        closure = item.get('administrative_closure') or {}
+        items.append({'group':protection.group_title(cid),'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'detected':d,'processed':p,'channel':closure.get('channel') if closure.get('remote_confirmed') else item.get('decision_channel')})
     return _OKWebJSON({'items':items,'total':len(rows)},headers=_OK_WEB_HEADERS)
 
 
@@ -11247,7 +11249,7 @@ async def ok_web_historical_apply(request: Request):
         if not item or item['chat_id'] not in scope or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): raise HTTPException(status_code=403)
         if item.get('decision') and item['decision'] != body['decision']: raise HTTPException(status_code=409)
         if (iid,allowed[iid]) not in snapshot: snapshot.append((iid,allowed[iid]))
-    count, result = await protection.close_historical_batch(bot,uid,snapshot,verdict=body['decision'])
+    count, result = await protection.close_historical_batch(bot,uid,snapshot,verdict=body['decision'], channel='web')
     return _OKWebJSON({'count':count,'total':len(snapshot),'result':result},headers=_OK_WEB_HEADERS)
 
 @app.get('/ok-web/api/avatar', include_in_schema=False)
