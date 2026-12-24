@@ -11225,7 +11225,7 @@ async def ok_web_group_detail(cid: int, request: Request):
 
 
 @app.get('/ok-web/api/security/groups/{cid}/report', include_in_schema=False)
-async def ok_web_group_report(cid: int, request: Request, start: str, end: str, part: int = 0):
+async def ok_web_group_report(cid: int, request: Request, start: str, end: str, part: int = 0, from_time: str = "00:00", to_time: str = "23:59"):
     uid = _web_uid(request)
     if not _STARTED: raise HTTPException(status_code=503)
     bot = application.bot
@@ -11251,9 +11251,14 @@ async def ok_web_group_report(cid: int, request: Request, start: str, end: str, 
         last = datetime.strptime(end, '%Y-%m-%d').replace(tzinfo=KSA_TZ)
         days = (last-first).days
         if not 0 <= days <= 6 or part < 0: raise ValueError()
+        ft = datetime.strptime(from_time, "%H:%M")
+        tt = datetime.strptime(to_time, "%H:%M")
+        first = first.replace(hour=ft.hour, minute=ft.minute)
+        last = last.replace(hour=tt.hour, minute=tt.minute)
+        if last < first: raise ValueError()
     except (ValueError, OverflowError):
         raise HTTPException(status_code=400)
-    rows = sorted((r for r in protection.records.summaries() if r[1] == cid and not r[6] and first.timestamp() <= r[2] < last.timestamp()+86400), key=lambda r:r[2], reverse=True)
+    rows = sorted((r for r in protection.records.summaries() if r[1] == cid and not r[6] and first.timestamp() <= r[2] < last.timestamp()+60), key=lambda r:r[2], reverse=True)
     items = []
     for iid, _, stamp, mid, detected, processed, pending in rows[part*30:part*30+30]:
         item = await protection.records.incident(bot, iid, activate=False) or {}
@@ -11277,7 +11282,7 @@ async def ok_web_group_report(cid: int, request: Request, start: str, end: str, 
         executor = 'لا تنفيذ جديد' if closed else identity(execution_id, execution_name) if execution_id is not None or execution_name else 'غير موثق'
         decision_date = datetime.fromtimestamp(decided,KSA_TZ).isoformat() if isinstance(decided,(int,float)) and decided > 0 else None
         items.append({'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'sender':item.get('sender_name') or '', 'reporter':'؛ '.join(reporters) or 'غير موثق', 'actor':identity(actor_id, actor_name), 'executor':executor, 'decision_date':decision_date, 'evidence':str(sample.get('text') or sample.get('analysis_text') or '')[:4000], 'verdict':verdict, 'outcome':'اعتماد إداري دون عقوبة جديدة' if closed else ' | '.join(protection.verified_action_summary(item)) if verdict == 'violation' else 'لا توجد عقوبة مثبتة لهذا القرار', 'channel':closure.get('channel') if closed else None if correction else item.get('decision_channel')})
-    return _OKWebJSON({'group':protection.group_title(cid),'start':start,'end':end,'part':part,'total':len(rows),'items':items,'issued_by':identity(uid), 'issued':datetime.now(KSA_TZ).isoformat()},headers=_OK_WEB_HEADERS)
+    return _OKWebJSON({'group':protection.group_title(cid),'start':start,'end':end,'from_time':from_time,'to_time':to_time,'part':part,'total':len(rows),'items':items,'issued_by':identity(uid), 'issued':datetime.now(KSA_TZ).isoformat()},headers=_OK_WEB_HEADERS)
 
 
 @app.get('/ok-web/api/records',include_in_schema=False)
@@ -11311,7 +11316,7 @@ async def ok_web_record_detail(iid: str, request: Request):
     closed = closure.get('remote_confirmed') is True and closure.get('phase') == 'committed'
     verdict = closure.get('verdict') if closed else item.get('corrected_decision') or item.get('decision')
     outcome = 'اعتماد إداري دون عقوبة جديدة' if closed else ' | '.join(protection.verified_action_summary(item)) if verdict == 'violation' else 'لا توجد عقوبة مثبتة لهذا القرار'
-    return _OKWebJSON({'id':iid, 'group':protection.group_title(row[1]), 'sender':item.get('sender_name') or 'غير متاح', 'reporter':item.get('forward_reporter_name'), 'reporter_id':item.get('forward_reporter_id'), 'actor':closure.get('actor_name') if closed else item.get('actor_name'), 'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:4000], 'reason':decision_explanation(item.get('review_reason') or item.get('category')), 'verdict':verdict, 'outcome':outcome, 'date':datetime.fromtimestamp(row[2],KSA_TZ).isoformat(), 'channel':closure.get('channel') if closed else item.get('decision_channel'), 'pending':bool(row[6])},headers=_OK_WEB_HEADERS)
+    return _OKWebJSON({'id':iid, 'group':protection.group_title(row[1]), 'sender':item.get('sender_name') or 'غير متاح', 'reporter':item.get('forward_reporter_name'), 'reporter_id':item.get('forward_reporter_id'), 'actor':closure.get('actor_name') if closed else item.get('actor_name'), 'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:4000], 'reason':decision_explanation(item.get('review_reason') or item.get('category')), 'verdict':verdict, 'outcome':outcome, 'date':datetime.fromtimestamp(row[2],KSA_TZ).isoformat(), 'channel':closure.get('channel') if closed else item.get('decision_channel'), 'pending':bool(row[6]), 'internal_export': uid in BOT_OWNER_IDS or row[1] in await protection.console.central_scope(bot, uid)},headers=_OK_WEB_HEADERS)
 
 @app.get('/ok-web/api/historical', include_in_schema=False)
 async def ok_web_historical(request: Request, page: int = 0):
