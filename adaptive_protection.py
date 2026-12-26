@@ -402,6 +402,24 @@ def dense(text):
     return re.sub(r"(.)\1+", r"\1", normalized(text).replace(" ", ""))
 
 
+@lru_cache(maxsize=512)
+def campaign_text(text):
+    """Canonical long-form evidence, independent of punctuation and handles."""
+    text = re.sub(r"(?i)https?://\S+|[@＠]\s*[a-z0-9_]+", " ", text)
+    return re.sub(r"\d+", "", dense(text))[:600]
+
+
+def campaign_grams(text):
+    return {text[i:i+3] for i in range(max(0, len(text)-2))}
+
+
+def close_campaign(left, right):
+    # No automatic match for short phrases or generic shared vocabulary.
+    if min(len(left), len(right)) < 36 or min(len(left), len(right)) / max(len(left), len(right)) < .75:
+        return False
+    a, b = campaign_grams(left), campaign_grams(right)
+    return len(a & b) >= 22 and 2 * len(a & b) / max(1, len(a)+len(b)) >= .88
+
 @lru_cache(maxsize=4096)
 def campaign_signature(text):
     """Short-lived review-clustering key; never an independent block rule."""
@@ -1148,6 +1166,8 @@ def build_fingerprint_index(models, entries):
         "review_by_token": {},
         "variant_by_token": {},
         "variant_profiles": {},
+        "campaign_grams": {},
+        "campaign_texts": {},
         "daily_actor_entries": {},
     }
 
@@ -1177,6 +1197,11 @@ def build_fingerprint_index(models, entries):
             )
         if model.get("human_confirmed_exact") is True and model.get("enabled") is True:
             variant_tokens = {t for t in terms if len(t) >= 3 and not t.isdigit()}
+            value = campaign_text(model.get("analysis_text") or model.get("text", ""))
+            if len(value) >= 36:
+                index["campaign_texts"][key] = value
+                for gram in campaign_grams(value):
+                    add("campaign_grams", gram, key)
             for token in variant_tokens:
                 add("variant_by_token", token, key)
         for term in terms:

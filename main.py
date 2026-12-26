@@ -10862,6 +10862,9 @@ async def _log_operational_heartbeat(context=None):
         logger.info("ok_runtime_heartbeat state=%s service=%s", "ready" if _STARTED else "starting", "webhook")
         if _STARTED:
             _security_record_reconciliation()
+            retry_job = getattr(protection, "_historical_retry_job", None)
+            if retry_job is None or retry_job.done():
+                protection._historical_retry_job = _background_task(protection.retry_historical_checkpoints(application.bot), service=True)
             # At most one archived page per heartbeat; never block the webhook
             # or turn an unverified historical summary into a claimed action.
             job = getattr(protection.records,"_departure_reconcile_job",None)
@@ -11098,7 +11101,7 @@ async def ok_web_review_count(request: Request):
     uid = _web_uid(request)
     if not _STARTED: raise HTTPException(status_code=503)
     scope = await protection.console.allowed(application.bot, uid, 'decide') | await protection.console.allowed(application.bot, uid, 'execute')
-    pending = sum(row[6] for row in protection.records.summaries() if row[1] in scope) if scope else 0
+    pending = len(await protection.review_case_rows(application.bot, uid)) if scope else 0
     return _OKWebJSON({'can_review': bool(scope), 'pending': pending}, headers=_OK_WEB_HEADERS)
 
 @app.get('/ok-web/api/status', include_in_schema=False)
@@ -11177,13 +11180,13 @@ async def ok_web_reviews(request: Request):
         sample = policy['sample']
         closure = item.get('administrative_closure') or {}
         is_central = uid in BOT_OWNER_IDS or item['chat_id'] in await protection.console.central_scope(bot,uid)
-        actor = (closure.get('actor_name') if protection.pending_historical_decision(item) else item.get('actor_name')) if is_central else None
+        actor = (closure.get('actor_name') if protection.pending_historical_decision(item) else item.get('actor_name') if item.get('decision') else None) if is_central else None
         result.append({'id':row[0],'proof':item.get('proof'),'group':protection.group_title(item['chat_id']),'sender':item.get('sender_name') or 'غير متاح','reason':decision_explanation(item.get('review_reason') or item.get('category')),'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800],
                        'visual':policy['visual'],'photo':policy['photo'],'eligible':bool(policy['actions']),'actions':policy['actions'],
                        'historical':policy['historical'],'prior':policy['prior'],'blocked_reason':policy['reason'],
-                       'reporter':item.get('forward_reporter_name'),'reporter_id':item.get('forward_reporter_id'),'actor':actor})
+                       'reporter':item.get('forward_reporter_name'),'reporter_id':item.get('forward_reporter_id'),'actor':actor,'checkpoint_pending':protection.pending_historical_decision(item),'review_level':item.get('review_level')})
         if len(result) >= 20: break
-    return _OKWebJSON({'items':result},headers=_OK_WEB_HEADERS)
+    return _OKWebJSON({'items':result,'pending':sum(1 for row, _, _ in rows if row[1] in scope)},headers=_OK_WEB_HEADERS)
 
 
 @app.post('/ok-web/api/reviews/{iid}', include_in_schema=False)
@@ -11214,15 +11217,15 @@ async def ok_web_decision(iid: str, request: Request):
     if body['decision'] not in policy['actions'] or historical != policy['historical']:
         raise HTTPException(status_code=409,detail=policy['reason'] or 'case_changed')
     if historical:
-        count,reason = await protection.close_historical_batch(bot,uid,[(iid,item['proof'])],verdict=body['decision'], channel='web')
-        ok = bool(count)
+        count,reason = await protection.close_historical_batch(bot,uid,[(iid,item['proof'])],verdict=body['decision'], channel='web', defer=True)
+        ok = bool(count) and reason == 'remote_committed'
     else:
         ok = bool(await protection.decide(bot,item,body['decision'],uid,retry_partial=bool(prior), channel='web'))
         item = (protection.state() or {}).get('incidents',{}).get(iid,item)
         protection.queue_review_refresh(bot,item)
         reason = item.get('status') or 'decision_unconfirmed'
     return _OKWebJSON({'recorded':ok,'historical':historical,'complete':bool(ok and (historical or protection.review_complete(item))),
-                       'result':reason,'status':item.get('status'),'actions':item.get('results',{})},headers=_OK_WEB_HEADERS)
+                       'result':reason,'checkpoint_pending':reason=='checkpoint_queued','status':item.get('status'),'actions':item.get('results',{})},headers=_OK_WEB_HEADERS)
 
 
 from fastapi.responses import Response as _OKWebResponse
@@ -11405,8 +11408,8 @@ async def ok_web_historical_apply(request: Request):
         prior = item.get('decision') or ((item.get('administrative_closure') or {}).get('verdict') if protection.pending_historical_decision(item) else None)
         if prior and prior != body['decision']: raise HTTPException(status_code=409,detail='decision_not_eligible')
         if (iid,allowed[iid]) not in snapshot: snapshot.append((iid,allowed[iid]))
-    count, result = await protection.close_historical_batch(bot,uid,snapshot,verdict=body['decision'], channel='web')
-    return _OKWebJSON({'count':count,'total':len(snapshot),'result':result},headers=_OK_WEB_HEADERS)
+    count, result = await protection.close_historical_batch(bot,uid,snapshot,verdict=body['decision'], channel='web', defer=True)
+    return _OKWebJSON({'count':count if result=='remote_committed' else 0,'queued':count if result=='checkpoint_queued' else 0,'total':len(snapshot),'result':result},headers=_OK_WEB_HEADERS)
 
 @app.get('/ok-web/api/avatar', include_in_schema=False)
 async def ok_web_avatar(request: Request):

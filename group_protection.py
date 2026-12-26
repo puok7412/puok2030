@@ -482,9 +482,10 @@ def contextual_arabic_verdict(text, profile, enabled):
     ):
         return None
     phone = bool(re.search(r"(?<!\d)(?:\+?\d[\s().-]*){9,15}(?!\d)", text))
+    contact_link = "link" in profile.get("signals", ()) or bool(re.search(r"(?:https?://|t[.]me/|wa[.]me/)", text, re.I))
     account = bool(re.search(r"[@＠]\s*[a-zA-Z0-9_]{3,}", text))
     invite = has("كلمني", "يكلمني", "راسلني", "يدخل خاص", "ادخل خاص", "تواصل", "للطلب", "اطلب", "للاستفسار", "واتساب", "للحجز", "تبغاني اعلمك", "تبغاني اعلمك كيف", "يكلمه خاص", "كلمني خاص", "يكلمني خاص")
-    contact = phone or account or invite or has("تعال وانا اوريك", "تعال اوريك", "تعال اعلمك")
+    contact = phone or account or invite or contact_link or has("تعال وانا اوريك", "تعال اوريك", "تعال اعلمك")
     if not contact:
         return None
     # Group policy, not a finding of fraud: an affirmative job/income pitch
@@ -526,6 +527,10 @@ def contextual_arabic_verdict(text, profile, enabled):
                              "اللي يحتاج", "الي يحتاج", "من يحتاج", "من يريد الحصول", "متوفر لدينا")
         private_contact = has("التواصل على الخاص", "تواصل على الخاص", "التواصل بالخاص",
                               "تواصل خاص", "راسلني", "كلمني", "تواصل معي", "للتواصل واتساب")
+        absence_pitch = has("تبي تغيب", "تبغى تغيب", "تريد تغيب", "تغيب من الدوام", "تغيب عن الدوام", "تحتاج تغيب", "تبي اجازه", "تبغى اجازه", "تبي عذر", "تبغى عذر")
+        broker = has("راح يفيدكم", "يفيدك", "نقدر نفيدك", "اوفر لك", "نطلع لك", "نضبط لك", "نطلعلك", "نعطيك", "عندنا", "عندي", "متوفر", "تطلع اجازات", "تطلع اجازة")
+        if medical and absence_pitch and broker and (phone or account or contact_link or private_contact) and not caution:
+            return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
         if medical and explicit_offer and (private_contact or phone or account) and not caution:
             return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
         # A direct commercial offer needs independent document, service,
@@ -574,6 +579,9 @@ def contextual_arabic_verdict(text, profile, enabled):
         daily_pitch = bool(re.search(r"\d+\s*(?:ريال|ر\s*س)\s*(?:يوميا|كل يوم)", cleaned))
         if profit and daily_pitch and has("تعال وانا اوريك", "تعال اوريك", "راسلني", "تواصل معي") and has("دخلت في مجال", "يدخلي", "يدخل لي", "اكسب") and not _REPORT_OR_EXPLANATION.search(cleaned):
             return Verdict("confirmed", "financial", adaptive.context_model_key("financial"))
+        extreme_return = has("ضاعف راس مالك", "ضاعف فلوسك", "مضاعفة راس المال", "ارباح مضمونه", "ربح مضمون", "عائد مضمون", "بدون خساره", "بدون مخاطر", "ربح يومي", "ارباح يوميه")
+        if invested and profit and extreme_return and (phone or account or contact_link or private_pitch) and not protective and not re.match(r"^(?:هل|كيف|وين|ايش|وش|كم)(?!\w)", cleaned):
+            return Verdict("confirmed", "financial", adaptive.context_model_key("financial"))
         if invested and profit and guarantee and amount:
             return Verdict("confirmed", "financial", adaptive.context_model_key("financial"))
         pay = has("راتب يومي", "دخل يومي", "ربح يومي", "راتب كل يوم", "دخل كل يوم")
@@ -589,7 +597,7 @@ def contextual_arabic_verdict(text, profile, enabled):
                              "فيديوهات جنسية", "فيديوهات اباحية", "محتوى اباحي", "محتوى جنسي صريح")
         media_offer = offer or has("للراغبين", "لمن يرغب", "من يريد", "للمشاهدة", "مشاهدة", "للبيع")
         # Questions, reports and education never become punishable on these terms alone.
-        if (explicit_media and media_offer and invite
+        if (explicit_media and media_offer and (invite or account or contact_link or phone)
                 and not profile.get("protected")
                 and not set(profile.get("signals", ())) & {"warning", "question"}
                 and not _REPORT_OR_EXPLANATION.search(cleaned)
@@ -814,7 +822,9 @@ def auto_knowledge_match(sample, profile, knowledge, *, correction_only=False):
     # an automatic sanction on similarity alone. Numbers/layout may vary.
     template = learning_template_fingerprint(sample)
     tokens = set(profile.get("tokens", ()))
-    for previous in tuple(entries.values()):
+    review_hint = None
+    canonical = adaptive.campaign_text(sample.get("analysis_text") or sample.get("text", ""))
+    for previous_key, previous in tuple(entries.items()):
         category = previous.get("category")
         if (previous.get("enabled") is not True or previous.get("corrected_safe") is True
                 or category not in _AUTO_CATEGORIES
@@ -825,15 +835,29 @@ def auto_knowledge_match(sample, profile, knowledge, *, correction_only=False):
         if (sample.get("visual_hashes") and visuals and category == "sexual"
                 and any(media_analysis.visual_distance(left, right) <= 6
                         for left in sample["visual_hashes"] for right in visuals)):
-            return Verdict("suspect", "automatic learned visual resemblance; fresh analysis required")
+            review_hint = Verdict("suspect", "automatic learned visual resemblance; fresh analysis required")
         if len(signals) < 3 or not signals & {"contact", "link", "request"}:
             continue
         overlap = signals & set(former.get("signals", ())) - {"cars", "legitimate", "warning", "question"}
+        # Reuse a verified, independently corroborated prior campaign when
+        # its number/space/punctuation-insensitive template and current
+        # independent contextual signals agree. Never promote visual-only
+        # memory or unverified action history to a punitive rule.
+        verified = any(e.get("results", {}).get("delete") is True
+                       for e in previous.get("evidence", ()) if isinstance(e, dict))
+        if (verified and previous.get("reuse_policy") == "corroborated_exact"
+                and category in ("medical", "financial", "sexual")
+                and not signals & {"warning", "question", "legitimate"}
+                and adaptive._strong_category_context(category, overlap)
+                and ((template and template == previous.get("template_fingerprint"))
+                     or adaptive.close_campaign(canonical, adaptive.campaign_text(previous.get("excerpt") or "")))
+                and not semantic_analysis.free_child_safety_hold(sample.get("analysis_text") or sample.get("text", ""))):
+            return Verdict("confirmed", "automatic verified campaign template", adaptive.context_model_key(category), previous_key)
         if (len(overlap) >= 3 and signals & {"contact", "link", "request"}
                 and ((template and template == previous.get("template_fingerprint"))
                      or len(tokens & set(former.get("tokens", ()))) >= 3)):
-            return Verdict("suspect", f"automatic learned {category} resemblance")
-    return None
+            review_hint = Verdict("suspect", f"automatic learned {category} resemblance")
+    return review_hint
 
 
 def medical_image_context(sample, enabled):
@@ -875,6 +899,9 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
     knowledge = knowledge or {}
     analysis_text = sample.get("analysis_text") or sample.get("text", "")
     profile = adaptive.features(analysis_text)
+    # Reports quoting an advertisement are not themselves advertisements.
+    if re.match(r"^(?:وصلتني رساله|وصلني اعلان|جاني اعلان|جتني رساله|هذا بلاغ|ابلغ عن|تنبيه للمشرفين)(?:\s|$)", adaptive.normalized(analysis_text)):
+        return Verdict("suspect", "reported content requires review")
     visual_keys = set()
     if sample.get("visual_hashes"):
         visual_index = knowledge_index.get("model_visual", {}) if knowledge_index is not None else {
@@ -1016,6 +1043,32 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
             f"corroborated built-in {contextual_category} solicitation",
             adaptive.context_model_key(contextual_category),
         )
+    # A long, near-identical human-confirmed campaign can survive word splits,
+    # decoration, changed contact details and minor edits. Require independent
+    # solicitation context and preserve safe corrections and category switches.
+    if not positive and not profile.get("protected") and not _REPORT_OR_EXPLANATION.search(cleaned):
+        canonical = adaptive.campaign_text(analysis_text)
+        if len(canonical) >= 36 and not re.match(r"^(?:هل|كيف|وين|ايش|وش|كم|احذر|تحذير)(?!\w)", cleaned):
+            signals = set(profile.get("signals", ()))
+            if signals & {"contact", "link", "request"}:
+                categories = set(profile.get("categories", ())) & {"medical", "financial", "sexual"}
+                candidates = models.keys()
+                if knowledge_index is not None:
+                    from collections import Counter
+                    counts = Counter(key for gram in adaptive.campaign_grams(canonical)
+                                     for key in knowledge_index.get("campaign_grams", {}).get(gram, ()))
+                    candidates = [key for key, count in counts.most_common(64) if count >= 22]
+                for key in candidates:
+                    m = models.get(key, {})
+                    if not m.get("enabled") or not m.get("human_confirmed_exact") or m.get("blocked_learning"):
+                        continue
+                    reference = m.get("analysis_text") or m.get("text", "")
+                    common = categories & set(adaptive.features(reference).get("categories", ()))
+                    if not any(knowledge.get("reference_enabled", {}).get(c, True) for c in common):
+                        continue
+                    prior_text = adaptive.campaign_text(reference)
+                    if adaptive.close_campaign(canonical, prior_text):
+                        return Verdict("confirmed", "human-confirmed campaign resemblance", key)
     learned_variant = adaptive.human_confirmed_variant(
         profile, sample, models, knowledge_index
     )
@@ -2262,7 +2315,8 @@ class GroupProtection:
     @staticmethod
     def pending_historical_decision(item):
         closure = item.get("administrative_closure") or {}
-        return (not item.get("decision") and not item.get("corrected_decision")
+        return (not item.get("corrected_decision")
+                and (not item.get("decision") or item.get("decision") == closure.get("verdict"))
                 and closure.get("kind") == "historical_verdict_only"
                 and closure.get("phase") == "checkpoint_pending"
                 and closure.get("remote_confirmed") is not True
@@ -4157,12 +4211,14 @@ class GroupProtection:
         body = sample.get("text") or ("صورة أو وسائط — الأصل غير متاح في هذه البطاقة." if sample.get("attachments") else sample.get("analysis_text") or "لا يوجد نص محفوظ.")
         body = re.sub(r"https?://[^\s<>]+", "[رابط في الأصل]", body).replace("@", "＠")
         results = item.get("results", {})
-        if item.get("decision") == "safe" or item.get("corrected_decision") == "safe":
+        if self.pending_historical_decision(item):
+            action_lines = ["⏳ سجل طلب الاعتماد؛ الحفظ الخارجي قيد الاستكمال تلقائيا"]
+        elif item.get("decision") == "safe" or item.get("corrected_decision") == "safe":
             action_lines = ["✅ محتوى سليم؛ لا تُنفذ عقوبة بسبب هذا القرار"]
         elif item.get("decision") == "violation":
             action_lines = list(self.verified_action_summary(item))
         else:
-            action_lines = ["🔎 بانتظار قرار المشرف؛ لم تُفرض عقوبة لهذا الاشتباه"]
+            action_lines = ["🔎 رصد مؤكد؛ لم ينفذ القرار بعد" if item.get("review_level") == "confirmed" else "🔎 بانتظار قرار المشرف؛ لم تُفرض عقوبة لهذا الاشتباه"]
         lines = ["<b>🛡️ OK | مركز الرصد والحماية</b>",
                  "<b>المجموعة:</b> " + html.escape(self.group_title(item["chat_id"])),
                  "<b>الحساب:</b> " + self.account_link(item.get("user_id"), item.get("sender_name") or "غير متاح"),
@@ -5949,7 +6005,11 @@ class GroupProtection:
             # then expose the event to a notification worker.
             scores = sample.get("free_ai_scores", {})
             strong = any(isinstance(v, (int, float)) and not isinstance(v, bool) and v > .80 for v in scores.values())
-            self.event(cid, uid, mid, verdict, "review_only", notify=strong or verdict.level == "confirmed", persist=False)
+            profile = adaptive.features(sample.get("analysis_text") or sample.get("text", ""))
+            risk_review = (incident.get("category") in ("medical", "financial", "sexual")
+                           and not profile.get("protected")
+                           and bool(set(profile.get("signals", ())) & {"contact", "link", "request"}))
+            self.event(cid, uid, mid, verdict, "review_only", notify=strong or risk_review or verdict.level == "confirmed", persist=False)
             self.queue_review_refresh(bot, incident)
         else:
             await self.decide(bot, incident, "violation", 0, verdict=verdict)
@@ -6817,9 +6877,11 @@ class GroupProtection:
     def review_action_buttons(self, item, uid=0):
         plan = self.review_action_plan(item, uid)
         iid, token = item["id"], item["proof"][:10]
-        return [("اعتماد إداري — سليم" if plan["historical"] and d == "safe" else
+        return [("استكمال حفظ القرار" if self.pending_historical_decision(item) else
+                 "اعتماد إداري — سليم" if plan["historical"] and d == "safe" else
                  "اعتماد إداري — مخالفة" if plan["historical"] else
-                 "استكمال التنفيذ" if plan["prior"] else "سليمة" if d == "safe" else "مخالفة",
+                 "استكمال التنفيذ" if plan["prior"] else "سليمة — تصحيح الرصد" if d == "safe" and item.get("review_level") == "confirmed" else
+                 "تنفيذ المخالفة" if item.get("review_level") == "confirmed" and d == "violation" else "سليمة" if d == "safe" else "مخالفة",
                  f"protect:reviewact:{iid}:{'s' if d == 'safe' else 'v'}:{token}") for d in plan["actions"]]
 
     def case_file_buttons(self, item):
@@ -6914,9 +6976,10 @@ class GroupProtection:
                 await query.message.reply_text("تم إرسال القرينة؛ راجعها ثم أعد اختيار القرار." if attached else "القرينة المرئية غير متاحة؛ لم ينفذ إجراء.")
                 return
         self.remember_actor(query.from_user,item["chat_id"])
+        reason = ""
         if plan["historical"]:
-            count, reason = await self.close_historical_batch(bot,uid,[(iid,item["proof"])],verdict=decision,channel="telegram")
-            ok = bool(count)
+            count, reason = await self.close_historical_batch(bot,uid,[(iid,item["proof"])],verdict=decision,channel="telegram",defer=True)
+            ok = bool(count) and reason == "remote_committed"
         else:
             item["moderator_review"] = True
             ok = await self.decide(bot,item,decision,uid,retry_partial=bool(plan["prior"]),channel="telegram")
@@ -6924,7 +6987,7 @@ class GroupProtection:
         self.queue_review_refresh(bot,item)
         origin = self.pending.get(("case",uid,iid))
         if origin and origin.get("expires",0)>time.monotonic():
-            receipt = ("تم الاعتماد الإداري دون عقوبة جديدة." if ok and plan["historical"] else
+            receipt = ("سجل طلب الاعتماد وسيستكمل الحفظ تلقائيا." if reason == "checkpoint_queued" else "تم الاعتماد الإداري دون عقوبة جديدة." if ok and plan["historical"] else
                        "أغلقت المراجعة بعد الحذف؛ غادر الحساب قبل التقييد." if ok and departed_case_closed(item) else
                        "تم حفظ القرار واكتملت المعالجة." if ok and self.review_complete(item) else
                        "تم حفظ القرار؛ التنفيذ غير مكتمل." if ok else "لم يتأكد حفظ القرار؛ حدّث الحالة.")
@@ -6958,20 +7021,21 @@ class GroupProtection:
             rows.append((item["id"], item.get("proof")))
         return rows
 
-    async def close_historical_batch(self, bot, uid, snapshot, verdict="violation", channel="telegram"):
+    async def close_historical_batch(self, bot, uid, snapshot, verdict="violation", channel="telegram", *, defer=False):
         snapshot = list(snapshot)
-        async with self.decision_locks.setdefault("__historical_batch__", asyncio.Lock()):
-            async with AsyncExitStack() as stack:
-                for iid in sorted({iid for iid, _ in snapshot}):
-                    await stack.enter_async_context(self.decision_locks.setdefault(iid, asyncio.Lock()))
-                return await self._close_historical_batch(bot, uid, snapshot, verdict, channel)
+        async with AsyncExitStack() as stack:
+            if not defer:
+                await stack.enter_async_context(self.decision_locks.setdefault("__historical_batch__", asyncio.Lock()))
+            for iid in sorted({iid for iid, _ in snapshot}):
+                await stack.enter_async_context(self.decision_locks.setdefault(iid, asyncio.Lock()))
+            return await self._close_historical_batch(bot, uid, snapshot, verdict, channel, defer=defer)
 
-    async def _close_historical_batch(self, bot, uid, snapshot, verdict, channel):
+    async def _close_historical_batch(self, bot, uid, snapshot, verdict, channel, *, defer=False):
         """Two-phase, fail-closed historical disposition.
 
         A historical verdict never asserts a Telegram delete or restriction.
-        The batch is NOT removed from the queue until a backup containing the
-        committed disposition has been remotely confirmed. Existing records,
+        The batch remains in the queue until its immutable decision intent
+        has been remotely confirmed and local finalization has succeeded. Existing records,
         evidence and Telegram action results are not rewritten.
         """
         lock = self.h.get("_release_locked")
@@ -7016,31 +7080,40 @@ class GroupProtection:
                 "telegram_delete_verified": item.get("results", {}).get("delete") is True,
                 "telegram_restrict_verified": item.get("results", {}).get("restrict") is True,
                 "prior_status": item.get("status"), "proof": item.get("proof"),
-                "verdict": verdict, "actor_name": self.actor_name(author), "channel": previous.get("channel", channel) if retry else channel,
+                "verdict": verdict, "actor_name": (previous.get("actor_name") or self.actor_name(author)) if retry else self.actor_name(author), "channel": previous.get("channel", channel) if retry else channel,
             }
-        for item, _ in changes:
-            item["administrative_closure"].update(phase="committed", closed=True, remote_confirmed=True,
-                                                   committed_at=time.time())
-        # One remote checkpoint contains the complete administrative verdict.
+        # Persist the pending intent, not an imaginary successful commit.
+        # A remote backup of this intent preserves actor, verdict and proof
+        # even if the process stops before publishing the final state.
+        if defer:
+            if not await self.persist(bot, wait_remote=False):
+                for item, previous in changes:
+                    if previous is None:
+                        item.pop("administrative_closure", None)
+                    else:
+                        item["administrative_closure"] = previous
+                return 0, "local_checkpoint_failed"
+            for item, _ in changes:
+                self.queue_review_refresh(bot, item)
+            return len(changes), "checkpoint_queued"
         try:
             final_saved = await self.persist(bot, wait_remote=True)
         except asyncio.CancelledError:
-            for item, _ in changes:
-                item["administrative_closure"].update(phase="checkpoint_pending", closed=False, remote_confirmed=False)
             self.h["save_state"](sync=True)
             self.h["_request_remote_checkpoint"]()
             raise
         except Exception as exc:
-            self.h["logger"].warning("security_disposition_checkpoint_failed stage=commit error=%s", type(exc).__name__)
+            self.h["logger"].warning("security_disposition_checkpoint_failed stage=intent error=%s", type(exc).__name__)
             final_saved = False
         if not final_saved:
+            return 0, "remote_commit_unconfirmed"
+        for item, _ in changes:
+            item["administrative_closure"].update(phase="committed", closed=True, remote_confirmed=True,
+                                                   committed_at=time.time())
+        if not await self.persist(bot, wait_remote=False):
+            # Remote intent is durable; retry local finalization later.
             for item, _ in changes:
-                item["administrative_closure"].update(phase="checkpoint_pending", closed=False,
-                                                       remote_confirmed=False)
-            # Best effort local correction; the remote may have accepted the commit
-            # despite a timeout, so a later operation must re-check the case.
-            self.h["save_state"](sync=True)
-            self.h["_request_remote_checkpoint"]()
+                item["administrative_closure"].update(phase="checkpoint_pending", closed=False, remote_confirmed=False)
             return 0, "remote_commit_unconfirmed"
         for item, _ in changes:
             if item.get("proof"):
@@ -7051,6 +7124,29 @@ class GroupProtection:
         await self.persist(bot, wait_remote=False)
         self.h["logger"].info("security_disposition_committed actor=%s count=%s remote_confirmed=true", uid, len(changes))
         return len(changes), "remote_committed"
+
+    async def retry_historical_checkpoints(self, bot):
+        """Bounded retry of locally journaled requests; never replay sanctions."""
+        if time.monotonic() < getattr(self, "_historical_retry_after", 0):
+            return
+        pending = {}
+        for item in (self.state() or {}).get("incidents", {}).values():
+            if not self.pending_historical_decision(item):
+                continue
+            c = item["administrative_closure"]
+            key = (c["actor_id"], c.get("verdict"), c.get("channel") or "telegram")
+            if key[1] in ("safe", "violation"):
+                pending.setdefault(key, []).append((item["id"], item.get("proof")))
+        if not pending:
+            return
+        keys = list(pending)
+        cursor = getattr(self, "_historical_retry_cursor", 0) % len(keys)
+        self._historical_retry_cursor = cursor + 1
+        author, verdict, channel = keys[cursor]
+        snapshot = pending[keys[cursor]]
+        # Rotate across actors after a failed attempt.
+        self._historical_retry_after = time.monotonic() + 60
+        await self.close_historical_batch(bot, author, snapshot[:20], verdict, channel)
 
     def casebatch_ready(self, item, saved):
         """Eligibility shared by batch button, confirmation and execution.
@@ -7284,6 +7380,7 @@ class GroupProtection:
             nav.append(("التالي", f"protect:cases:{bucket}:{page+1}:{scope}"))
         if nav:
             rows.append(nav)
+        rows.append([(f"🔄 تحديث القائمة ({len(records)})", f"protect:cases:{bucket}:{page}:{scope}")])
         rows.append([("رجوع إلى الحماية", "protect:home")])
         title = "مراجعة المحتوى" if bucket == "p" else "حالات تتطلب تدخل الإدارة" if bucket == "r" else "سجل المعالجات"
         heading = "🔎" if bucket == "p" else "⚠️" if bucket == "r" else "📚"
