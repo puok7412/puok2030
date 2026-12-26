@@ -24,7 +24,7 @@ def checked_pdf(raw):
     return raw
 
 
-def pdf_bytes(lines):
+def pdf_bytes(lines, *, title="تقرير النشر والاستطلاعات"):
     """Local shaping with bundled MuPDF fonts, no external resources or OCR."""
     import pymupdf  # Loaded only for an explicitly requested PDF.
 
@@ -48,7 +48,7 @@ def pdf_bytes(lines):
             document.close()
             raise ValueError("Report exceeds readable mobile page layout")
     document.set_metadata(
-        {"title": OK_IDENTITY + " | تقرير النشر والاستطلاعات", "author": "OK"}
+        {"title": OK_IDENTITY + " | " + title, "author": "OK"}
     )
     raw = document.tobytes(garbage=4, deflate=True)
     document.close()
@@ -465,7 +465,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
     """A reporting-only view: unique original messages and independently dated actions."""
     from collections import Counter, defaultdict
     from math import isfinite
-    from group_protection import incident_pending, decision_explanation
+    from group_protection import incident_pending, decision_explanation, departed_case_closed
     from protection_console import fully_processed, case_facts, case_stamp
 
     start = datetime.combine(day, clock_time.min, RIYADH).timestamp()
@@ -572,7 +572,7 @@ def _daily_protection_day_data(protection, day, *, state=None, scope=None, detai
         restricted = (result.get("restrict") is True and not item.get("existing_restriction")
                       and within(min(action_times["restrict"], default=None)))
         pending = new_case and awaiting
-        incomplete = (item.get("decision") == "violation" and violation and not complete
+        incomplete = (item.get("decision") == "violation" and violation and not complete and not departed_case_closed(item)
                       and (new_case or reviewed or within(item.get("executed_at"))))
         flags = dict(detected=detected, notified=notified, reviewed=reviewed, deleted=deleted,
                      paired=paired, pending=pending, incomplete=incomplete)
@@ -666,7 +666,7 @@ def daily_protection_data(protection, day, *, state=None, scope=None, detailed=F
     if day is not None:
         return _daily_protection_day_data(protection, day, state=state, scope=scope, detailed=detailed)
     from collections import defaultdict
-    from group_protection import incident_pending, decision_explanation
+    from group_protection import incident_pending, decision_explanation, departed_case_closed
     start = datetime.combine(day, clock_time.min, RIYADH).timestamp() if day else float("-inf")
     end = start + 86400 if day else time.time()+1
     within = lambda stamp: isinstance(stamp, (int, float)) and start <= stamp < end
@@ -717,7 +717,7 @@ def daily_protection_data(protection, day, *, state=None, scope=None, detailed=F
         from protection_console import fully_processed, case_facts, case_stamp
         paired = fully_processed(item) and within(max(action_at.get("delete", executed) or 0, action_at.get("restrict", executed) or 0))
         pending = bool(case_facts(item)[2]) and isinstance(at, (int, float)) and at < end
-        incomplete = item.get("decision") == "violation" and item.get("corrected_decision") != "safe" and (within(decided) or within(executed)) and (
+        incomplete = item.get("decision") == "violation" and item.get("corrected_decision") != "safe" and not departed_case_closed(item) and (within(decided) or within(executed)) and (
             result.get("delete") is not True or result.get("restrict") is not True
             or item.get("status") in ("action_incomplete", "action_uncertain"))
         if not any((detected, notified, reviewed, deleted, restricted, incomplete, pending)) and not any(within(t) for t in item.get("related_deletion_at", {}).values()):

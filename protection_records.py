@@ -112,7 +112,12 @@ class ProtectionRecords:
                 if iid in seen or excluded.get(iid) == ref["sha256"]:
                     continue
                 seen.add(iid)
-                add(original)
+                overlay = (self.p.state() or {}).get("record_summary_overrides",{}).get(iid,{})
+                if (isinstance(overlay,dict) and overlay.get("kind") == "verified_departure_rc3" and overlay.get("sha256") == ref["sha256"]
+                        and original[4] == 1 and original[6] == 1):
+                    add([*original[:4],1,1,0])
+                else:
+                    add(original)
         for iid, item in hot.items():
             add([iid, item["chat_id"], case_stamp(item), item.get("message_id", 0), *case_facts(item)])
         yield from latest.values()
@@ -133,10 +138,39 @@ class ProtectionRecords:
     def override(self, kind, key, **changes):
         self.p.initialized().setdefault("record_overrides", {}).setdefault(f"{kind}:{key}", {}).update(changes)
 
+    def verified_departed_summaries(self, ref, data):
+        from group_protection import departed_case_closed
+        # This method is called only with checksum-validated archive data.
+        # Digest-bound derived metadata; no mutation of original archive pages.
+        if self.h["_release_locked"]():
+            return
+        overrides = self.summary_overrides()
+        for row in ref["cases"]:
+            iid = row[0]
+            if row[4] and row[6] and departed_case_closed(data["incidents"][iid]):
+                overrides[iid] = {"kind":"verified_departure_rc3","sha256":ref["sha256"]}
+
+    async def reconcile_one_departed_page(self, bot):
+        if self.h["_release_locked"]():
+            return
+        checked = self.__dict__.setdefault("_departure_pages_checked",set())
+        ref = next((r for r in self.metadata() if r["sha256"] not in checked and any(row[4] and row[6] for row in r["cases"])),None)
+        if not ref:
+            return
+        try:
+            await asyncio.wait_for(self.load(bot,ref),timeout=8)
+            checked.add(ref["sha256"])
+        except Exception as exc:
+            self.h["logger"].warning("security_departed_archive_reconcile_failed type=%s",type(exc).__name__)
+            # Continue with other pages this session; leave this page intact and
+            # eligible for normal verified lazy recall or next startup.
+            checked.add(ref["sha256"])
+
     async def load(self, bot, ref):
         digest = ref["sha256"]
         if digest in self.cache:
             self.cache.move_to_end(digest)
+            self.verified_departed_summaries(ref,self.cache[digest])
             return self.view(self.cache[digest])
         raw = await self.h["_download_file_bytes"](bot, ref["file_id"])
         if len(raw) != ref["size"] or len(raw)>MAX_PAGE_BYTES or hashlib.sha256(raw).hexdigest()!=digest:
@@ -146,6 +180,7 @@ class ProtectionRecords:
             raise ValueError("Invalid protection archive")
         if set(data["incidents"]) != {row[0] for row in ref["cases"]}:
             raise ValueError("Archive incident index mismatch")
+        self.verified_departed_summaries(ref,data)
         self.cache[digest] = data
         while len(self.cache)>2:
             self.cache.popitem(last=False)

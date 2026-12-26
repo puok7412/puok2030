@@ -10862,6 +10862,11 @@ async def _log_operational_heartbeat(context=None):
         logger.info("ok_runtime_heartbeat state=%s service=%s", "ready" if _STARTED else "starting", "webhook")
         if _STARTED:
             _security_record_reconciliation()
+            # At most one archived page per heartbeat; never block the webhook
+            # or turn an unverified historical summary into a claimed action.
+            job = getattr(protection.records,"_departure_reconcile_job",None)
+            if job is None or job.done():
+                protection.records._departure_reconcile_job = _background_task(protection.records.reconcile_one_departed_page(application.bot),service=True)
             logger.info("protection_queue_health webhook=%s text=%s media=%s ai=%s historical=%s text_worker=%s media_worker=%s",
                         application.update_queue.qsize(), protection.queue.qsize(),
                         protection.media_queue.qsize(), protection.free_ai_queue.qsize(),
@@ -11136,46 +11141,21 @@ async def ok_web_logout(request: Request):
     return response
 
 def _web_requires_photo(item, sample):
-    # A contact card includes its visible structured text, not a photo.
-    # Other attachments retain the visual evidence guard (no guessing).
-    attachments = sample.get('attachments') or []
-    return bool(item.get('review_photo_id') or any(not str(a).startswith('contact:') for a in attachments)
-                or (attachments and not sample.get('text') and not sample.get('analysis_text')))
+    from group_protection import GroupProtection
+    return GroupProtection.case_visual_required(item,sample)
 
 
 async def _web_review_policy(bot, uid, item):
-    from group_protection import incident_pending
     cid = item['chat_id']
-    historical = protection.historical_source_missing(item) or bool(item.get('target_is_admin'))
-    prior = item.get('decision')
-    closure = item.get('administrative_closure') or {}
-    capability = 'decide' if historical or not prior else 'execute'
-    if not await protection.authorized(bot,uid,cid,group_only=True,capability=capability):
+    plan = protection.review_action_plan(item,uid)
+    if not await protection.authorized(bot,uid,cid,group_only=True,capability=plan['capability']):
         return None
     sample = protection.incident_sample(item) or item.get('review_evidence') or {}
     visual = _web_requires_photo(item, sample)
     photo = bool(await _web_photo_id(bot,uid,item)) if visual else False
-    actions = []
-    reason = ''
-    if not item.get('proof') or item.get('corrected_decision') or item.get('context_resolved_by') or not incident_pending(item):
-        reason = 'case_resolved_or_missing_proof'
-    elif visual and not photo:
-        reason = 'visual_evidence_unavailable'
-    elif historical and not protection.historical_eligible(item,uid):
-        reason = 'historical_not_eligible'
-    elif not historical and protection.mode(cid) == 'OFF':
-        reason = 'protection_off'
-    elif not historical and (item.get('status') in protection.HISTORICAL_UNEXECUTABLE or item.get('pending_operation') or item.get('status') == 'processing'):
-        reason = 'execution_not_currently_eligible'
-    else:
-        actions = ['safe','violation'] if not prior else ['violation'] if prior == 'violation' else []
-        if historical and closure.get('phase') == 'checkpoint_pending' and closure.get('proof') == item.get('proof'):
-            # Previous unconfirmed approval remains retryable, only for its own verdict.
-            actions = [a for a in actions if a == closure.get('verdict')]
-        if not actions:
-            reason = 'decision_not_eligible'
-    return {'sample':sample,'visual':visual,'photo':photo,'historical':historical,'prior':prior,
-            'actions':actions,'reason':reason}
+    if visual and not photo and plan['actions']:
+        plan.update(actions=[],reason='visual_evidence_unavailable')
+    return {**plan,'sample':sample,'visual':visual,'photo':photo}
 
 
 @app.get('/ok-web/api/reviews', include_in_schema=False)
@@ -11185,12 +11165,13 @@ async def ok_web_reviews(request: Request):
     bot = application.bot
     scope = await protection.console.allowed(bot,uid,'decide') | await protection.console.allowed(bot,uid,'execute')
     if not scope: raise HTTPException(status_code=403)
+    from group_protection import incident_pending
     rows = await protection.review_case_rows(bot,uid)
     result = []
     for row, item, saved in rows:
         if row[1] not in scope: continue
         item = item or await protection.records.incident(bot,row[0],activate=False)
-        if not item or item['chat_id'] != row[1]: continue
+        if not item or item['chat_id'] != row[1] or not incident_pending(item): continue
         policy = await _web_review_policy(bot,uid,item)
         if policy is None: continue
         sample = policy['sample']
@@ -11383,8 +11364,9 @@ async def ok_web_record_detail(iid: str, request: Request):
     pending_closure = protection.pending_historical_decision(item)
     is_central = uid in BOT_OWNER_IDS or row[1] in await protection.console.central_scope(bot, uid)
     verdict = closure.get('verdict') if closed else item.get('corrected_decision') or item.get('decision')
+    from group_protection import departed_case_closed
     outcome = 'طلب اعتماد لم يتأكد حفظه الخارجي؛ لا عقوبة جديدة' if pending_closure else 'اعتماد إداري دون عقوبة جديدة' if closed else ' | '.join(protection.verified_action_summary(item)) if verdict == 'violation' else 'لا توجد عقوبة مثبتة لهذا القرار'
-    return _OKWebJSON({'id':iid, 'group':protection.group_title(row[1]), 'sender':item.get('sender_name') or 'غير متاح', 'reporter':item.get('forward_reporter_name'), 'reporter_id':item.get('forward_reporter_id'), 'actor':(closure.get('actor_name') if closed or pending_closure else item.get('actor_name')) if is_central else None, 'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:4000], 'reason':decision_explanation(item.get('review_reason') or item.get('category')), 'verdict':verdict, 'outcome':outcome, 'date':datetime.fromtimestamp(row[2],KSA_TZ).isoformat(), 'channel':closure.get('channel') if closed or pending_closure else item.get('decision_channel'), 'pending':bool(row[6]), 'internal_export': is_central},headers=_OK_WEB_HEADERS)
+    return _OKWebJSON({'id':iid, 'group':protection.group_title(row[1]), 'sender':item.get('sender_name') or 'غير متاح', 'reporter':item.get('forward_reporter_name'), 'reporter_id':item.get('forward_reporter_id'), 'actor':(closure.get('actor_name') if closed or pending_closure else item.get('actor_name')) if is_central else None, 'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:4000], 'reason':decision_explanation(item.get('review_reason') or item.get('category')), 'verdict':verdict, 'outcome':outcome, 'date':datetime.fromtimestamp(row[2],KSA_TZ).isoformat(), 'channel':closure.get('channel') if closed or pending_closure else item.get('decision_channel'), 'pending':bool(row[6]) and not departed_case_closed(item), 'internal_export': is_central},headers=_OK_WEB_HEADERS)
 
 @app.get('/ok-web/api/historical', include_in_schema=False)
 async def ok_web_historical(request: Request, page: int = 0):
