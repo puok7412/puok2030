@@ -7,6 +7,7 @@ State lives inside the bot's existing global_settings/Telegram checkpoint.
 """
 
 import asyncio
+from contextlib import AsyncExitStack
 from telegram import ChatPermissions as _TelegramChatPermissions
 import copy
 import html
@@ -362,6 +363,22 @@ class Verdict:
     reason: str = ""
     model: str = ""
     learning_id: str = ""
+    human_entry_id: str = ""  # A human knowledge record is distinct from an auto entry.
+
+
+def human_entry_matches(entry, sample):
+    """Match verified human knowledge, never an anonymous or automatic entry."""
+    if not isinstance(entry, dict) or entry.get("enabled") is not True or entry.get("polarity") != "violation":
+        return False
+    actors = [entry.get("actor_id")] + [e.get("actor_id") for e in entry.get("evidence", ()) if isinstance(e, dict)]
+    if not any(type(actor) is int and actor > 0 for actor in actors):
+        return False
+    exact = sample.get("exact_fingerprint")
+    learned = learning_fingerprint(sample)
+    template = learning_template_fingerprint(sample)
+    return bool(exact and (entry.get("fingerprint") == exact
+                or (learned and entry.get("learned_fingerprint") == learned)
+                or (template and entry.get("template_fingerprint") == template)))
 
 
 # Bounded cues for common colloquial abuse. Explicit vulgar terms can
@@ -474,7 +491,7 @@ def contextual_arabic_verdict(text, profile, enabled):
     # plus an explicit personal contact request. A channel handle alone is not
     # evidence of private solicitation, nor an exemption from the other rules.
     if enabled.get("financial", True):
-        job_topic = bool(re.search(r"(?<!\w)(?:وظيفه|وظائف|وظايف|توظيف|شغل|دخل)(?!\w)", cleaned)) or has("فرصة عمل", "فرص عمل", "عمل عن بعد")
+        job_topic = bool(re.search(r"(?<!\w)(?:وظيفه|وظائف|وظايف|توظيف|شغل|دخل)(?!\w)", cleaned)) or has("فرصة عمل", "فرص عمل", "عمل عن بعد", "مطلوب موظفين", "مطلوب موظفات")
         job_pitch = has("تبي وظيفة", "تبي شغل", "تبي تتوظف", "تبغى وظيفة", "مين يبي وظيفة",
                         "من يبي شغل", "وظائف شاغرة", "وظايف متاحة", "وظيفة متاحة",
                         "فرصة عمل", "فرص عمل", "مطلوب موظفين", "مطلوب موظفات",
@@ -502,7 +519,15 @@ def contextual_arabic_verdict(text, profile, enabled):
         # forgery. Generic delivery/speed language is never sufficient.
         document_offer = has("اصدار الاجازات المرضية", "اصدار اجازة مرضية", "خدمة اصدار", "طلب اجازة مرضية", "اطلب سكليف", "sick leave issuance", "issue sick leave")
         medical = medical or has("sick leave", "medical leave certificate")
-        caution = bool(set(profile.get("signals", ())) & {"warning", "question"}) or bool(_REPORT_OR_EXPLANATION.search(cleaned))
+        caution = (bool(set(profile.get("signals", ())) & {"warning", "question"})
+                   or bool(_REPORT_OR_EXPLANATION.search(cleaned))
+                   or bool(re.match(r"^(?:هل|كيف|وين|ايش|وش|كم|استفسار|عندي سوال)(?!\w)", cleaned)))
+        explicit_offer = has("للراغبين في الحصول", "لمن يرغب في الحصول", "للراغبين بالحصول",
+                             "اللي يحتاج", "الي يحتاج", "من يحتاج", "من يريد الحصول", "متوفر لدينا")
+        private_contact = has("التواصل على الخاص", "تواصل على الخاص", "التواصل بالخاص",
+                              "تواصل خاص", "راسلني", "كلمني", "تواصل معي", "للتواصل واتساب")
+        if medical and explicit_offer and (private_contact or phone or account) and not caution:
+            return Verdict("confirmed", "medical", adaptive.context_model_key("medical"))
         # A direct commercial offer needs independent document, service,
         # pricing and contact cues; official app names alone are not violations.
         commercial_offer = has("نضبطلك", "نضبط لك", "تضبطلك", "نضبطلكم", "نوفرلك", "نطلعلك", "اضبطلك") and has("اسعار", "سعر", "بمبلغ", "مقابل")
@@ -859,7 +884,7 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
         ):
             if fingerprint:
                 entry_keys.update(knowledge_index.get(bucket, {}).get(fingerprint, ()))
-        entry_candidates = (entries[key] for key in entry_keys if key in entries)
+        entry_candidates = ((key, entries[key]) for key in sorted(entry_keys) if key in entries)
         model_keys = set()
         for bucket, fingerprint in (
             ("model_learned", learned_fp),
@@ -870,29 +895,18 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
                 model_keys.update(knowledge_index.get(bucket, {}).get(fingerprint, ()))
         model_candidates = ((key, models[key]) for key in model_keys if key in models)
     else:
-        entry_candidates = entries.values()
+        entry_candidates = entries.items()
         model_candidates = models.items()
-    trusted_entry = next((
-        entry
-        for entry in entry_candidates
-        if isinstance(entry, dict)
-        and entry.get("enabled") is True
-        and entry.get("polarity") == "violation"
-        and (
-            (learned_fp and entry.get("learned_fingerprint") == learned_fp)
-            or entry.get("fingerprint") == exact
-            or (
-                template_fp
-                and entry.get("template_fingerprint") == template_fp
-            )
-        )
-    ), None) if exact else None
+    trusted_pair = next(((key, entry) for key, entry in entry_candidates
+                         if human_entry_matches(entry, sample)), None) if exact and not positive else None
+    trusted_entry = trusted_pair[1] if trusted_pair else None
     trusted_model = next((
         (key, model)
         for key, model in model_candidates
         if isinstance(model, dict)
         and model.get("enabled") is True
         and model.get("human_confirmed_exact") is True
+        and not model.get("blocked_learning")
         and (
             (learned_fp and model.get("learned_fingerprint") == learned_fp)
             or model.get("exact_fingerprint") == exact
@@ -920,21 +934,19 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
             if isinstance(model, dict)
             and model.get("enabled") is True
             and model.get("human_confirmed_exact") is True
+            and not model.get("blocked_learning")
             and model.get("campaign_signature") == signature
         ), None)
-    if trusted_entry or trusted_model or trusted_campaign:
+    if not positive and (trusted_entry or trusted_model or trusted_campaign):
         trusted_model = trusted_model or trusted_campaign
-        return Verdict(
-            "confirmed",
-            "human-confirmed normalized fingerprint",
-            trusted_model[0]
-            if trusted_model
-            else (
-                trusted_entry.get("model")
-                if trusted_entry and trusted_entry.get("model") in models
-                else ""
-            ),
-        )
+        if trusted_model:
+            return Verdict("confirmed", "human-confirmed normalized fingerprint", trusted_model[0])
+        model_id = trusted_entry.get("model") or ""
+        linked = models.get(model_id)
+        if linked and (linked.get("blocked_learning") or linked.get("enabled") is not True):
+            return Verdict("suspect", "human knowledge linked model disabled")
+        return Verdict("confirmed", "human-confirmed normalized fingerprint",
+                       model_id if linked else "", human_entry_id=trusted_pair[0])
     image_offer = medical_image_context(sample, knowledge.get("reference_enabled", {}))
     if image_offer and not positive:
         return image_offer
@@ -1153,6 +1165,7 @@ class GroupProtection:
         self.restore_lock = asyncio.Lock()
         self.queue = asyncio.Queue(maxsize=128)
         self.worker = None
+        self.analysis_wakeup = asyncio.Event()
         # Independent, bounded, event-triggered FREE moderation queue.
         # Local confirmed messages never wait on external classification.
         self.free_ai = semantic_analysis.FreeModeration()
@@ -1172,6 +1185,8 @@ class GroupProtection:
         # bounded queue and strict byte/pixel/time limits keep the 512 MB tier safe.
         self.media_queue = asyncio.Queue(maxsize=32)
         self.media_worker = None
+        self.forward_decision_jobs = {}  # Bounded, private authorized work.
+        self.queue_pressure_at = {}
         self.media_cache = OrderedDict()
         # Untrusted private reports never enter the enforcement queue.
         self.member_report_queue = asyncio.Queue(maxsize=MEMBER_REPORT_QUEUE)
@@ -2134,8 +2149,11 @@ class GroupProtection:
         closure = incident.get("administrative_closure") or {}
         closed = closure.get("phase") == "committed" and closure.get("remote_confirmed") is True
         decision = closure.get("verdict") if closed else incident.get("corrected_decision") or incident.get("decision")
+        pending_closure = self.pending_historical_decision(incident)
         complete = self.review_complete(incident)
-        if closed and decision == "violation":
+        if pending_closure:
+            status = "🟠 تم تسجيل طلب الاعتماد الإداري؛ لم يتأكد حفظه الخارجي ولم تنفذ عقوبة جديدة"
+        elif closed and decision == "violation":
             status = "🟠 تم اعتماد المخالفة إدارياً؛ دون تنفيذ عقوبة جديدة"
         elif decision == "safe":
             status = "🟢 تم اعتماد المحتوى سليماً"
@@ -2143,8 +2161,10 @@ class GroupProtection:
             status = "🟢 تم تنفيذ المخالفة"
         elif incident.get("status") == "processing":
             status = "🟠 جاري تنفيذ المخالفة"
-        else:
+        elif decision:
             status = "🟠 تم تسجيل قرار المخالفة"
+        else:
+            status = "🟠 لم يثبت تسجيل قرار نهائي لهذه الحالة"
 
         sample = self.incident_sample(incident) or incident.get("review_evidence") or incident.get("evidence_snapshot") or {}
         evidence = str(sample.get("text") or "").strip()
@@ -2191,25 +2211,36 @@ class GroupProtection:
         elif decision == "safe":
             lines += ["", "✅ لم يُنفذ حذف أو تقييد بموجب قرار المحتوى السليم"]
 
-        actor_id, actor_name = (closure.get("actor_id"), closure.get("actor_name")) if closed else self.incident_actor(incident)
-        lines += ["", "👤 صاحب القرار: " + self.account_link(actor_id, actor_name, role=True)]
+        actor_id, actor_name = (closure.get("actor_id"), closure.get("actor_name")) if closed or pending_closure else self.incident_actor(incident)
+        actor_label = "👤 صاحب طلب الاعتماد: " if pending_closure else "👤 صاحب القرار: "
+        lines += ["", actor_label + self.account_link(actor_id, actor_name, role=True)]
         executor_id, executor_name = self.incident_actor(incident, execution=True)
-        if not closed and (executor_id, executor_name) != (actor_id, actor_name):
+        if not closed and not pending_closure and (executor_id, executor_name) != (actor_id, actor_name):
             lines.append("👤 المنفذ: " + self.account_link(executor_id, executor_name, role=True))
 
         action_times = incident.get("confirmed_action_at") or {}
         times = [stamp for stamp in action_times.values()
                  if isinstance(stamp, (int, float)) and stamp > 0]
         executed = max(times) if times else None
-        decided = closure.get("at") if closed else incident.get("decided_at")
-        if closed:
+        decided = closure.get("at") if closed or pending_closure else incident.get("decided_at")
+        if closed or pending_closure:
             executed = None
         final_stamp = executed or (decided if isinstance(decided, (int, float)) and decided > 0 else None)
         if final_stamp:
             final_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(float(final_stamp) + 10800))
-            label = "تم التنفيذ" if executed else "تم اعتماد القرار"
+            label = "تم التنفيذ" if executed else ("تم تسجيل طلب الاعتماد" if pending_closure else "تم اعتماد القرار")
             lines += ["", f"🕒 <b>{label}:</b> {final_time} | توقيت السعودية"]
         return "\n".join(lines)
+
+    @staticmethod
+    def pending_historical_decision(item):
+        closure = item.get("administrative_closure") or {}
+        return (not item.get("decision") and not item.get("corrected_decision")
+                and closure.get("kind") == "historical_verdict_only"
+                and closure.get("phase") == "checkpoint_pending"
+                and closure.get("remote_confirmed") is not True
+                and closure.get("proof") == item.get("proof")
+                and type(closure.get("actor_id")) is int and closure["actor_id"] > 0)
 
     def actor_name(self, uid, fallback=None):
         try:
@@ -3409,6 +3440,7 @@ class GroupProtection:
                 actor,
                 verdict=verdict,
                 retry_partial=retry_partial,
+                channel=channel,
             )
         finally:
             deferred.reset(token)
@@ -5080,8 +5112,28 @@ class GroupProtection:
                    effective=effective, armed=armed, delete=delete, restrict=restrict,
                    blockers=len(blockers))
 
+    async def admit_analysis(self, bot, item, *, media=False):
+        queue = self.media_queue if media else self.queue
+        attr = "media_worker" if media else "worker"
+        drain = self.drain_media if media else self.drain
+        def ensure_worker():
+            task = getattr(self, attr)
+            if task is None or task.done():
+                setattr(self, attr, self.h["_background_task"](drain(bot), service=True))
+        if queue.full():
+            now = time.monotonic()
+            if now - self.queue_pressure_at.get(attr, -1000) >= 10:
+                self.queue_pressure_at[attr] = now
+                self.trace("queue_pressure", item[0], item[2], queue=attr, depth=queue.qsize(), result="waiting_for_capacity")
+            ensure_worker()
+        # The existing limits are memory safeguards, not a permission to drop.
+        await queue.put(item)
+        if not media:
+            self.analysis_wakeup.set()
+        ensure_worker()
+
     async def intake(self, update, context):
-        """Nonblocking handler in its own handler group; publishing never stops."""
+        """Bounded admission; overload waits for space rather than silently dropping."""
         try:
             message, user, chat = (
                 update.effective_message,
@@ -5119,9 +5171,14 @@ class GroupProtection:
                 self.trace("intake", chat.id, message.message_id, result="skipped", reason="excluded_command")
                 return
             if user:
+                role_started = time.perf_counter()
                 trusted = await self._trusted_source_status(
                     context.bot, chat.id, user, sender
                 )
+                role_ms = (time.perf_counter() - role_started) * 1000
+                self.measurements.add("intake_role_lookup", role_ms)
+                if role_ms >= 1000:
+                    self.trace("intake_delay", chat.id, message.message_id, stage="role_lookup", duration_ms=round(role_ms))
                 # Unknown role may be classified for review. _apply_classified
                 # verifies the member again before allowing enforcement.
                 if trusted is True:
@@ -5166,39 +5223,13 @@ class GroupProtection:
                 else ("bot" if getattr(user, "is_bot", False) else "user")
             )
             sample["sender_chat_id"] = sender.id if sender else None
-            try:
-                self.queue.put_nowait(
-                    (
-                        chat.id,
-                        user.id if user and not sender else 0,
-                        message.message_id,
-                        sample,
-                        self.generation,
-                        time.monotonic(),
-                    )
-                )
-            except asyncio.QueueFull:
-                self.seen.pop(key, None)
-                self.trace("intake", chat.id, message.message_id, result="skipped", reason="analysis_queue_full")
-                return
+            received = time.monotonic()
+            task = (chat.id, user.id if user and not sender else 0,
+                    message.message_id, sample, self.generation, received)
+            await self.admit_analysis(context.bot, task)
             media_refs = media_analysis.file_refs(message)
             if media_refs:
-                try:
-                    self.media_queue.put_nowait(
-                        (chat.id, user.id if user and not sender else 0,
-                         message.message_id, sample, self.generation,
-                         time.monotonic(), media_refs[0])
-                    )
-                    if self.media_worker is None or self.media_worker.done():
-                        self.media_worker = self.h["_background_task"](
-                            self.drain_media(context.bot), service=True
-                        )
-                except asyncio.QueueFull:
-                    self.h["logger"].info("حماية_وسائط | النتيجة=تجاوز_حد_الانتظار | المجموعة=%s", chat.id)
-            if self.worker is None or self.worker.done():
-                self.worker = self.h["_background_task"](
-                    self.drain(context.bot), service=True
-                )
+                await self.admit_analysis(context.bot, (*task, media_refs[0]), media=True)
         except Exception as exc:
             # Full queue/unavailable content/analysis errors never punish anyone.
             self.h["logger"].warning(
@@ -5208,26 +5239,53 @@ class GroupProtection:
                        getattr(update.effective_message, "message_id", 0), error=type(exc).__name__)
 
     async def drain(self, bot):
-        async def work(item):
+        # Rolling parallelism, not batches that hold all four slots until the
+        # slowest message finishes. Preserve per-sender order and bounded work.
+        active = {}
+        wake = None
+        async def work(item, lock):
             cid, uid, mid, sample, *_ = item
-            key = (cid, uid or sample.get("sender_chat_id"))
-            lock = self.sender_work.setdefault(key, asyncio.Lock())
             try:
                 async with lock:
                     await self.process(bot, *item)
             except Exception as exc:
-                self.h["logger"].warning(
-                    "protection_analysis_failed_open error=%s", type(exc).__name__
-                )
+                self.h["logger"].warning("protection_analysis_failed_open error=%s", type(exc).__name__)
                 self.trace("analysis_error", cid, mid, error=type(exc).__name__)
             finally:
                 self.queue.task_done()
-
-        while not self.queue.empty():
-            batch = [self.queue.get_nowait() for _ in range(min(4, self.queue.qsize()))]
-            await asyncio.gather(*(work(item) for item in batch))
+        try:
+            while active or not self.queue.empty():
+                while len(active) < 4 and not self.queue.empty():
+                    item = self.queue.get_nowait()
+                    cid, uid, _, sample, *_ = item
+                    key = (cid, uid or sample.get("sender_chat_id"))
+                    lock = self.sender_work.setdefault(key, asyncio.Lock())
+                    active[asyncio.create_task(work(item, lock))] = key
+                if not active:
+                    break
+                self.analysis_wakeup.clear()
+                if len(active) < 4:
+                    wake = asyncio.create_task(self.analysis_wakeup.wait())
+                done, _ = await asyncio.wait(set(active) | ({wake} if wake else set()),
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if wake:
+                    if not wake.done():
+                        wake.cancel()
+                    await asyncio.gather(wake, return_exceptions=True)
+                    wake = None
+                for task in done.intersection(active):
+                    key = active.pop(task)
+                    # Consume exceptions before replenishing; work logs its errors.
+                    await task
+                    if key not in active.values():
+                        self.sender_work.pop(key, None)
+        finally:
+            cleanup = list(active) + ([wake] if wake else [])
+            for task in cleanup:
+                task.cancel()
+            if cleanup:
+                await asyncio.gather(*cleanup, return_exceptions=True)
             self.sender_work.clear()
-            await asyncio.sleep(0)
 
     async def drain_media(self, bot):
         """Slow, fail-open media path; never blocks publishing or text moderation."""
@@ -5405,10 +5463,14 @@ class GroupProtection:
             generation != self.generation
             or self.mode(cid) == "OFF"
             or self.h["_release_locked"]()
-            or time.monotonic() - received > 90
         ):
             self.trace("analysis_skip", cid, mid, reason=("stale_generation" if generation != self.generation else
-                       "protection_off" if self.mode(cid) == "OFF" else "release_locked" if self.h["_release_locked"]() else "queue_age_exceeded"))
+                       "protection_off" if self.mode(cid) == "OFF" else "release_locked"))
+            return
+        if time.monotonic() - received > 90:
+            self.trace("analysis_delayed", cid, mid, queue_ms=round((time.monotonic()-received)*1000), result="continue_with_proof_validation")
+        if not self.current_proof(cid, mid, sample, generation):
+            self.trace("analysis_skip", cid, mid, reason="source_proof_changed_or_missing")
             return
         state = self.state()
         actor = ("user", uid) if uid else ("channel", sample.get("sender_chat_id"))
@@ -5801,6 +5863,8 @@ class GroupProtection:
         incident["review_reason"] = verdict.reason
         if verdict.learning_id:
             incident["knowledge_id"] = verdict.learning_id
+        if verdict.human_entry_id:
+            incident["human_knowledge_id"] = verdict.human_entry_id
         if member_lookup_error and incident.get("kind") == "automatic" and verdict.level != "confirmed":
             # Unknown member status must never trigger automatic punishment;
             # keep the incident visible for human review. Manual, authorized
@@ -5836,6 +5900,40 @@ class GroupProtection:
             if behavior and incident.get("results", {}).get("restrict") is True:
                 await self._cleanup_behavior_related(bot, incident, behavior)
         self.measurements.add("processing", (time.perf_counter() - started) * 1000)
+
+    async def human_entry_authorized(self, bot, incident, verdict):
+        if not verdict.human_entry_id:
+            return False
+        sample = self.incident_sample(incident)
+        if not sample:
+            return False
+        # Recovery can move active knowledge to a verified archive between
+        # classification and execution. Resolve the actual current record.
+        state = self.state() or {}
+        key = verdict.human_entry_id
+        entry = self.knowledge().get("entries", {}).get(key)
+        if entry is None:
+            entry = await self.records.knowledge_record(bot, "entries", key)
+        state = self.state() or {}
+        entry = self.knowledge().get("entries", {}).get(key) or entry
+        entry = {**(entry or {}), **state.get("record_overrides", {}).get(f"entries:{key}", {})}
+        if not human_entry_matches(entry, sample):
+            return False
+        linked = entry.get("model")
+        if linked:
+            model = state.get("models", {}).get(linked)
+            if model is None:
+                model = await self.records.knowledge_record(bot, "models", linked)
+            state = self.state() or {}
+            model = state.get("models", {}).get(linked) or model
+            model = {**(model or {}), **state.get("record_overrides", {}).get(f"models:{linked}", {})}
+            if not model or model.get("enabled") is not True or model.get("blocked_learning"):
+                return False
+        profile = adaptive.features(sample.get("analysis_text") or sample.get("text", ""))
+        knowledge = self.knowledge()
+        if auto_knowledge_match(sample, profile, knowledge, correction_only=True):
+            return False
+        return not adaptive.positive_match(sample, profile, knowledge.get("entries", {}))
 
     async def enforce_incident(self, bot, incident, verdict, generation):
         cid, uid, mid = incident["chat_id"], incident["user_id"], incident["message_id"]
@@ -5922,6 +6020,7 @@ class GroupProtection:
                     adaptive.context_model_key(category)
                     for category in ("medical", "financial", "sexual", "promotion")
                 }
+                human_reference = await self.human_entry_authorized(bot, incident, verdict) if verdict.human_entry_id else False
                 approved_review = (moderator_review and incident.get("decision") == "violation"
                                    and incident.get("decision_saved") is True and incident.get("manual_authorized") is True
                                    and incident.get("corrected_decision") != "safe")
@@ -5931,10 +6030,12 @@ class GroupProtection:
                         not behavioral
                         and not builtin_context
                         and not approved_review
-                        and (not model or not model.get("enabled"))
+                        and not human_reference
+                        and (not model or not model.get("enabled") or model.get("blocked_learning"))
                     )
+                    or (verdict.human_entry_id and not human_reference and not approved_review)
                     or not self.execution_enabled(incident, generation)
-                    or (source and source["proof"] != incident["proof"])
+                    or not source or source["proof"] != incident["proof"]
                 ):
                     return False
                 actor = incident.get("execution_actor_id") or incident.get("actor_id")
@@ -6647,8 +6748,12 @@ class GroupProtection:
         return rows
 
     async def close_historical_batch(self, bot, uid, snapshot, verdict="violation", channel="telegram"):
+        snapshot = list(snapshot)
         async with self.decision_locks.setdefault("__historical_batch__", asyncio.Lock()):
-            return await self._close_historical_batch(bot, uid, snapshot, verdict, channel)
+            async with AsyncExitStack() as stack:
+                for iid in sorted({iid for iid, _ in snapshot}):
+                    await stack.enter_async_context(self.decision_locks.setdefault(iid, asyncio.Lock()))
+                return await self._close_historical_batch(bot, uid, snapshot, verdict, channel)
 
     async def _close_historical_batch(self, bot, uid, snapshot, verdict, channel):
         """Two-phase, fail-closed historical disposition.
@@ -6679,19 +6784,26 @@ class GroupProtection:
             source = self.sources.get(f"{item['chat_id']}:{item['message_id']}")
             if proof is not None and source and source.get("proof") == proof and (item.get("source") or {}).get("generation") == self.generation and not item.get("target_is_admin"):
                 continue
-            # Never touch incident['results'], status, proof, decision or knowledge.
+            # An unconfirmed request is not an invitation to overwrite its author or verdict.
+            previous = item.get("administrative_closure") or {}
+            if previous.get("phase") == "checkpoint_pending" and previous.get("proof") == item.get("proof") and previous.get("verdict") != verdict:
+                continue
             changes.append((item, copy.deepcopy(item.get("administrative_closure"))))
         if not changes:
             return 0, "none"
         stamp = time.time()
-        for item, _ in changes:
+        for item, previous in changes:
+            retry = bool(previous and previous.get("phase") == "checkpoint_pending"
+                         and previous.get("proof") == item.get("proof") and previous.get("verdict") == verdict
+                         and type(previous.get("actor_id")) is int and previous["actor_id"] > 0)
+            author = previous["actor_id"] if retry else uid
             item["administrative_closure"] = {
                 "closed": False, "phase": "checkpoint_pending", "remote_confirmed": False,
-                "actor_id": uid, "at": stamp, "kind": "historical_verdict_only",
+                "actor_id": author, "at": previous.get("at", stamp) if retry else stamp, "kind": "historical_verdict_only",
                 "telegram_delete_verified": item.get("results", {}).get("delete") is True,
                 "telegram_restrict_verified": item.get("results", {}).get("restrict") is True,
                 "prior_status": item.get("status"), "proof": item.get("proof"),
-                "verdict": verdict, "actor_name": self.actor_name(uid), "channel": channel,
+                "verdict": verdict, "actor_name": self.actor_name(author), "channel": previous.get("channel", channel) if retry else channel,
             }
         for item, _ in changes:
             item["administrative_closure"].update(phase="committed", closed=True, remote_confirmed=True,
@@ -6699,6 +6811,12 @@ class GroupProtection:
         # One remote checkpoint contains the complete administrative verdict.
         try:
             final_saved = await self.persist(bot, wait_remote=True)
+        except asyncio.CancelledError:
+            for item, _ in changes:
+                item["administrative_closure"].update(phase="checkpoint_pending", closed=False, remote_confirmed=False)
+            self.h["save_state"](sync=True)
+            self.h["_request_remote_checkpoint"]()
+            raise
         except Exception as exc:
             self.h["logger"].warning("security_disposition_checkpoint_failed stage=commit error=%s", type(exc).__name__)
             final_saved = False
@@ -6713,7 +6831,7 @@ class GroupProtection:
             return 0, "remote_commit_unconfirmed"
         for item, _ in changes:
             if item.get("proof"):
-                self.learn_context(item, verdict, uid)
+                self.learn_context(item, verdict, item["administrative_closure"]["actor_id"])
             self.queue_review_refresh(bot, item)
             if item.get("forward_reporter_id") or item.get("forward_reporter_ids"):
                 await self.notify_forward_reporters(bot, item)
@@ -9317,6 +9435,37 @@ class GroupProtection:
         candidates = {int(value) for value, grant in self.h["_admin_delegates"]().items() if str(value).isdigit() and isinstance(grant, dict) and grant.get("active") and grant.get("protection_central", True) is True and grant.get("protection_groups") is None}
         return owners | {uid for uid in candidates - owners if groups and groups <= await self.console.allowed(bot, uid, "decide")}
 
+    async def enqueue_historical_forward(self, bot, message, incident, uid):
+        iid = incident["id"]
+        existing = self.forward_decision_jobs.get(iid)
+        if existing is not None and not existing.done():
+            await message.reply_text("⏳ طلب اعتماد هذه الحالة قيد المعالجة؛ لم يتأكد الحفظ بعد.")
+            return
+        if len(self.forward_decision_jobs) >= 8:
+            await message.reply_text("⚠️ ازدحام طلبات الاعتماد التاريخي؛ لم يُسجل هذا الطلب. أعد المحاولة بعد قليل.")
+            return
+        # This receipt explicitly confirms only admission, not execution or durability.
+        async def run():
+            try:
+                try:
+                    await asyncio.wait_for(message.reply_text("⏳ تم استلام طلب الاعتماد التاريخي؛ لم يتأكد الحفظ ولم تنفذ عقوبة جديدة."), timeout=2)
+                except Exception as exc:
+                    self.trace("historical_forward_receipt", incident["chat_id"], incident["message_id"],
+                               result="unconfirmed", error=type(exc).__name__)
+                ok = await self.decide(bot, incident, "violation", uid,
+                                       verdict=Verdict("confirmed", "authorized moderator report"))
+                current = (self.state() or {}).get("incidents", {}).get(iid, incident)
+                if not await self.authorized(bot, uid, current["chat_id"], capability="details"):
+                    return
+                await message.reply_text(self.execution_notice_html(current, fresh=bool(ok)),
+                                         parse_mode="HTML", disable_web_page_preview=True)
+            except Exception as exc:
+                self.trace("historical_forward", incident["chat_id"], incident["message_id"],
+                           result="failed", error=type(exc).__name__)
+            finally:
+                self.forward_decision_jobs.pop(iid, None)
+        self.forward_decision_jobs[iid] = self.h["_background_task"](run(), service=True)
+
     async def private_input(self, update, context):
         """Private forwarded evidence: human authorization and Telegram source are distinct.
 
@@ -9500,6 +9649,11 @@ class GroupProtection:
         if decision_scope:
             incident["moderator_review"] = True
             self.remember_actor(user, cid)
+            # Historical approvals still require remote confirmation, but must
+            # never occupy the sequential incoming-update processor.
+            if self.historical_source_missing(incident) and self.historical_eligible(incident, uid):
+                await self.enqueue_historical_forward(context.bot, message, incident, uid)
+                return True
             # An administrator's explicit forwarded decision bypasses classify;
             # the execution engine still validates source, membership and rights.
             success = await self.decide(context.bot, incident, "violation", uid,

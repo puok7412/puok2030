@@ -192,7 +192,7 @@ _WEBHOOK_HEADER_BOUND = False
 # FastAPI & Telegram
 # =============================
 app = FastAPI()
-application = ApplicationBuilder().token(TOKEN).build()
+application = ApplicationBuilder().token(TOKEN).update_queue(asyncio.Queue(maxsize=256)).build()
 
 # =============================
 # Time helpers (KSA)
@@ -6061,8 +6061,14 @@ async def webhook_handler(secret: str, request: Request):
         raise HTTPException(status_code=400, detail="Invalid update")
     # Use the Application's managed queue/processor, rather than untracked
     # concurrent process_update tasks that bypass sequential update processing.
+    # Do not acknowledge an update we cannot admit. Telegram can retry a
+    # non-successful delivery; previously the unbounded RAM queue could grow.
+    try:
+        application.update_queue.put_nowait(update)
+    except asyncio.QueueFull:
+        logger.warning("webhook_backpressure depth=%s result=retry_requested", application.update_queue.qsize())
+        raise HTTPException(status_code=503, detail="Update queue at capacity")
     protection.received_update(update, received_at)
-    await application.update_queue.put(update)
     message, chat = update.effective_message, update.effective_chat
     if message and chat and chat.type in ("group", "supergroup"):
         command_text = getattr(message, "text", "") or ""
@@ -10856,6 +10862,12 @@ async def _log_operational_heartbeat(context=None):
         logger.info("ok_runtime_heartbeat state=%s service=%s", "ready" if _STARTED else "starting", "webhook")
         if _STARTED:
             _security_record_reconciliation()
+            logger.info("protection_queue_health webhook=%s text=%s media=%s ai=%s historical=%s text_worker=%s media_worker=%s",
+                        application.update_queue.qsize(), protection.queue.qsize(),
+                        protection.media_queue.qsize(), protection.free_ai_queue.qsize(),
+                        len(protection.forward_decision_jobs),
+                        bool(protection.worker and not protection.worker.done()),
+                        bool(protection.media_worker and not protection.media_worker.done()))
             # Recover explicitly retryable deliveries without replaying accepted
             # or ambiguous sends. Existing per-group worker locks prevent overlap.
             for event in (protection.state() or {}).get("events", []):
@@ -11080,7 +11092,7 @@ async def ok_web_page(request: Request):
 async def ok_web_review_count(request: Request):
     uid = _web_uid(request)
     if not _STARTED: raise HTTPException(status_code=503)
-    scope = await protection.console.allowed(application.bot, uid, 'decide')
+    scope = await protection.console.allowed(application.bot, uid, 'decide') | await protection.console.allowed(application.bot, uid, 'execute')
     pending = sum(row[6] for row in protection.records.summaries() if row[1] in scope) if scope else 0
     return _OKWebJSON({'can_review': bool(scope), 'pending': pending}, headers=_OK_WEB_HEADERS)
 
@@ -11105,7 +11117,7 @@ async def ok_web_status(request: Request):
                 pair = days[day]; pair[0] += detected; pair[1] += processed; pair[2] += pending
 
     entry = _web_session(request)
-    return _OKWebJSON({'can_manage_supervisors':_is_bot_owner(uid), 'active':active, 'series':sorted(days.items()), 'active_groups':[{'id':cid,'name':protection.group_title(cid)} for cid in sorted(active_ids)], 'can_details':bool(await protection.console.allowed(application.bot,uid,'details')), 'name':entry.get('name') or data.get('delegate_name'), 'role':data.get('delegate_role'), 'can_review':bool(await protection.console.allowed(application.bot,uid,'decide')), **{k:data.get(k) for k in ('detected','processed','pending')}},headers=_OK_WEB_HEADERS)
+    return _OKWebJSON({'can_manage_supervisors':_is_bot_owner(uid), 'active':active, 'series':sorted(days.items()), 'active_groups':[{'id':cid,'name':protection.group_title(cid)} for cid in sorted(active_ids)], 'can_details':bool(await protection.console.allowed(application.bot,uid,'details')), 'name':entry.get('name') or data.get('delegate_name'), 'role':data.get('delegate_role'), 'can_review':bool(await protection.console.allowed(application.bot,uid,'decide') | await protection.console.allowed(application.bot,uid,'execute')), **{k:data.get(k) for k in ('detected','processed','pending')}},headers=_OK_WEB_HEADERS)
 
 
 def _web_post_guard(request):
@@ -11123,61 +11135,113 @@ async def ok_web_logout(request: Request):
     response.delete_cookie('ok_web_session',path='/ok-web',secure=True,httponly=True,samesite='lax')
     return response
 
+def _web_requires_photo(item, sample):
+    # A contact card includes its visible structured text, not a photo.
+    # Other attachments retain the visual evidence guard (no guessing).
+    attachments = sample.get('attachments') or []
+    return bool(item.get('review_photo_id') or any(not str(a).startswith('contact:') for a in attachments)
+                or (attachments and not sample.get('text') and not sample.get('analysis_text')))
+
+
+async def _web_review_policy(bot, uid, item):
+    from group_protection import incident_pending
+    cid = item['chat_id']
+    historical = protection.historical_source_missing(item) or bool(item.get('target_is_admin'))
+    prior = item.get('decision')
+    closure = item.get('administrative_closure') or {}
+    capability = 'decide' if historical or not prior else 'execute'
+    if not await protection.authorized(bot,uid,cid,group_only=True,capability=capability):
+        return None
+    sample = protection.incident_sample(item) or item.get('review_evidence') or {}
+    visual = _web_requires_photo(item, sample)
+    photo = bool(await _web_photo_id(bot,uid,item)) if visual else False
+    actions = []
+    reason = ''
+    if not item.get('proof') or item.get('corrected_decision') or item.get('context_resolved_by') or not incident_pending(item):
+        reason = 'case_resolved_or_missing_proof'
+    elif visual and not photo:
+        reason = 'visual_evidence_unavailable'
+    elif historical and not protection.historical_eligible(item,uid):
+        reason = 'historical_not_eligible'
+    elif not historical and protection.mode(cid) == 'OFF':
+        reason = 'protection_off'
+    elif not historical and (item.get('status') in protection.HISTORICAL_UNEXECUTABLE or item.get('pending_operation') or item.get('status') == 'processing'):
+        reason = 'execution_not_currently_eligible'
+    else:
+        actions = ['safe','violation'] if not prior else ['violation'] if prior == 'violation' else []
+        if historical and closure.get('phase') == 'checkpoint_pending' and closure.get('proof') == item.get('proof'):
+            # Previous unconfirmed approval remains retryable, only for its own verdict.
+            actions = [a for a in actions if a == closure.get('verdict')]
+        if not actions:
+            reason = 'decision_not_eligible'
+    return {'sample':sample,'visual':visual,'photo':photo,'historical':historical,'prior':prior,
+            'actions':actions,'reason':reason}
+
+
 @app.get('/ok-web/api/reviews', include_in_schema=False)
 async def ok_web_reviews(request: Request):
     uid = _web_uid(request)
     if not _STARTED: raise HTTPException(status_code=503)
     bot = application.bot
-    scope = await protection.console.allowed(bot,uid,'decide')
+    scope = await protection.console.allowed(bot,uid,'decide') | await protection.console.allowed(bot,uid,'execute')
     if not scope: raise HTTPException(status_code=403)
     rows = await protection.review_case_rows(bot,uid)
     result = []
-    execute = await protection.console.allowed(bot,uid,'execute')
     for row, item, saved in rows:
         if row[1] not in scope: continue
         item = item or await protection.records.incident(bot,row[0],activate=False)
-        if not item or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): continue
-        sample = protection.incident_sample(item) or item.get('review_evidence') or {}
-        visual = bool(sample.get('attachments') or item.get('review_photo_id'))
-        photo = bool(await _web_photo_id(bot,uid,item)) if visual else False
-        historical = protection.historical_source_missing(item) or bool(item.get('target_is_admin'))
-        prior = item.get('decision')
-        eligible = bool(item.get('proof') and not item.get('corrected_decision') and not item.get('context_resolved_by') and not (item.get('administrative_closure') or {}).get('verdict') and (not visual or photo) and (protection.mode(item['chat_id']) != 'OFF' or historical))
-        actions = (['safe','violation'] if not prior else ['violation'] if prior == 'violation' and (historical or row[1] in execute) else []) if eligible else []
-        result.append({'id':row[0],'proof':item.get('proof'),'group':protection.group_title(item['chat_id']),'sender':item.get('sender_name') or 'غير متاح','reason':decision_explanation(item.get('review_reason') or item.get('category')),'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800],'visual':visual,'photo':photo,'eligible':bool(actions),'actions':actions,'historical':historical,'prior':prior,'reporter':item.get('forward_reporter_name'),'reporter_id':item.get('forward_reporter_id'),'actor':item.get('actor_name')})
+        if not item or item['chat_id'] != row[1]: continue
+        policy = await _web_review_policy(bot,uid,item)
+        if policy is None: continue
+        sample = policy['sample']
+        closure = item.get('administrative_closure') or {}
+        is_central = uid in BOT_OWNER_IDS or item['chat_id'] in await protection.console.central_scope(bot,uid)
+        actor = (closure.get('actor_name') if protection.pending_historical_decision(item) else item.get('actor_name')) if is_central else None
+        result.append({'id':row[0],'proof':item.get('proof'),'group':protection.group_title(item['chat_id']),'sender':item.get('sender_name') or 'غير متاح','reason':decision_explanation(item.get('review_reason') or item.get('category')),'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800],
+                       'visual':policy['visual'],'photo':policy['photo'],'eligible':bool(policy['actions']),'actions':policy['actions'],
+                       'historical':policy['historical'],'prior':policy['prior'],'blocked_reason':policy['reason'],
+                       'reporter':item.get('forward_reporter_name'),'reporter_id':item.get('forward_reporter_id'),'actor':actor})
         if len(result) >= 20: break
     return _OKWebJSON({'items':result},headers=_OK_WEB_HEADERS)
+
 
 @app.post('/ok-web/api/reviews/{iid}', include_in_schema=False)
 async def ok_web_decision(iid: str, request: Request):
     uid = _web_post_guard(request)
-    if not _STARTED or _release_locked(): raise HTTPException(status_code=503)
+    if not _STARTED or _release_locked(): raise HTTPException(status_code=503,detail='service_unavailable')
     body = await request.json()
-    if not isinstance(body,dict) or body.get('decision') not in ('safe','violation'): raise HTTPException(status_code=400)
+    if not isinstance(body,dict) or body.get('decision') not in ('safe','violation'): raise HTTPException(status_code=400,detail='bad_decision')
     bot = application.bot
     rows = await protection.review_case_rows(bot,uid)
     row = next((r for r,_,_ in rows if r[0]==iid),None)
-    if not row: raise HTTPException(status_code=409)
-    if row[1] not in await protection.console.allowed(bot,uid,'decide'): raise HTTPException(status_code=403)
+    if not row: raise HTTPException(status_code=409,detail='case_not_pending')
     item = await protection.records.incident(bot,iid,activate=False)
-    if not item or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): raise HTTPException(status_code=403)
-    sample = protection.incident_sample(item) or item.get('review_evidence') or {}
-    if not item.get('proof') or item['proof'] != body.get('proof') or item.get('corrected_decision') or item.get('context_resolved_by') or (item.get('administrative_closure') or {}).get('verdict'): raise HTTPException(status_code=409)
-    if (sample.get('attachments') or item.get('review_photo_id')) and not await _web_photo_id(bot,uid,item): raise HTTPException(status_code=409)
-    historical = protection.historical_source_missing(item) or bool(item.get('target_is_admin'))
-    prior = item.get('decision')
-    if prior and (prior != 'violation' or body['decision'] != prior): raise HTTPException(status_code=409)
-    if prior and not historical and not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='execute'): raise HTTPException(status_code=403)
-    if protection.mode(item['chat_id']) == 'OFF' and not historical: raise HTTPException(status_code=409)
+    if not item or item['chat_id'] != row[1]: raise HTTPException(status_code=404,detail='case_not_found')
+    policy = await _web_review_policy(bot,uid,item)
+    if policy is None: raise HTTPException(status_code=403,detail='insufficient_scope')
+    if item.get('proof') != body.get('proof'): raise HTTPException(status_code=409,detail='source_proof_changed')
+    if body['decision'] not in policy['actions']: raise HTTPException(status_code=409,detail=policy['reason'] or 'decision_not_eligible')
+    prior = policy['prior']
+    historical = policy['historical']
     item = await protection.records.incident(bot,iid)
-    if not item or item.get('proof') != body.get('proof') or item.get('decision') != prior or item.get('corrected_decision'): raise HTTPException(status_code=409)
+    if not item or item['chat_id'] != row[1] or item.get('proof') != body.get('proof') or item.get('decision') != prior:
+        raise HTTPException(status_code=409,detail='case_changed')
+    # Recheck permissions, evidence and route after archive activation; the engine
+    # rechecks the canonical record under its decision lock.
+    policy = await _web_review_policy(bot,uid,item)
+    if policy is None: raise HTTPException(status_code=403,detail='insufficient_scope')
+    if body['decision'] not in policy['actions'] or historical != policy['historical']:
+        raise HTTPException(status_code=409,detail=policy['reason'] or 'case_changed')
     if historical:
-        count,_ = await protection.close_historical_batch(bot,uid,[(iid,item['proof'])],verdict=body['decision'], channel='web')
+        count,reason = await protection.close_historical_batch(bot,uid,[(iid,item['proof'])],verdict=body['decision'], channel='web')
         ok = bool(count)
     else:
         ok = bool(await protection.decide(bot,item,body['decision'],uid,retry_partial=bool(prior), channel='web'))
+        item = (protection.state() or {}).get('incidents',{}).get(iid,item)
         protection.queue_review_refresh(bot,item)
-    return _OKWebJSON({'recorded':ok,'historical':historical,'complete':bool(ok and (historical or protection.review_complete(item)))},headers=_OK_WEB_HEADERS)
+        reason = item.get('status') or 'decision_unconfirmed'
+    return _OKWebJSON({'recorded':ok,'historical':historical,'complete':bool(ok and (historical or protection.review_complete(item))),
+                       'result':reason,'status':item.get('status'),'actions':item.get('results',{})},headers=_OK_WEB_HEADERS)
 
 
 from fastapi.responses import Response as _OKWebResponse
@@ -11188,7 +11252,8 @@ async def _web_photo_id(bot,uid,item):
     photo = evidence[1] if evidence and evidence[0] == item.get('proof') else item.get('review_photo_id')
     if not photo or (not item.get('review_photo_id') and (item.get('source') or {}).get('proof') != item.get('proof')): return None
     if semantic_analysis.free_visual_child_hold(sample.get('text','')) or 'sexual/minors' in (sample.get('free_ai_scores') or {}): return None
-    if item['chat_id'] not in await protection.console.allowed(bot,uid,'details') or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): return None
+    capability = 'decide' if protection.historical_source_missing(item) or item.get('target_is_admin') or not item.get('decision') else 'execute'
+    if item['chat_id'] not in await protection.console.allowed(bot,uid,'details') or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability=capability): return None
     return photo
 
 @app.get('/ok-web/api/photo/{iid}',include_in_schema=False)
@@ -11270,18 +11335,19 @@ async def ok_web_group_report(cid: int, request: Request, start: str, end: str, 
         verdict = closure.get('verdict') if closed else item.get('corrected_decision') or item.get('decision')
         sample = protection.incident_sample(item) or item.get('review_evidence') or {}
         correction = (item.get('corrections') or [{}])[-1] if item.get('corrected_decision') and not closed else {}
-        actor_id = closure.get('actor_id') if closed else correction.get('actor_id') if correction else item.get('actor_id')
-        actor_name = closure.get('actor_name') if closed else None if correction else item.get('actor_name')
-        decided = closure.get('at') if closed else correction.get('at') if correction else item.get('decided_at')
+        pending_closure = protection.pending_historical_decision(item)
+        actor_id = closure.get('actor_id') if closed or pending_closure else correction.get('actor_id') if correction else item.get('actor_id')
+        actor_name = closure.get('actor_name') if closed or pending_closure else None if correction else item.get('actor_name')
+        decided = closure.get('at') if closed or pending_closure else correction.get('at') if correction else item.get('decided_at')
         reporter_names = item.get('forward_reporter_names') or {}
         reporters = [identity(k, v) for k,v in reporter_names.items() if str(k).isdigit()] if isinstance(reporter_names, dict) else []
         if not reporters and (item.get('forward_reporter_id') or item.get('forward_reporter_name')):
             reporters = [identity(item.get('forward_reporter_id'), item.get('forward_reporter_name'))]
         execution_id = item.get('execution_actor_id')
         execution_name = item.get('execution_actor_name')
-        executor = 'لا تنفيذ جديد' if closed else identity(execution_id, execution_name) if execution_id is not None or execution_name else 'غير موثق'
+        executor = 'لا تنفيذ جديد' if closed or pending_closure else identity(execution_id, execution_name) if execution_id is not None or execution_name else 'غير موثق'
         decision_date = datetime.fromtimestamp(decided,KSA_TZ).isoformat() if isinstance(decided,(int,float)) and decided > 0 else None
-        items.append({'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'sender':item.get('sender_name') or '', 'reporter':'؛ '.join(reporters) or 'غير موثق', 'actor':identity(actor_id, actor_name), 'executor':executor, 'decision_date':decision_date, 'evidence':str(sample.get('text') or sample.get('analysis_text') or '')[:4000], 'verdict':verdict, 'outcome':'اعتماد إداري دون عقوبة جديدة' if closed else ' | '.join(protection.verified_action_summary(item)) if verdict == 'violation' else 'لا توجد عقوبة مثبتة لهذا القرار', 'channel':closure.get('channel') if closed else None if correction else item.get('decision_channel')})
+        items.append({'date':datetime.fromtimestamp(stamp,KSA_TZ).isoformat(),'sender':item.get('sender_name') or '', 'reporter':'؛ '.join(reporters) or 'غير موثق', 'actor':identity(actor_id, actor_name), 'executor':executor, 'decision_date':decision_date, 'evidence':str(sample.get('text') or sample.get('analysis_text') or '')[:4000], 'verdict':verdict, 'outcome':'طلب اعتماد لم يتأكد حفظه الخارجي؛ لا عقوبة جديدة' if pending_closure else 'اعتماد إداري دون عقوبة جديدة' if closed else ' | '.join(protection.verified_action_summary(item)) if verdict == 'violation' else 'لا توجد عقوبة مثبتة لهذا القرار', 'channel':closure.get('channel') if closed or pending_closure else None if correction else item.get('decision_channel')})
     return _OKWebJSON({'group':protection.group_title(cid),'start':start,'end':end,'from_time':from_time,'to_time':to_time,'part':part,'total':len(rows),'items':items,'issued_by':identity(uid), 'issued':datetime.now(KSA_TZ).isoformat()},headers=_OK_WEB_HEADERS)
 
 
@@ -11314,9 +11380,11 @@ async def ok_web_record_detail(iid: str, request: Request):
     sample = protection.incident_sample(item) or item.get('review_evidence') or {}
     closure = item.get('administrative_closure') or {}
     closed = closure.get('remote_confirmed') is True and closure.get('phase') == 'committed'
+    pending_closure = protection.pending_historical_decision(item)
+    is_central = uid in BOT_OWNER_IDS or row[1] in await protection.console.central_scope(bot, uid)
     verdict = closure.get('verdict') if closed else item.get('corrected_decision') or item.get('decision')
-    outcome = 'اعتماد إداري دون عقوبة جديدة' if closed else ' | '.join(protection.verified_action_summary(item)) if verdict == 'violation' else 'لا توجد عقوبة مثبتة لهذا القرار'
-    return _OKWebJSON({'id':iid, 'group':protection.group_title(row[1]), 'sender':item.get('sender_name') or 'غير متاح', 'reporter':item.get('forward_reporter_name'), 'reporter_id':item.get('forward_reporter_id'), 'actor':closure.get('actor_name') if closed else item.get('actor_name'), 'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:4000], 'reason':decision_explanation(item.get('review_reason') or item.get('category')), 'verdict':verdict, 'outcome':outcome, 'date':datetime.fromtimestamp(row[2],KSA_TZ).isoformat(), 'channel':closure.get('channel') if closed else item.get('decision_channel'), 'pending':bool(row[6]), 'internal_export': uid in BOT_OWNER_IDS or row[1] in await protection.console.central_scope(bot, uid)},headers=_OK_WEB_HEADERS)
+    outcome = 'طلب اعتماد لم يتأكد حفظه الخارجي؛ لا عقوبة جديدة' if pending_closure else 'اعتماد إداري دون عقوبة جديدة' if closed else ' | '.join(protection.verified_action_summary(item)) if verdict == 'violation' else 'لا توجد عقوبة مثبتة لهذا القرار'
+    return _OKWebJSON({'id':iid, 'group':protection.group_title(row[1]), 'sender':item.get('sender_name') or 'غير متاح', 'reporter':item.get('forward_reporter_name'), 'reporter_id':item.get('forward_reporter_id'), 'actor':(closure.get('actor_name') if closed or pending_closure else item.get('actor_name')) if is_central else None, 'evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:4000], 'reason':decision_explanation(item.get('review_reason') or item.get('category')), 'verdict':verdict, 'outcome':outcome, 'date':datetime.fromtimestamp(row[2],KSA_TZ).isoformat(), 'channel':closure.get('channel') if closed or pending_closure else item.get('decision_channel'), 'pending':bool(row[6]), 'internal_export': is_central},headers=_OK_WEB_HEADERS)
 
 @app.get('/ok-web/api/historical', include_in_schema=False)
 async def ok_web_historical(request: Request, page: int = 0):
@@ -11331,7 +11399,7 @@ async def ok_web_historical(request: Request, page: int = 0):
         item = await protection.records.incident(bot, iid, activate=False)
         if not item or item['chat_id'] not in scope: continue
         sample = protection.incident_sample(item) or item.get('review_evidence') or {}
-        items.append({'id':iid,'proof':proof,'group':protection.group_title(item['chat_id']), 'sender':item.get('sender_name') or 'غير متاح','evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800], 'prior':item.get('decision')})
+        items.append({'id':iid,'proof':proof,'group':protection.group_title(item['chat_id']), 'sender':item.get('sender_name') or 'غير متاح','evidence':str(sample.get('text') or sample.get('analysis_text') or 'لا يوجد نص محفوظ')[:1800], 'prior':item.get('decision') or ((item.get('administrative_closure') or {}).get('verdict') if protection.pending_historical_decision(item) else None), 'can_decide':await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide')})
     page=max(0,page)
     return _OKWebJSON({'items':items[page*20:page*20+20],'total':len(items)},headers=_OK_WEB_HEADERS)
 
@@ -11352,7 +11420,8 @@ async def ok_web_historical_apply(request: Request):
         if iid not in allowed or allowed[iid] != entry.get('proof'): raise HTTPException(status_code=409)
         item=await protection.records.incident(bot,iid,activate=False)
         if not item or item['chat_id'] not in scope or not await protection.authorized(bot,uid,item['chat_id'],group_only=True,capability='decide'): raise HTTPException(status_code=403)
-        if item.get('decision') and item['decision'] != body['decision']: raise HTTPException(status_code=409)
+        prior = item.get('decision') or ((item.get('administrative_closure') or {}).get('verdict') if protection.pending_historical_decision(item) else None)
+        if prior and prior != body['decision']: raise HTTPException(status_code=409,detail='decision_not_eligible')
         if (iid,allowed[iid]) not in snapshot: snapshot.append((iid,allowed[iid]))
     count, result = await protection.close_historical_batch(bot,uid,snapshot,verdict=body['decision'], channel='web')
     return _OKWebJSON({'count':count,'total':len(snapshot),'result':result},headers=_OK_WEB_HEADERS)

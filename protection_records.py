@@ -198,6 +198,24 @@ class ProtectionRecords:
                     events.append(copy.deepcopy(event))
         return len(chosen)
 
+    async def knowledge_record(self, bot, kind, key):
+        """Recall one exact archived knowledge ID, with checksum and overrides."""
+        if kind not in ("models", "entries") or not key:
+            return None
+        cached = self.cached(kind, key)
+        if cached is not None:
+            return cached
+        field = "model_ids" if kind == "models" else "entry_ids"
+        ref = next((r for r in reversed(self.metadata()) if f"|{key}|" in r.get(field, "")), None)
+        if ref is None:
+            return None
+        try:
+            data = await self.load(bot, ref)
+            return data[kind].get(key)
+        except Exception as exc:
+            self.h["logger"].warning("knowledge_record_recall_failed kind=%s error=%s", kind, type(exc).__name__)
+            return None
+
     async def classification_view(self, bot, sample, models, knowledge):
         from group_protection import learning_fingerprint, learning_template_fingerprint
         keys = [sample.get("exact_fingerprint"), learning_fingerprint(sample), learning_template_fingerprint(sample)]
