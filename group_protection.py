@@ -24,6 +24,7 @@ from functools import lru_cache
 import adaptive_protection as adaptive
 import media_analysis
 import semantic_analysis
+from protection_observations import Observations
 
 
 PERMISSIONS = (
@@ -1294,8 +1295,12 @@ class GroupProtection:
         self.next_api_at = 0.0
         self.notice_next_at = 0.0
         self.sources = OrderedDict()  # Routing metadata only, no normal chat text.
-        # Temporary, in-memory-only index. It is deliberately excluded from
-        # persistent state and Telegram checkpoints.
+        # Hot evidence (including text) remains temporary; the checkpoint
+        # carries only the compact observation proof/routing index.
+        self.observations = Observations()
+        self._observation_save_handle = None
+        self._observation_capacity_log_at = 0.0
+        self.duplicate_jobs = set()
         self.security_index = OrderedDict()
         self.security_exact = {}
         self.security_topics = {}
@@ -1525,6 +1530,12 @@ class GroupProtection:
             return
         async with self.restore_lock:
             state = self.state()
+            index = getattr(self, "observations", None)
+            if index is not None and state is not None:
+                rows = state.get("observation_index_v1", {})
+                before = len(rows) if isinstance(rows, dict) else 0
+                if index.bind(state) and len(index.rows) != before:
+                    self.observation_changed()
             if (not state or not state.get("enabled")
                     or state.get("emergency_stop") or self.h["_release_locked"]()):
                 self.armed.clear()
@@ -1615,6 +1626,7 @@ class GroupProtection:
                     ineligible += 1
             self.central_status_cache = None
             self.schedule_auto_archive(bot)
+            self.resume_duplicate_jobs(bot)
             self.h["logger"].info(
                 "protection_restore checked=%s configured=%s armed_total=%s "
                 "armed_checked=%s inaccessible=%s insufficient_permissions=%s next_cursor=%s",
@@ -2288,6 +2300,8 @@ class GroupProtection:
             "<blockquote expandable>" + quote + "</blockquote>",
         ]
 
+        if source.get("matched_copy"):
+            lines.insert(6, "📎 المصدر: نسخة مطابقة مرصودة للحساب نفسه")
         if incident.get("forward_reporter_id"):
             lines.insert(5, "👤 المبلّغ: " + self.account_link(incident["forward_reporter_id"], incident.get("forward_reporter_name")))
         if decision == "violation":
@@ -2309,7 +2323,7 @@ class GroupProtection:
                 deleted = sum(row["delete"] for _, row in visible)
                 restricted = sum(row["restrict"] for _, row in visible)
                 attempted = sum(row["attempted"] for _, row in visible)
-                lines += ["", "<b>التنظيف في المجموعات الأخرى ضمن صلاحياتك:</b>",
+                lines += ["", "<b>تنظيف النسخ داخل المجموعة وعبر المجموعات ضمن صلاحياتك:</b>",
                           f"نسخ عولجت: {attempted} | حذف مؤكد: {deleted} | تقييد مؤكد: {restricted}"]
                 shown = 0
                 for cid, row in visible:
@@ -2650,6 +2664,17 @@ class GroupProtection:
             while len(photos) > 1000:
                 photos.popitem(last=False)
         self.sources.move_to_end(key)
+        observations = getattr(self, "observations", None)
+        if observations is not None:
+            state = self.state()
+            if state:
+                self.sources[key]["tenant_id"] = state.get("groups", {}).get(str(cid), {}).get("tenant_id")
+            changed, evicted = observations.remember(state, self.sources[key])
+            if changed:
+                self.observation_changed()
+            if evicted and time.monotonic() - getattr(self, "_observation_capacity_log_at", 0) >= 60:
+                self._observation_capacity_log_at = time.monotonic()
+                self.trace("observation_capacity", cid, result="oldest_proofs_evicted", count=evicted)
         profile = adaptive.features(sample.get("text", ""))
         indexed_sample = copy.deepcopy(sample)
         # Keep only text and Telegram-safe fingerprints; never download media.
@@ -2677,6 +2702,28 @@ class GroupProtection:
         self._schedule_security_expiry()
         while len(self.sources) > SECURITY_INDEX_LIMIT:
             self.sources.popitem(last=False)
+
+    def observation_changed(self, *, urgent=False):
+        # Reuse the existing save/checkpoint scheduler, not a Telegram upload
+        # per message. Edits invalidate a routing proof in the next local save.
+        handle = getattr(self, "_observation_save_handle", None)
+        if urgent:
+            if handle:
+                handle.cancel()
+            self._observation_save_handle = None
+            self.h["save_state"](sync=False)
+        elif handle is None:
+            def flush():
+                self._observation_save_handle = None
+                self.h["save_state"](sync=False)
+            try:
+                self._observation_save_handle = asyncio.get_running_loop().call_later(15, flush)
+            except RuntimeError:
+                flush()
+
+    def observed_matches(self, state, uid, proof):
+        index = getattr(self, "observations", None)
+        return index.matching(state, uid, proof, self.generation) if index is not None else {}
 
     def observe_coded_campaign(self, sample, cid, uid, sender_id=None):
         if not adaptive.coded_ad_pattern(sample.get("text", "")):
@@ -2997,6 +3044,9 @@ class GroupProtection:
             indexed = self.security_index.get(f"{cid}:{mid}")
             if not source or not indexed or source.get("proof") != indexed["source"].get("proof"):
                 continue
+            if (uid == current_uid and source.get("proof") == incident.get("proof")
+                    and self.cross_group_parent_valid(state, incident, cid, uid, source["proof"])):
+                continue  # exact same-account copies belong to the common journaled sweep
             self.behavior_action_claims[event_key] = time.monotonic()
             while len(self.behavior_action_claims) > 4096:
                 self.behavior_action_claims.popitem(last=False)
@@ -3114,31 +3164,38 @@ class GroupProtection:
         self._expire_security_index()
         self._schedule_security_expiry()
 
+    def duplicate_group_eligible(self, state, cid):
+        return bool(state and state.get("enabled") and not state.get("emergency_stop")
+                    and not self.h["_release_locked"]()
+                    and str(cid) not in set(state.get("central_excluded", ()))
+                    and cid in self.armed and self.mode(cid) == "ENFORCE")
+
     def cross_group_eligible(self, state, cid):
         group = (state or {}).get("groups", {}).get(str(cid), {})
-        return bool(
-            state and state.get("enabled") and not state.get("emergency_stop")
-            and state.get("cross_group_cleanup_enabled") is True
-            and not self.h["_release_locked"]()
-            and str(cid) not in set(state.get("central_excluded", ()))
-            and str(cid) not in set(state.get("cross_group_excluded", ()))
-            and group.get("cross_group_cleanup", True) is True
-            and cid in self.armed and self.mode(cid) == "ENFORCE"
-        )
+        return bool(self.duplicate_group_eligible(state, cid)
+                    and state.get("cross_group_cleanup_enabled") is True
+                    and str(cid) not in set(state.get("cross_group_excluded", ()))
+                    and group.get("cross_group_cleanup", True) is True)
 
     def cross_group_parent_valid(self, state, parent, cid, uid, proof):
         if not parent or parent.get("cross_group_child") or parent.get("cancelled"):
             return False
         if parent.get("corrected_decision") or parent.get("context_resolved_by"):
             return False
-        if parent.get("behavioral_policy") or parent.get("context_evidence"):
-            return False  # A behavior or multi-message ruling is not an exact-content ruling.
-        if self.records.is_excluded(parent["id"]) or self._r2_exempt(uid):
-            return False
+        if parent.get("context_evidence"):
+            return False  # A multi-message ruling is not a single exact-content ruling.
+        behavior = parent.get("behavioral_policy")
+        if behavior and not parent.get("manual_authorized"):
+            if parent.get("results", {}).get("restrict") is not True:
+                return False
+            if cid != parent["chat_id"] and not behavior.get("cross_group"):
+                return False
         origin = parent.get("source") or {}
         if (not uid or parent.get("user_id") != uid or origin.get("user_id") != uid
                 or origin.get("sender_kind") != "user" or origin.get("proof") != proof
                 or parent.get("proof") != proof):
+            return False
+        if self.records.is_excluded(parent["id"]) or self._r2_exempt(uid):
             return False
         closure = parent.get("administrative_closure") or {}
         if closure and closure.get("verdict") != "violation":
@@ -3152,22 +3209,64 @@ class GroupProtection:
         if not (confirmed or historical):
             return False
         src = parent["chat_id"]
-        if not self.cross_group_eligible(state, src) or not self.cross_group_eligible(state, cid):
+        if src == cid:
+            if not self.duplicate_group_eligible(state, cid):
+                return False
+        elif not self.cross_group_eligible(state, src) or not self.cross_group_eligible(state, cid):
             return False
         groups = state["groups"]
+        if "tenant_id" in origin and origin["tenant_id"] != groups.get(str(src), {}).get("tenant_id"):
+            return False
         # Current centrally managed groups share one protection domain. If a
         # tenant is assigned, require an identical explicit tenant at both ends.
         return groups.get(str(src), {}).get("tenant_id") == groups.get(str(cid), {}).get("tenant_id")
 
+    def queue_duplicate_sweep(self, bot, incident):
+        active = getattr(self, "duplicate_jobs", None)
+        if active is None:
+            self.duplicate_jobs = active = set()
+        iid = incident["id"]
+        if iid in active or len(active) >= 2:
+            return
+        active.add(iid)
+        async def run():
+            try:
+                await self.cross_group_cleanup(bot, incident)
+            finally:
+                active.discard(iid)
+        self.h["_background_task"](run(), service=True)
+
+    def resume_duplicate_jobs(self, bot):
+        state = self.state() or {}
+        for row in tuple(state.get("incidents", {}).values()):
+            if row.get("cross_group_phase") != "pending":
+                continue
+            if time.time() - row.get("cross_group_pending_at", row.get("decided_at", row.get("at", time.time()))) >= SECURITY_INDEX_TTL:
+                row["cross_group_phase"] = "stopped"
+                self.observation_changed(urgent=True)
+                continue
+            if not self.duplicate_group_eligible(state, row["chat_id"]):
+                continue
+            self.queue_duplicate_sweep(bot, row)
+            if len(getattr(self, "duplicate_jobs", ())) >= 2:
+                break
+
     async def cross_group_cleanup(self, bot, incident):
         try:
             return await self._cross_group_cleanup(bot, incident)
-        finally:
-            parent = (self.state() or {}).get("incidents", {}).get(incident.get("id"))
+        except asyncio.CancelledError:
+            # The already committed pending marker survives a controlled stop.
+            raise
+        except Exception as exc:
+            parent = (self.state() or {}).get("incidents", {}).get(incident["id"])
             if parent and parent.get("cross_group_phase") == "pending":
-                parent["cross_group_phase"] = "stopped"
+                parent["cross_group_errors"] = parent.get("cross_group_errors", 0) + 1
+                if parent["cross_group_errors"] >= 3:
+                    parent["cross_group_phase"] = "stopped"
+                    await self.refresh_cross_receipts(bot, parent)
                 await self.persist(bot, wait_remote=False)
-                await self.refresh_cross_receipts(bot, parent)
+            self.trace("cross_group_cleanup", incident["chat_id"], result="retry_pending", error=api_failure(exc))
+            return {"scanned": 0, "cleaned": 0, "skipped": 0}
 
     async def _cross_group_cleanup(self, bot, incident):
         """Replay a confirmed exact duplicate by the same account, not every similar message."""
@@ -3178,6 +3277,10 @@ class GroupProtection:
             return empty
         uid, proof = parent.get("user_id"), parent.get("proof")
         if not proof or not self.cross_group_parent_valid(state, parent, parent["chat_id"], uid, proof):
+            if parent.get("cross_group_phase") == "pending" and self.duplicate_group_eligible(state, parent["chat_id"]):
+                parent["cross_group_phase"] = "stopped"
+                await self.persist(bot, wait_remote=False)
+                await self.refresh_cross_receipts(bot, parent)
             return empty
         lock_key = (uid, proof)
         lock = self.cross_sweep_locks.setdefault(lock_key, asyncio.Lock())
@@ -3194,15 +3297,17 @@ class GroupProtection:
             # The source proof is stable through media enrichment and includes
             # text, attachment IDs and links. Scan the bounded observation
             # index, not Telegram history; no arbitrary 256-candidate cutoff.
-            keys = [
-                key for key, row in self.security_index.items()
+            candidates = self.observed_matches(state, uid, proof)
+            candidates.update({
+                key: row["source"] for key, row in self.security_index.items()
                 if row.get("source", {}).get("user_id") == uid
                 and row.get("source", {}).get("proof") == proof
-                and row.get("source", {}).get("chat_id") != parent["chat_id"]
-            ]
+            })
+            candidates.pop(f"{parent['chat_id']}:{parent['message_id']}", None)
+            keys = tuple(candidates)
             counts = dict(empty)
-            group_results = {}
             attempted = False
+            deferred_group = False
             for key in keys:
                 counts["scanned"] += 1
                 fresh = self.state() or {}
@@ -3211,10 +3316,25 @@ class GroupProtection:
                 source = record.get("source") or {}
                 current = self.sources.get(key) or {}
                 sample = record.get("sample") or {}
+                if not source:
+                    index = getattr(self, "observations", None)
+                    source = (index.source(fresh, key, self.generation) if index is not None else None) or {}
+                    if source and (not current or current.get("proof") == proof):
+                        current = copy.deepcopy(source)
+                        sample = (self.incident_sample(parent) or {}) if parent else {}
                 cid, mid = source.get("chat_id"), source.get("message_id")
+                if (parent and cid and cid not in self.armed
+                        and fresh.get("groups", {}).get(str(cid), {}).get("mode") == "ENFORCE"
+                        and (cid == parent["chat_id"] or (self.cross_group_eligible(fresh, parent["chat_id"])
+                            and fresh.get("groups", {}).get(str(cid), {}).get("cross_group_cleanup", True) is True
+                            and fresh["groups"][str(cid)].get("tenant_id") == fresh["groups"][str(parent["chat_id"])].get("tenant_id")))
+                        and str(cid) not in fresh.get("central_excluded", ())
+                        and (cid == parent["chat_id"] or str(cid) not in fresh.get("cross_group_excluded", ()))):
+                    deferred_group = True
                 if (not parent or not cid or not mid
                         or not self.cross_group_parent_valid(fresh, parent, cid, uid, proof)
                         or source.get("sender_kind") != "user" or source.get("user_id") != uid
+                        or ("tenant_id" in source and source["tenant_id"] != fresh.get("groups", {}).get(str(cid), {}).get("tenant_id"))
                         or source.get("proof") != proof or sample.get("source_fingerprint") != proof
                         or source.get("generation") != self.generation
                         or current.get("generation") != self.generation
@@ -3226,39 +3346,61 @@ class GroupProtection:
                     continue
                 base = self.incident_id(cid, mid)
                 existing = fresh.get("incidents", {}).get(fresh.get("message_incidents", {}).get(base, base), {})
-                if (existing.get("decision") or existing.get("corrected_decision")
+                same_child = (existing.get("cross_group_parent") == parent["id"] and existing.get("proof") == proof)
+                resume_child = (same_child and existing.get("decision") == "violation"
+                                and existing.get("decision_saved") is True
+                                and not existing.get("cancelled") and not existing.get("corrected_decision")
+                                and not existing.get("administrative_closure") and not existing.get("context_resolved_by")
+                                and not existing.get("duplicate_resume_attempted")
+                                and not self.records.is_excluded(existing["id"])
+                                and not self.review_complete(existing))
+                if not resume_child and (existing.get("decision") or existing.get("corrected_decision")
                         or existing.get("context_resolved_by") or existing.get("administrative_closure")):
+                    if same_child:
+                        self.record_duplicate_outcome(parent, existing)
                     counts["skipped"] += 1
                     continue
                 claim = (cid, mid, proof)
-                if claim in self.cross_action_claims:
+                if claim in self.cross_action_claims and not resume_child:
                     counts["skipped"] += 1
                     continue
                 # Use the current policy and knowledge for this destination.
                 # A human reference without a linked model is also enforceable.
+                behavior = parent.get("behavioral_policy") if not parent.get("manual_authorized") else None
                 verdict = classify(sample, fresh.get("models", {}), cid, False, self.knowledge())
-                if verdict.level != "confirmed" or not (verdict.model or verdict.human_entry_id):
+                corrected = bool(behavior and (adaptive.positive_match(sample, adaptive.features(sample.get("analysis_text") or sample.get("text", "")), self.knowledge().get("entries", {}))
+                    or auto_knowledge_match(sample, adaptive.features(sample.get("analysis_text") or sample.get("text", "")), self.knowledge(), correction_only=True)))
+                if behavior and not corrected and verdict.reason not in ("protective discussion context", "archived pattern requires verified recall", "archived correction requires review"):
+                    verdict = Verdict("confirmed", behavior["reason"])
+                elif verdict.level != "confirmed" or not (verdict.model or verdict.human_entry_id):
                     counts["skipped"] += 1
                     continue
+                self.sources[key] = copy.deepcopy(current)
+                self.sources.move_to_end(key)
+                while len(self.sources) > SECURITY_INDEX_LIMIT:
+                    self.sources.popitem(last=False)
                 self.cross_action_claims[claim] = time.monotonic()
                 self.cross_action_claims.move_to_end(claim)
-                child = self.incident(cid, uid, mid, copy.deepcopy(sample),
+                child = existing if resume_child else self.incident(cid, uid, mid, copy.deepcopy(sample),
                                       kind="cross_group", source=copy.deepcopy(source))
+                if resume_child:
+                    child["duplicate_resume_attempted"] = True
                 child["cross_group_child"] = True
                 child["cross_group_parent"] = parent["id"]
+                if behavior:
+                    child["behavioral_policy"] = {"reason": behavior["reason"], "cross_group": behavior.get("cross_group", False)}
                 if verdict.human_entry_id:
                     child["human_knowledge_id"] = verdict.human_entry_id
                 try:
                     attempted = True
-                    await self.decide(bot, child, "violation", 0, verdict=verdict)
+                    if resume_child:
+                        await self.decide(bot, child, "violation", 0, verdict=verdict, retry_partial=True)
+                    else:
+                        await self.decide(bot, child, "violation", 0, verdict=verdict)
                 except Exception as exc:
                     self.cross_action_claims.pop(claim, None)
                     self.trace("cross_group_cleanup", cid, mid, result="failed", error=api_failure(exc))
-                row = group_results.setdefault(str(cid), {"attempted": 0, "delete": 0, "restrict": 0})
-                row["attempted"] += 1
-                if child.get("outcome_saved") is not False:
-                    row["delete"] += int(child.get("results", {}).get("delete") is True)
-                    row["restrict"] += int(child.get("results", {}).get("restrict") is True)
+                self.record_duplicate_outcome(parent, child)
                 if child.get("results", {}).get("delete") is True:
                     counts["cleaned"] += 1
                 else:
@@ -3269,19 +3411,33 @@ class GroupProtection:
                 await asyncio.sleep(0)
             canonical = (self.state() or {}).get("incidents", {}).get(incident["id"])
             if canonical is not None:
-                # Retain outcomes from a prior sweep if a subsequent retry has no new copies.
-                prior = canonical.setdefault("cross_group_results", {})
-                for cid, row in group_results.items():
-                    current = prior.setdefault(cid, {"attempted": 0, "delete": 0, "restrict": 0})
-                    for key, value in row.items():
-                        current[key] += value
-                canonical["cross_group_phase"] = "complete"
+                valid = self.cross_group_parent_valid(self.state(), canonical, canonical["chat_id"], uid, proof)
+                canonical["cross_group_phase"] = ("pending" if self.h["_release_locked"]() or (deferred_group and valid)
+                                                   else "complete" if valid else "stopped")
                 await self.persist(bot, wait_remote=False)
-                await self.refresh_cross_receipts(bot, canonical)
+                if canonical["cross_group_phase"] != "pending":
+                    await self.refresh_cross_receipts(bot, canonical)
             if attempted:
                 self.h["_request_remote_checkpoint"]()
             self.trace("cross_group_cleanup", incident["chat_id"], incident["message_id"], **counts)
             return counts
+
+    @staticmethod
+    def record_duplicate_outcome(parent, child):
+        # Compact per-copy keys make resumed sweeps idempotent.
+        seen = parent.setdefault("cross_group_outcomes", {})
+        iid, cid = child["id"], str(child["chat_id"])
+        result = child.get("results") or {}
+        saved = child.get("outcome_saved") is not False
+        new = [int(saved and result.get("delete") is True), int(saved and result.get("restrict") is True)]
+        old = seen.get(iid)
+        row = parent.setdefault("cross_group_results", {}).setdefault(cid, {"attempted": 0, "delete": 0, "restrict": 0})
+        if old is None:
+            row["attempted"] += 1
+            old = [0, 0]
+        row["delete"] += new[0] - old[0]
+        row["restrict"] += new[1] - old[1]
+        seen[iid] = new
 
     def resolve_forward(self, message, sample):
         if not sample.get("text") and not sample.get("attachments"):
@@ -3293,9 +3449,14 @@ class GroupProtection:
             return None
         candidates = dict(self.sources)
         state = self.state()
+        if kind == "user":
+            user = getattr(origin, "sender_user", None)
+            if user:
+                for key, source in self.observed_matches(state, user.id, sample["source_fingerprint"]).items():
+                    candidates.setdefault(key, source)
         for request in state.get("incidents", {}).values() if state else []:
             source = request.get("source")
-            if source:
+            if source and source.get("chat_id") and source.get("message_id"):
                 saved = dict(source)
                 saved["closed_incident"] = bool(request.get("decision"))
                 candidates.setdefault(
@@ -3336,7 +3497,44 @@ class GroupProtection:
                     continue
             matches.append(source)
         # Never select a newest/nearest/first candidate or use display names.
-        return matches[0] if len(matches) == 1 else None
+        if len(matches) != 1:
+            return None
+        source = matches[0]
+        if source.get("restored_observation"):
+            self.sources[f"{source['chat_id']}:{source['message_id']}"] = source
+        return source
+
+    def resolve_duplicate_forward(self, message, sample, authorized_groups):
+        """A verified user origin can target observed identical copies, not an invented original."""
+        origin = getattr(message, "forward_origin", None)
+        user = getattr(origin, "sender_user", None)
+        if getattr(origin, "type", None) != "user" or not user:
+            return None
+        state = self.state() or {}
+        matches = self.observed_matches(state, user.id, sample["source_fingerprint"])
+        for key, source in self.sources.items():
+            if (source.get("user_id") == user.id and source.get("proof") == sample["source_fingerprint"]
+                    and source.get("generation") == self.generation and source.get("sender_kind") == "user"):
+                matches[key] = source
+        eligible = [source for key, source in matches.items()
+                    if source["chat_id"] in authorized_groups
+                    and self.duplicate_group_eligible(state, source["chat_id"])
+                    and time.time() - source.get("date", 0) < SECURITY_INDEX_TTL
+                    and (key not in self.sources or self.sources[key].get("proof") == source["proof"])]
+        domains = {state["groups"][str(source["chat_id"])].get("tenant_id") for source in eligible}
+        if not eligible or len(domains) != 1:
+            return None
+        # This is an explicitly labelled observed copy, not a claim about the forward's origin.
+        eligible.sort(key=lambda source: (source["chat_id"], source["message_id"]))
+        for source in eligible:
+            base = self.incident_id(source["chat_id"], source["message_id"])
+            row = state.get("incidents", {}).get(state.get("message_incidents", {}).get(base, base), {})
+            if row.get("decision") or row.get("corrected_decision") or row.get("administrative_closure"):
+                continue
+            source = dict(source, matched_copy=True, sender_name=getattr(user, "full_name", None) or source.get("sender_name"))
+            self.sources[f"{source['chat_id']}:{source['message_id']}"] = source
+            return source
+        return None
 
     def incident(self, cid, uid, mid, sample, *, kind, source=None):
         state = self.initialized()
@@ -3565,7 +3763,11 @@ class GroupProtection:
             if incident.get("command_message_id") or incident.get("command_message_ids"):
                 required_results.append("command")
             retryable = (
-                bool(actor) and retry_partial and prior_decision == decision
+                (bool(actor) or (incident.get("cross_group_child") and incident.get("duplicate_resume_attempted")
+                    and decision == "violation" and self.cross_group_parent_valid(
+                        self.state(), (self.state() or {}).get("incidents", {}).get(incident.get("cross_group_parent")),
+                        cid, incident.get("user_id"), incident.get("proof"))))
+                and retry_partial and prior_decision == decision
                 and not incident.get("cancelled")
                 and incident.get("corrected_decision") != "safe"
                 and incident.get("status") not in ("safe_no_action", "protected_account_no_action")
@@ -3808,12 +4010,20 @@ class GroupProtection:
             incident["outcome_saved"] = True
             if departed_case_closed(incident):
                 incident["review_escalation_required"] = False
+            sweep = (decision == "violation" and not incident.get("cross_group_child")
+                     and self.cross_group_parent_valid(self.state(), incident, cid, incident.get("user_id"), incident.get("proof"))
+                     and (incident.get("manual_authorized") is True or (verdict and verdict.level == "confirmed")))
+            if sweep:
+                incident["cross_group_phase"] = "pending"
+                incident["cross_group_pending_at"] = time.time()
             try:
                 committed = await self.persist(bot, wait_remote=False)
             except Exception as exc:
                 self.trace("decision_checkpoint", cid, incident["message_id"], result="failed", error=api_failure(exc))
                 committed = False
             if not committed:
+                if sweep:
+                    incident["cross_group_phase"] = "stopped"
                 incident["outcome_saved"] = False
                 incident["review_escalation_required"] = True
                 for previous in resolved_context:
@@ -3847,12 +4057,8 @@ class GroupProtection:
                 decision=decision,
                 status=incident["status"],
             )
-            if (committed and decision == "violation" and not incident.get("cross_group_child")
-                    and self.cross_group_eligible(self.state(), cid)
-                    and (incident.get("manual_authorized") is True
-                         or (verdict and verdict.level == "confirmed"))):
-                incident["cross_group_phase"] = "pending"
-                self.h["_background_task"](self.cross_group_cleanup(bot, copy.deepcopy(incident)), service=True)
+            if committed and sweep:
+                self.queue_duplicate_sweep(bot, incident)
             self.queue_review_refresh(bot, incident)
             if committed and (incident.get("forward_reporter_id") or incident.get("forward_reporter_ids")):
                 await self.notify_forward_reporters(bot, incident)
@@ -4458,6 +4664,11 @@ class GroupProtection:
                         )
                     except Exception:
                         pass
+                if self.cross_group_parent_valid(self.state(), incident, chat.id, incident.get("user_id"), incident.get("proof")):
+                    incident["cross_group_phase"] = "pending"
+                    incident["cross_group_pending_at"] = time.time()
+                    if await self.persist(context.bot, wait_remote=False):
+                        self.queue_duplicate_sweep(context.bot, incident)
                 await send_receipt(incident, fresh=False)
                 return
             if incident.get("decision") != "violation":
@@ -5232,6 +5443,9 @@ class GroupProtection:
                 if old:
                     self._unindex_security_record(key, old)
                 self.sources.pop(key, None)  # an edit may now be excluded from intake
+                index = getattr(self, "observations", None)
+                if index is not None and index.bind(self.state()) and index.remove(key):
+                    self.observation_changed(urgent=True)
             if (
                 not message
                 or (not user and not getattr(message, "sender_chat", None))
@@ -7150,8 +7364,11 @@ class GroupProtection:
         learned_saved = await self.persist(bot, wait_remote=False)
         if learned_saved and verdict == "violation":
             for item, _ in changes:
-                if self.cross_group_eligible(self.state(), item["chat_id"]):
-                    self.h["_background_task"](self.cross_group_cleanup(bot, copy.deepcopy(item)), service=True)
+                if self.cross_group_parent_valid(self.state(), item, item["chat_id"], item.get("user_id"), item.get("proof")):
+                    item["cross_group_phase"] = "pending"
+                    item["cross_group_pending_at"] = time.time()
+                    if await self.persist(bot, wait_remote=False):
+                        self.queue_duplicate_sweep(bot, item)
         self.h["logger"].info("security_disposition_committed actor=%s count=%s remote_confirmed=true", uid, len(changes))
         return len(changes), "remote_committed"
 
@@ -9840,6 +10057,12 @@ class GroupProtection:
             await receipt("⚠️ تحويل بلا دليل", "لا يظهر نص أو مرفق يمكن تسجيله.")
             return True
         source = self.resolve_forward(message, sample)
+        if source is None:
+            authorized = set(self.console.groups()) if owner else (
+                await self.console.allowed(context.bot, uid, "decide") &
+                await self.console.allowed(context.bot, uid, "execute"))
+            if authorized:
+                source = self.resolve_duplicate_forward(message, sample, authorized)
         cid = int(source["chat_id"]) if source else None
         # Do not infer authorization from arbitrary cached membership for a
         # forward pointing at another group. Verify it against that group.
@@ -9962,6 +10185,8 @@ class GroupProtection:
         if incident.get("proof") != source.get("proof"):
             await receipt("⚠️ مصدر غير مطابق", "اختلفت بصمة الدليل عن الأصل المحفوظ؛ لم يُنفذ إجراء.")
             return True
+        if source.get("generation") == self.generation and source.get("user_id") == incident.get("user_id"):
+            incident["source"] = copy.deepcopy(source)
         closure = incident.get("administrative_closure") or {}
         closed = closure.get("phase") == "committed" and closure.get("remote_confirmed") is True
         retry_forward = (decision_scope and not closed and incident.get("decision") == "violation"
@@ -9971,6 +10196,11 @@ class GroupProtection:
         if (incident.get("decision") or closed) and not retry_forward:
             decision = closure.get("verdict") if closed else incident.get("corrected_decision") or incident.get("decision")
             if decision_scope:
+                if decision == "violation" and self.cross_group_parent_valid(self.state(), incident, cid, incident.get("user_id"), incident.get("proof")):
+                    incident["cross_group_phase"] = "pending"
+                    incident["cross_group_pending_at"] = time.time()
+                    if await self.persist(context.bot, wait_remote=False):
+                        self.queue_duplicate_sweep(context.bot, incident)
                 await self.execution_receipt(context.bot, uid, incident, fresh=False)
             else:
                 await message.reply_text(self.reporter_result(sample, decision, incident, cid, str(user.full_name)))

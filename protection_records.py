@@ -309,6 +309,11 @@ class ProtectionRecords:
                 return False
             # Never move a record while its action/notification is in flight.
             busy = {iid for iid, lock in self.p.decision_locks.items() if lock.locked()} | set(exclude)
+            # A pending exact-copy sweep is a durable job. Keep its parent and
+            # already-journaled children available until the job is completed.
+            pending_sweeps = {iid for iid, item in incidents.items() if item.get("cross_group_phase") == "pending"}
+            busy.update(pending_sweeps)
+            busy.update(iid for iid, item in incidents.items() if item.get("cross_group_parent") in pending_sweeps)
             candidates = sorted((item for iid, item in incidents.items() if iid not in busy
                                  and item.get("status") != "processing" and not item.get("pending_operation")),
                                 key=lambda item: (item.get("at", 0), item["id"]))[:PAGE_RECORDS]

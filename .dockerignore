@@ -5,6 +5,7 @@
 !group_protection.py
 !protection_console.py
 !protection_records.py
+!protection_observations.py
 !adaptive_protection.py
 !media_analysis.py
 !semantic_analysis.py
