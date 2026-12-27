@@ -980,6 +980,19 @@ def features(text):
         and sum(symbol in text for symbol in ("👅", "💋", "🥵", "🍆", "🍑", "💦")) >= 2
     ):
         signals.update(("sexual", "sexual_solicitation", "contact"))
+    # Compositional solicitation: person selection + intimate supplies + private
+    # contact. Ordinary product questions, health and automotive contexts are not evidence.
+    if (
+        re.search(r"(?:https?://)?t\.me/(?:\+|joinchat/)[A-Za-z0-9_-]+", text, re.I)
+        and has_any(("ابيها", "ابغاها", "ابغى", "ابغ معها", "اريدها", "مطلوب"))
+        and has_any(("مزيونه", "جميله", "بنت", "انثى", "صبيه"))
+        and (re.search(r"وزن\s*\d+", cleaned) or has_any(("بيضا", "نحيفه", "سمينه", "ممتلئه")))
+        and has_any(("مزلقات", "مزلق", "جل حميم"))
+        and any(symbol in text for symbol in ("🥵", "🫣", "👅", "💋"))
+        and not has_any(("سياره", "مكينه", "محرك", "قير", "عياده", "طبيب", "صيدليه", "علاج", "استفسار", "بلاغ", "مثال", "تجربه"))
+        and not re.search(r"[?؟]", text)
+    ):
+        signals.update(("sexual", "sexual_solicitation", "request", "body", "contact"))
     protective = any(
         dense(term) in compacted
         for term in (

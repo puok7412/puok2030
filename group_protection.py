@@ -1037,7 +1037,7 @@ def classify(sample, models, chat_id, repeated=False, knowledge=None, knowledge_
         return Verdict("confirmed", "corroborated colloquial sexual solicitation",
                        adaptive.context_model_key("sexual"))
     contextual_category = adaptive.confirmed_context(profile)
-    if contextual_category and knowledge.get("reference_enabled", {}).get(contextual_category, True):
+    if contextual_category and not positive and knowledge.get("reference_enabled", {}).get(contextual_category, True):
         return Verdict(
             "confirmed",
             f"corroborated built-in {contextual_category} solicitation",
@@ -2223,7 +2223,7 @@ class GroupProtection:
         label = html.escape(str(name))
         return f'<a href="tg://user?id={uid}">{label}</a>' if uid > 0 else label
 
-    def execution_notice_html(self, incident, *, fresh=True):
+    def execution_notice_html(self, incident, *, fresh=True, cross_scope=None):
         """Unified executive notification: one evidence block, one decision owner and one final time."""
         if incident.get("context_resolved_by"):
             parent = (self.state() or {}).get("incidents", {}).get(incident.get("context_resolved_by"))
@@ -2297,6 +2297,28 @@ class GroupProtection:
         elif decision == "safe":
             lines += ["", "✅ لم يُنفذ حذف أو تقييد بموجب قرار المحتوى السليم"]
 
+        if cross_scope is not None and decision == "violation":
+            phase = incident.get("cross_group_phase")
+            if phase == "pending":
+                lines += ["", "🔄 جارٍ تنظيف النسخ المطابقة المرصودة."]
+            elif phase in ("complete", "stopped"):
+                if phase == "stopped":
+                    lines += ["", "⚠️ لم يكتمل مسح النسخ؛ راجع سجل إجراءات الحماية."]
+                visible = [(int(cid), row) for cid, row in (incident.get("cross_group_results") or {}).items()
+                           if int(cid) in cross_scope]
+                deleted = sum(row["delete"] for _, row in visible)
+                restricted = sum(row["restrict"] for _, row in visible)
+                attempted = sum(row["attempted"] for _, row in visible)
+                lines += ["", "<b>التنظيف في المجموعات الأخرى ضمن صلاحياتك:</b>",
+                          f"نسخ عولجت: {attempted} | حذف مؤكد: {deleted} | تقييد مؤكد: {restricted}"]
+                shown = 0
+                for cid, row in visible:
+                    line = f"{html.escape(self.group_title(cid)[:60])}: حذف {row['delete']}/{row['attempted']} • تقييد {row['restrict']}/{row['attempted']}"
+                    if shown + len(line) > 700:
+                        lines.append("بقية التفاصيل في سجل إجراءات الحماية.")
+                        break
+                    lines.append(line)
+                    shown += len(line)
         actor_id, actor_name = (closure.get("actor_id"), closure.get("actor_name")) if closed or pending_closure else self.incident_actor(incident)
         actor_label = "👤 صاحب طلب الاعتماد: " if pending_closure else "👤 صاحب القرار: "
         lines += ["", actor_label + self.account_link(actor_id, actor_name, role=True)]
@@ -2317,6 +2339,40 @@ class GroupProtection:
             label = "تم التنفيذ" if executed else ("تم تسجيل طلب الاعتماد" if pending_closure else "تم اعتماد القرار")
             lines += ["", f"🕒 <b>{label}:</b> {final_time} | توقيت السعودية"]
         return "\n".join(lines)
+
+    async def execution_receipt(self, bot, uid, incident, *, fresh=True):
+        """One internal receipt, edited once when its asynchronous sweep finishes."""
+        scope = await self.console.allowed(bot, uid, "details")
+        if incident["chat_id"] not in scope:
+            return
+        phase = incident.get("cross_group_phase")
+        sent = await bot.send_message(
+            chat_id=uid, text=self.execution_notice_html(incident, fresh=fresh, cross_scope=scope),
+            parse_mode="HTML", disable_web_page_preview=True, protect_content=True)
+        if phase == "pending":
+            # Runtime delivery reference, not another durable protection record.
+            receipts = self.__dict__.setdefault("_cross_receipts", {})
+            receipts[(incident["id"], uid)] = sent.message_id
+            if incident.get("cross_group_phase") in ("complete", "stopped"):
+                await self.refresh_cross_receipts(bot, incident)
+
+    async def refresh_cross_receipts(self, bot, incident):
+        receipts = self.__dict__.get("_cross_receipts", {})
+        for key in list(receipts):
+            iid, uid = key
+            if iid != incident["id"]:
+                continue
+            mid = receipts.pop(key, None)
+            try:
+                scope = await self.console.allowed(bot, uid, "details")
+                if incident["chat_id"] not in scope:
+                    continue
+                await bot.edit_message_text(
+                    chat_id=uid, message_id=mid,
+                    text=self.execution_notice_html(incident, fresh=False, cross_scope=scope),
+                    parse_mode="HTML", disable_web_page_preview=True)
+            except Exception as exc:
+                self.trace("cross_group_receipt", incident["chat_id"], result="failed", error=api_failure(exc))
 
     @staticmethod
     def pending_historical_decision(item):
@@ -3104,6 +3160,16 @@ class GroupProtection:
         return groups.get(str(src), {}).get("tenant_id") == groups.get(str(cid), {}).get("tenant_id")
 
     async def cross_group_cleanup(self, bot, incident):
+        try:
+            return await self._cross_group_cleanup(bot, incident)
+        finally:
+            parent = (self.state() or {}).get("incidents", {}).get(incident.get("id"))
+            if parent and parent.get("cross_group_phase") == "pending":
+                parent["cross_group_phase"] = "stopped"
+                await self.persist(bot, wait_remote=False)
+                await self.refresh_cross_receipts(bot, parent)
+
+    async def _cross_group_cleanup(self, bot, incident):
         """Replay a confirmed exact duplicate by the same account, not every similar message."""
         empty = {"scanned": 0, "cleaned": 0, "skipped": 0}
         state = self.state() or {}
@@ -3135,6 +3201,7 @@ class GroupProtection:
                 and row.get("source", {}).get("chat_id") != parent["chat_id"]
             ]
             counts = dict(empty)
+            group_results = {}
             attempted = False
             for key in keys:
                 counts["scanned"] += 1
@@ -3187,6 +3254,11 @@ class GroupProtection:
                 except Exception as exc:
                     self.cross_action_claims.pop(claim, None)
                     self.trace("cross_group_cleanup", cid, mid, result="failed", error=api_failure(exc))
+                row = group_results.setdefault(str(cid), {"attempted": 0, "delete": 0, "restrict": 0})
+                row["attempted"] += 1
+                if child.get("outcome_saved") is not False:
+                    row["delete"] += int(child.get("results", {}).get("delete") is True)
+                    row["restrict"] += int(child.get("results", {}).get("restrict") is True)
                 if child.get("results", {}).get("delete") is True:
                     counts["cleaned"] += 1
                 else:
@@ -3195,6 +3267,17 @@ class GroupProtection:
                     self.cross_action_claims.pop(claim, None)
                 self.queue_review_refresh(bot, child)
                 await asyncio.sleep(0)
+            canonical = (self.state() or {}).get("incidents", {}).get(incident["id"])
+            if canonical is not None:
+                # Retain outcomes from a prior sweep if a subsequent retry has no new copies.
+                prior = canonical.setdefault("cross_group_results", {})
+                for cid, row in group_results.items():
+                    current = prior.setdefault(cid, {"attempted": 0, "delete": 0, "restrict": 0})
+                    for key, value in row.items():
+                        current[key] += value
+                canonical["cross_group_phase"] = "complete"
+                await self.persist(bot, wait_remote=False)
+                await self.refresh_cross_receipts(bot, canonical)
             if attempted:
                 self.h["_request_remote_checkpoint"]()
             self.trace("cross_group_cleanup", incident["chat_id"], incident["message_id"], **counts)
@@ -3483,6 +3566,7 @@ class GroupProtection:
                 required_results.append("command")
             retryable = (
                 bool(actor) and retry_partial and prior_decision == decision
+                and not incident.get("cancelled")
                 and incident.get("corrected_decision") != "safe"
                 and incident.get("status") not in ("safe_no_action", "protected_account_no_action")
                 and (incident.get("outcome_saved") is False
@@ -3603,9 +3687,6 @@ class GroupProtection:
                         self.learn_context(incident, "safe", actor) if sample else False
                     )
                 incident["status"] = "safe_no_action"
-            elif incident.get("automatic_forward") is True and not actor and verdict and verdict.level == "confirmed":
-                # Machine verdict is not human training evidence.
-                await self.enforce_incident(bot, incident, verdict, incident["claim_generation"])
             elif incident.get("actor_id") and incident.get("manual_authorized") is True:
                 # A persisted explicit moderator decision is authority to act;
                 # it must not first create a punitive learning rule.
@@ -3613,13 +3694,9 @@ class GroupProtection:
                 can_execute = await self.authorized(bot, actor, cid, capability="execute")
                 try:
                     if can_execute:
-                        await self.enforce_incident(bot, incident, action_verdict, incident["claim_generation"])
+                        await self.execute_verified(bot, incident, action_verdict)
                     else:
                         incident["status"] = "approved_pending_execution"
-                    if can_execute and self.moderator_retry_allowed(incident):
-                        incident["moderator_retry_attempts"] = 1
-                        if await self.persist(bot, wait_remote=False):
-                            await self.enforce_incident(bot, incident, action_verdict, incident["claim_generation"])
                 except Exception as exc:
                     incident.update(status="action_uncertain", failure_reason=api_failure(exc))
                 verified = self.moderator_actions_verified(incident)
@@ -3669,7 +3746,7 @@ class GroupProtection:
                         learned = (
                             self.learn_context(incident, "violation", learning_actor)
                             if learning_actor
-                            else bool(incident["model"])
+                            else bool(incident["model"] or (verdict and verdict.human_entry_id))
                         )
                         results["knowledge"] = bool(learned)
                 # Enforcement authority is independent from learning capacity.
@@ -3691,15 +3768,11 @@ class GroupProtection:
                 elif self.mode(cid) == "MONITOR" and not actor:
                     incident["status"] = "monitor_no_action"
                 elif confirmed_authority:
-                    await self.enforce_incident(
-                        bot,
-                        incident,
-                        verdict or Verdict(
-                            "confirmed",
-                            "authorized moderator report",
+                    await self.execute_verified(
+                        bot, incident, verdict or Verdict(
+                            "confirmed", "authorized moderator report",
                             incident.get("model") or "human-authorized",
                         ),
-                        incident["claim_generation"],
                     )
                 elif not incident.get("model") and not behavioral:
                     incident["status"] = "model_capacity_no_action"
@@ -3778,6 +3851,7 @@ class GroupProtection:
                     and self.cross_group_eligible(self.state(), cid)
                     and (incident.get("manual_authorized") is True
                          or (verdict and verdict.level == "confirmed"))):
+                incident["cross_group_phase"] = "pending"
                 self.h["_background_task"](self.cross_group_cleanup(bot, copy.deepcopy(incident)), service=True)
             self.queue_review_refresh(bot, incident)
             if committed and (incident.get("forward_reporter_id") or incident.get("forward_reporter_ids")):
@@ -3790,12 +3864,21 @@ class GroupProtection:
         return (all(incident.get("results", {}).get(key) is True for key in required)
                 and all(value is True for value in incident.get("context_delete_results", {}).values()))
 
+    async def execute_verified(self, bot, incident, verdict):
+        await self.enforce_incident(bot, incident, verdict, incident["claim_generation"])
+        if self.moderator_retry_allowed(incident):
+            incident["moderator_retry_attempts"] = 1
+            if await self.persist(bot, wait_remote=False):
+                await self.enforce_incident(bot, incident, verdict, incident["claim_generation"])
+
     def moderator_retry_allowed(self, incident):
         if (not incident.get("review_retryable") or incident.get("moderator_retry_attempts", 0) >= 1
                 or self.next_api_at - time.monotonic() > 5
                 or not self.execution_enabled(incident, incident.get("claim_generation"))):
             return False
         if incident.get("failure_reason") in ("Forbidden", "BadRequest", "insufficient_bot_rights", "administrator_required"):
+            return False
+        if incident.get("uncertain_operations", {}).get("restrict") or incident.get("restriction_request_accepted"):
             return False
         failure = incident.get("restriction_failure", "")
         if failure == "target_not_restrictable_status:left":
@@ -3925,6 +4008,8 @@ class GroupProtection:
             failure = str(incident.get("restriction_failure") or "")
             if failure.startswith("bot_cannot_") or failure in ("Forbidden", "insufficient_bot_rights", "administrator_required"):
                 account = "⚠️ لم يُقيّد الحساب: صلاحيات البوت لا تسمح بذلك"
+            elif incident.get("restriction_request_accepted"):
+                account = "🟠 استلم Telegram طلب التقييد لكن لم يؤكد نتيجته؛ لم يُكرر الطلب"
             elif "lookup" in failure or "permissions" in failure or "status_unavailable" in failure:
                 account = "⚠️ لم يُنفذ التقييد: تعذر التحقق من عضوية الحساب أو صلاحياته"
             elif "timeout" in failure.lower() or (incident.get("uncertain_operations") or {}).get("restrict"):
@@ -4253,6 +4338,12 @@ class GroupProtection:
             except Exception as exc:
                 self.trace("x_receipt", chat.id, result="failed", reason=api_diagnostic(exc))
 
+        async def send_receipt(incident, *, fresh=True):
+            try:
+                await self.execution_receipt(context.bot, actor.id, incident, fresh=fresh)
+            except Exception as exc:
+                self.trace("x_receipt", chat.id, result="failed", reason=api_diagnostic(exc))
+
         async def report_failure(reason):
             self.trace("x_execution", chat.id, result="not_completed", reason=str(reason)[:240])
             await private_result("<b>🛡️ " + html.escape(OK_IDENTITY) + "</b>\n\n<b>🟠 لم يكتمل التنفيذ</b>\n" + html.escape(str(reason)))
@@ -4367,7 +4458,7 @@ class GroupProtection:
                         )
                     except Exception:
                         pass
-                await private_result(self.execution_notice_html(incident, fresh=False))
+                await send_receipt(incident, fresh=False)
                 return
             if incident.get("decision") != "violation":
                 await report_failure("سبق إغلاق البلاغ دون اعتماد مخالفة؛ لم يكرر البوت الإجراء.")
@@ -4424,7 +4515,7 @@ class GroupProtection:
         if not fresh and not incident.get("decision"):
             await report_failure("لم يثبت اعتماد القرار؛ راجع سجل decision_blocked أو حالة الحفظ.")
             return
-        await private_result(self.execution_notice_html(incident, fresh=bool(fresh)))
+        await send_receipt(incident, fresh=bool(fresh))
 
     def appeal_authorized(self, actor, parent, ticket):
         return bool(ticket and ticket.get("status") == "processing"
@@ -5179,7 +5270,7 @@ class GroupProtection:
                 role_ms = (time.perf_counter() - role_started) * 1000
                 self.measurements.add("intake_role_lookup", role_ms)
                 if role_ms >= 1000:
-                    self.trace("intake_delay", chat.id, message.message_id, stage="role_lookup", duration_ms=round(role_ms))
+                    self.trace("intake_delay", chat.id, message.message_id, phase="role_lookup", duration_ms=round(role_ms))
                 # Unknown role may be classified for review. _apply_classified
                 # verifies the member again before allowing enforcement.
                 if trusted is True:
@@ -5196,10 +5287,8 @@ class GroupProtection:
             if key in self.seen:
                 self.trace("intake", chat.id, message.message_id, result="skipped", reason="duplicate_update")
                 return
-            self.seen[key] = time.monotonic()
-            while len(self.seen) > 2048:
-                self.seen.popitem(last=False)
             sample = content(message)
+            self.remember_source(message, chat.id, user, sender, sample)
             behavior = self.observe_behavior(
                 sample, chat.id, user.id, message.message_id
             )
@@ -5210,7 +5299,9 @@ class GroupProtection:
                 sample, chat.id, user.id if user else 0,
                 getattr(sender, "id", None),
             )
-            self.remember_source(message, chat.id, user, sender, sample)
+            self.seen[key] = time.monotonic()
+            while len(self.seen) > 2048:
+                self.seen.popitem(last=False)
             # Standalone symbols are not content evidence; keep flood detection above.
             body = sample.get("text", "").strip()
             if (not behavior and body and not sample.get("attachments") and not sample.get("links")
@@ -5443,6 +5534,8 @@ class GroupProtection:
                     self.measurements.add(
                         "telegram_action_api", (time.perf_counter() - started) * 1000
                     )
+                if result is not True and _review_diagnostic is not None:
+                    _review_diagnostic["reason"] = "telegram_returned_false"
                 return result is True
             except RetryAfter as exc:
                 seconds = (
@@ -5498,7 +5591,7 @@ class GroupProtection:
                 rules = expanded
                 knowledge_index = adaptive.build_fingerprint_index(rules, knowledge.get("entries", {}))
         except Exception as exc:
-            self.trace("analysis_error", cid, mid, stage="archive_view", error=type(exc).__name__)
+            self.trace("analysis_error", cid, mid, phase="archive_view", error=type(exc).__name__)
             await self._apply_classified(bot, cid, uid, mid, sample, generation,
                 Verdict("suspect", "archived pattern requires verified recall"), time.perf_counter())
             return
@@ -5940,15 +6033,41 @@ class GroupProtection:
             return False
         return not adaptive.positive_match(sample, profile, knowledge.get("entries", {}))
 
+    async def verify_restriction(self, bot, incident, generation):
+        """Readback only: an uncertain or accepted request must not be resubmitted."""
+        confirmed = None
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(0.25)
+            if not self.execution_enabled(incident, generation):
+                return None
+            try:
+                observed = await bot.get_chat_member(incident["chat_id"], incident["user_id"])
+            except Exception as exc:
+                incident["restriction_diagnostic"] = api_diagnostic(exc)
+                incident["restriction_failure"] = "post_restriction_verification_failed: " + api_failure(exc)
+                continue
+            if not self.execution_enabled(incident, generation):
+                return None
+            until = getattr(observed, "until_date", 0)
+            until = until.timestamp() if hasattr(until, "timestamp") else until
+            confirmed = (observed.status == "restricted" and not until
+                         and all(getattr(observed, name, None) is False for name in PERMISSIONS))
+            if confirmed:
+                incident.pop("restriction_failure", None)
+                incident.pop("restriction_diagnostic", None)
+                return True
+            incident["restriction_failure"] = "telegram_did_not_confirm_all_send_permissions_disabled"
+        return confirmed
+
     async def enforce_incident(self, bot, incident, verdict, generation):
         cid, uid, mid = incident["chat_id"], incident["user_id"], incident["message_id"]
         results = incident.setdefault("results", {})
         moderator_review = incident.get("manual_authorized") is True and bool(incident.get("actor_id"))
-        if moderator_review:
-            incident["review_retryable"] = False
+        incident["review_retryable"] = False
         uncertain = incident.setdefault("uncertain_operations", {})
         pending = incident.get("pending_operation")
-        if pending in ("delete", "command") and results.get(pending) is None:
+        if pending in ("delete", "command", "restrict") and results.get(pending) is None:
             uncertain[pending] = True
         context_results = incident.setdefault("context_delete_results", {})
         if incident.get("context_pending") is not None:
@@ -6063,6 +6182,11 @@ class GroupProtection:
                 except Exception as exc:
                     incident["restriction_failure"] = "restriction_guard_failed"
                     incident["restriction_diagnostic"] = api_diagnostic(exc)
+                    if api_failure(exc) in ("network_timeout", "TimedOut", "NetworkError", "TimeoutError", "ConnectionError"):
+                        incident["review_retryable"] = True
+                    return False
+                if bot_rights.status != "administrator" or getattr(bot_rights, "can_restrict_members", False) is not True:
+                    incident["restriction_failure"] = "bot_cannot_restrict_members"
                     return False
                 return bool(
                     fresh.status == (
@@ -6070,8 +6194,6 @@ class GroupProtection:
                         if record.get("previous_status") == "restricted"
                         else "member"
                     )
-                    and bot_rights.status == "administrator"
-                    and getattr(bot_rights, "can_restrict_members", False) is True
                     and (
                         record.get("previous_status") != "restricted"
                         or all(
@@ -6152,6 +6274,9 @@ class GroupProtection:
                     and fully_restricted
                 )
                 if fully_restricted:
+                    incident.pop("restriction_failure", None)
+                    incident.pop("restriction_diagnostic", None)
+                    uncertain.pop("restrict", None)
                     # A restricted status alone is not proof: Telegram can
                     # retain send rights on a partially restricted member.
                     record = stored_record if own_restriction else None
@@ -6162,6 +6287,8 @@ class GroupProtection:
                         record = stored_record
                         record["restriction_confirmed"] = True
                         record["status"] = "restricted"
+                elif incident.get("restriction_request_accepted") or uncertain.get("restrict"):
+                    restriction_reason = "prior_restriction_unconfirmed_readback_only"
                 else:
                     # Upgrade a partial/temporary restriction only from a
                     # complete Telegram permission snapshot, retaining that
@@ -6234,6 +6361,8 @@ class GroupProtection:
                                 restriction_confirmed=False,
                             )
                             restriction_ready = True
+            elif member and member.status == "member" and (incident.get("restriction_request_accepted") or uncertain.get("restrict")):
+                restriction_reason = "prior_restriction_unconfirmed_readback_only"
             elif member and member.status == "member":
                 chat = None
                 try:
@@ -6305,11 +6434,16 @@ class GroupProtection:
                     else "target_not_restrictable_status:" + str(member.status)
                 )
 
+            if (incident.get("restriction_request_accepted") or uncertain.get("restrict")) and not existing_restriction:
+                restriction_ready = False
+                restriction_reason = "prior_restriction_unconfirmed_readback_only"
             if not restriction_ready:
                 # None means not completed; an explicit /x retry may re-read
                 # current API state later. No fabricated permission record is made.
                 results["restrict"] = None
                 incident["restriction_failure"] = restriction_reason or "previous_permissions_unavailable"
+                if restriction_reason and ("lookup_failed" in restriction_reason or "get_chat_failed" in restriction_reason):
+                    incident["review_retryable"] = True
                 self.trace(
                     "permissions_unavailable", cid, mid,
                     source="prior_permission_snapshot", reason=incident["restriction_failure"],
@@ -6354,7 +6488,7 @@ class GroupProtection:
                     incident.pop("pending_operation", None)
                     return
                 started = time.perf_counter()
-                review_diagnostic = {} if moderator_review else None
+                review_diagnostic = {}
                 try:
                     if operation == "restrict":
                         ok = await self.api(
@@ -6364,24 +6498,10 @@ class GroupProtection:
                             use_independent_chat_permissions=True, until_date=0,
                         )
                         if ok is True:
-                            try:
-                                observed = await bot.get_chat_member(cid, uid)
-                            except Exception as exc:
-                                ok = None
-                                if moderator_review:
-                                    incident["review_retryable"] = True  # Reconcile membership before another request.
-                                incident["restriction_diagnostic"] = api_diagnostic(exc)
-                                incident["restriction_failure"] = "post_restriction_verification_failed: " + api_failure(exc)
-                            else:
-                                observed_until = getattr(observed, "until_date", 0)
-                                observed_until = observed_until.timestamp() if hasattr(observed_until, "timestamp") else observed_until
-                                ok = bool(
-                                    observed.status == "restricted"
-                                    and not observed_until
-                                    and all(getattr(observed, name, None) is False for name in PERMISSIONS)
-                                )
-                                if not ok:
-                                    incident["restriction_failure"] = "telegram_did_not_confirm_all_send_permissions_disabled"
+                            incident["restriction_request_accepted"] = True
+                            # Journal the accepted request before readback; never resend it blindly.
+                            await self.persist(bot, wait_remote=False)
+                            ok = await self.verify_restriction(bot, incident, generation)
                     elif operation == "delete":
                         ok = await self.api(bot.delete_message, guard, _review_diagnostic=review_diagnostic,
                                             chat_id=cid, message_id=mid)
@@ -6416,6 +6536,12 @@ class GroupProtection:
                         incident["failure_reason"] = review_diagnostic["reason"]
                         if review_diagnostic["reason"] == "telegram_rate_limited":
                             incident["review_retryable"] = True
+                    if operation == "restrict":
+                        if ok is True:
+                            incident.pop("restriction_failure", None)
+                            incident.pop("restriction_diagnostic", None)
+                        else:
+                            incident.setdefault("restriction_failure", review_diagnostic.get("reason", "restriction_unconfirmed"))
                     if ok is True and operation in ("delete", "restrict"):
                         uncertain.pop(operation, None)
                         incident.setdefault("confirmed_action_at", {}).setdefault(operation, time.time())
@@ -6423,6 +6549,7 @@ class GroupProtection:
                         "action", cid, mid, operation=operation,
                         result="confirmed" if ok else "not_confirmed",
                         duration_ms=round((time.perf_counter() - started) * 1000, 1),
+                        reason=(incident.get("restriction_failure") if operation == "restrict" else review_diagnostic.get("reason")) if not ok else None,
                     )
                     if operation == "restrict" and ok and record:
                         record["restriction_confirmed"] = True
@@ -6442,11 +6569,21 @@ class GroupProtection:
                     results[operation] = False if rejected else None
                     if not rejected:
                         uncertain[operation] = True
-                        if moderator_review and api_failure(exc) in ("network_timeout", "TimedOut", "NetworkError", "TimeoutError", "ConnectionError"):
+                        if operation != "restrict" and api_failure(exc) in ("network_timeout", "TimedOut", "NetworkError", "TimeoutError", "ConnectionError"):
                             incident["review_retryable"] = True
                     incident["status"] = "action_incomplete" if rejected else "action_uncertain"
                     incident["failure_reason"] = api_failure(exc)
                     incident["failure_diagnostic"] = api_diagnostic(exc)
+                    if operation == "restrict":
+                        incident["restriction_failure"] = api_failure(exc)
+                        if not rejected and await self.verify_restriction(bot, incident, generation) is True:
+                            results[operation] = True
+                            uncertain.pop(operation, None)
+                            incident.setdefault("confirmed_action_at", {}).setdefault(operation, time.time())
+                            if record:
+                                record["restriction_confirmed"] = True
+                            self.trace("action", cid, mid, operation=operation, result="confirmed", path="readback")
+                            continue
                     self.trace(
                         "action", cid, mid, operation=operation,
                         result="failed", reason=api_diagnostic(exc),
@@ -9565,6 +9702,14 @@ class GroupProtection:
                  "👤 المبلّغ: " + str(reporter_name or (incident or {}).get("forward_reporter_name") or "غير موثق"),
                  "📍 المجموعة: " + (self.group_title(cid) if cid else "المصدر الأصلي غير موثق"),
                  "📝 القرينة: " + str(sample.get("text") or sample.get("analysis_text") or "مرفق بدون نص")[:1200]]
+        if decision == "violation" and incident:
+            closure = incident.get("administrative_closure") or {}
+            if closure.get("remote_confirmed") is True:
+                lines.append("تم الاعتماد الإداري دون إجراء جديد.")
+            else:
+                result = incident.get("results") or {}
+                lines.append("الحذف: " + ("✅ مؤكد" if result.get("delete") is True else "لم يتأكد"))
+                lines.append("التقييد: " + ("✅ مؤكد" if result.get("restrict") is True else "لم يتأكد"))
         lines.extend(("", "شكرًا لحرصك ومساهمتك في حماية المجموعة."))
         return "\n".join(lines)
 
@@ -9819,12 +9964,16 @@ class GroupProtection:
             return True
         closure = incident.get("administrative_closure") or {}
         closed = closure.get("phase") == "committed" and closure.get("remote_confirmed") is True
-        if incident.get("decision") or closed:
+        retry_forward = (decision_scope and not closed and incident.get("decision") == "violation"
+                         and not incident.get("corrected_decision") and not incident.get("cancelled")
+                         and not self.historical_source_missing(incident) and not self.review_complete(incident)
+                         and await self.authorized(context.bot, uid, cid, capability="execute"))
+        if (incident.get("decision") or closed) and not retry_forward:
             decision = closure.get("verdict") if closed else incident.get("corrected_decision") or incident.get("decision")
-            await message.reply_text(
-                self.execution_notice_html(incident, fresh=False) if decision_scope else html.escape(self.reporter_result(sample, decision, incident, cid, str(user.full_name))),
-                parse_mode="HTML", disable_web_page_preview=True,
-            )
+            if decision_scope:
+                await self.execution_receipt(context.bot, uid, incident, fresh=False)
+            else:
+                await message.reply_text(self.reporter_result(sample, decision, incident, cid, str(user.full_name)))
             return True
         if decision_scope:
             incident["moderator_review"] = True
@@ -9837,12 +9986,9 @@ class GroupProtection:
             # An administrator's explicit forwarded decision bypasses classify;
             # the execution engine still validates source, membership and rights.
             success = await self.decide(context.bot, incident, "violation", uid,
-                                        verdict=Verdict("confirmed", "authorized moderator report"))
+                                        verdict=Verdict("confirmed", "authorized moderator report"), retry_partial=retry_forward)
             incident = (self.state() or {}).get("incidents", {}).get(incident["id"], incident)
-            await message.reply_text(
-                self.execution_notice_html(incident, fresh=bool(success)),
-                parse_mode="HTML", disable_web_page_preview=True,
-            )
+            await self.execution_receipt(context.bot, uid, incident, fresh=bool(success))
             return True
         # Group supervisors do not acquire the ability to approve content just
         # by forwarding it. A confirmed independent detection may act in ENFORCE.
