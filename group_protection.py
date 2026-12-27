@@ -2096,6 +2096,12 @@ class GroupProtection:
 
     def execution_enabled(self, incident, generation):
         cid = incident["chat_id"]
+        parent_id = incident.get("cross_group_parent")
+        if parent_id:
+            state = self.state() or {}
+            parent = state.get("incidents", {}).get(parent_id)
+            if not self.cross_group_parent_valid(state, parent, cid, incident.get("user_id"), incident.get("proof")):
+                return False
         return bool(
             generation == self.generation
             and not self.h["_release_locked"]()
@@ -3052,227 +3058,147 @@ class GroupProtection:
         self._expire_security_index()
         self._schedule_security_expiry()
 
+    def cross_group_eligible(self, state, cid):
+        group = (state or {}).get("groups", {}).get(str(cid), {})
+        return bool(
+            state and state.get("enabled") and not state.get("emergency_stop")
+            and state.get("cross_group_cleanup_enabled") is True
+            and not self.h["_release_locked"]()
+            and str(cid) not in set(state.get("central_excluded", ()))
+            and str(cid) not in set(state.get("cross_group_excluded", ()))
+            and group.get("cross_group_cleanup", True) is True
+            and cid in self.armed and self.mode(cid) == "ENFORCE"
+        )
+
+    def cross_group_parent_valid(self, state, parent, cid, uid, proof):
+        if not parent or parent.get("cross_group_child") or parent.get("cancelled"):
+            return False
+        if parent.get("corrected_decision") or parent.get("context_resolved_by"):
+            return False
+        if parent.get("behavioral_policy") or parent.get("context_evidence"):
+            return False  # A behavior or multi-message ruling is not an exact-content ruling.
+        if self.records.is_excluded(parent["id"]) or self._r2_exempt(uid):
+            return False
+        origin = parent.get("source") or {}
+        if (not uid or parent.get("user_id") != uid or origin.get("user_id") != uid
+                or origin.get("sender_kind") != "user" or origin.get("proof") != proof
+                or parent.get("proof") != proof):
+            return False
+        closure = parent.get("administrative_closure") or {}
+        if closure and closure.get("verdict") != "violation":
+            return False
+        confirmed = (parent.get("decision") == "violation"
+                     and parent.get("decision_saved") is True
+                     and parent.get("outcome_saved") is True)
+        historical = (closure.get("verdict") == "violation"
+                      and closure.get("phase") == "committed"
+                      and closure.get("remote_confirmed") is True)
+        if not (confirmed or historical):
+            return False
+        src = parent["chat_id"]
+        if not self.cross_group_eligible(state, src) or not self.cross_group_eligible(state, cid):
+            return False
+        groups = state["groups"]
+        # Current centrally managed groups share one protection domain. If a
+        # tenant is assigned, require an identical explicit tenant at both ends.
+        return groups.get(str(src), {}).get("tenant_id") == groups.get(str(cid), {}).get("tenant_id")
+
     async def cross_group_cleanup(self, bot, incident):
-        """Retroactively enforce only high-confidence hits in delegated groups."""
-        state = self.state()
-        if (
-            not state
-            or not state.get("enabled")
-            or state.get("emergency_stop") is True
-            or not state.get("cross_group_cleanup_enabled", False)
-            or self.h["_release_locked"]()
-            or incident.get("cross_group_child")
-        ):
-            return {"scanned": 0, "cleaned": 0, "skipped": 0}
-        sample = self.incident_sample(incident)
-        if not sample:
-            return {"scanned": 0, "cleaned": 0, "skipped": 0}
-        exact = sample.get("exact_fingerprint", "")
-        if not exact:
-            return {"scanned": 0, "cleaned": 0, "skipped": 0}
-        lock = self.cross_sweep_locks.setdefault(exact, asyncio.Lock())
-        self.cross_sweep_locks.move_to_end(exact)
-        while len(self.cross_sweep_locks) > 256:
-            stale_key = next(
-                (
-                    key
-                    for key, candidate_lock in self.cross_sweep_locks.items()
-                    if key != exact and not candidate_lock.locked()
-                ),
-                None,
-            )
-            if stale_key is None:
+        """Replay a confirmed exact duplicate by the same account, not every similar message."""
+        empty = {"scanned": 0, "cleaned": 0, "skipped": 0}
+        state = self.state() or {}
+        parent = state.get("incidents", {}).get(incident.get("id"))
+        if not parent:
+            return empty
+        uid, proof = parent.get("user_id"), parent.get("proof")
+        if not proof or not self.cross_group_parent_valid(state, parent, parent["chat_id"], uid, proof):
+            return empty
+        lock_key = (uid, proof)
+        lock = self.cross_sweep_locks.setdefault(lock_key, asyncio.Lock())
+        self.cross_sweep_locks.move_to_end(lock_key)
+        for old_key, old_lock in list(self.cross_sweep_locks.items()):
+            if len(self.cross_sweep_locks) <= 256:
                 break
-            self.cross_sweep_locks.pop(stale_key, None)
-        if lock.locked():
-            return {"scanned": 0, "cleaned": 0, "skipped": 0, "duplicate": True}
+            if old_key != lock_key and not old_lock.locked():
+                self.cross_sweep_locks.pop(old_key, None)
+        # Serialize overlapping scans; the later scan may include copies that
+        # arrived while the first scan was processing.
         async with lock:
             self._expire_security_index()
-            state = self.state()
-            if (
-                not state
-                or not state.get("enabled")
-                or state.get("emergency_stop") is True
-                or not state.get("cross_group_cleanup_enabled", False)
-                or self.h["_release_locked"]()
-            ):
-                return {"scanned": 0, "cleaned": 0, "skipped": 0}
-            profile = adaptive.features(sample.get("analysis_text") or sample.get("text", ""))
-            exact_keys = set(self.security_exact.get(exact, ()))
-            topics = set(profile.get("categories", ())) | set(
-                profile.get("signals", ())
-            )
-            candidate_keys = set(exact_keys)
-            # Topic index is only a bounded candidate selector; every copy
-            # must independently receive a confirmed content verdict below.
-            for topic in profile.get("categories", ()):
-                candidate_keys.update(self.security_topics.get(topic, ()))
-            candidate_keys = sorted(candidate_keys, key=lambda k: self.security_index.get(k, {}).get("received_at", 0), reverse=True)[:256]
-            candidates = []
-            excluded = set(state.get("cross_group_excluded", ()))
-            excluded.update(state.get("central_excluded", ()))
-            for key in candidate_keys:
-                record = self.security_index.get(key)
-                if not record:
+            # The source proof is stable through media enrichment and includes
+            # text, attachment IDs and links. Scan the bounded observation
+            # index, not Telegram history; no arbitrary 256-candidate cutoff.
+            keys = [
+                key for key, row in self.security_index.items()
+                if row.get("source", {}).get("user_id") == uid
+                and row.get("source", {}).get("proof") == proof
+                and row.get("source", {}).get("chat_id") != parent["chat_id"]
+            ]
+            counts = dict(empty)
+            attempted = False
+            for key in keys:
+                counts["scanned"] += 1
+                fresh = self.state() or {}
+                parent = fresh.get("incidents", {}).get(incident["id"])
+                record = self.security_index.get(key) or {}
+                source = record.get("source") or {}
+                current = self.sources.get(key) or {}
+                sample = record.get("sample") or {}
+                cid, mid = source.get("chat_id"), source.get("message_id")
+                if (not parent or not cid or not mid
+                        or not self.cross_group_parent_valid(fresh, parent, cid, uid, proof)
+                        or source.get("sender_kind") != "user" or source.get("user_id") != uid
+                        or source.get("proof") != proof or sample.get("source_fingerprint") != proof
+                        or source.get("generation") != self.generation
+                        or current.get("generation") != self.generation
+                        or current.get("proof") != proof or current.get("user_id") != uid
+                        or current.get("sender_kind") != "user"
+                        or not isinstance(source.get("date"), (int, float))
+                        or time.time() - source["date"] >= SECURITY_INDEX_TTL):
+                    counts["skipped"] += 1
                     continue
-                source = record["source"]
-                cid = source["chat_id"]
-                group = state["groups"].get(str(cid), {})
-                if (
-                    cid == incident["chat_id"]
-                    or str(cid) in excluded
-                    or group.get("cross_group_cleanup") is not True
-                    or self.mode(cid) != "ENFORCE"
-                    or cid not in self.armed
-                    or source.get("sender_kind") == "channel"
-                    or not source.get("user_id")
-                ):
+                base = self.incident_id(cid, mid)
+                existing = fresh.get("incidents", {}).get(fresh.get("message_incidents", {}).get(base, base), {})
+                if (existing.get("decision") or existing.get("corrected_decision")
+                        or existing.get("context_resolved_by") or existing.get("administrative_closure")):
+                    counts["skipped"] += 1
                     continue
-                if source.get("generation") != self.generation:
-                    continue
-                current = self.sources.get(key)
-                if not current or current.get("proof") != source.get("proof"):
-                    continue
-                # Mode changes invalidate old workers. This source is a fresh,
-                # bounded in-memory observation, so bind it to the current run.
-                source["generation"] = self.generation
-                current["generation"] = self.generation
-                claim = (cid, source["message_id"], source["proof"])
+                claim = (cid, mid, proof)
                 if claim in self.cross_action_claims:
+                    counts["skipped"] += 1
                     continue
-                candidates.append((key, record, claim))
-
-            models = {
-                key: value
-                for key, value in state["models"].items()
-                if value.get("scope") == "global"
-                and value.get("status") == "approved"
-                or value.get("exact_chats")
-                or value.get("human_confirmed_exact")
-            }
-            knowledge = self.knowledge()
-            classified = await asyncio.to_thread(
-                lambda: [
-                    (
-                        key,
-                        record,
-                        claim,
-                        classify(
-                            record["sample"], models, record["source"]["chat_id"],
-                            False, knowledge,
-                        ),
-                    )
-                    for key, record, claim in candidates
-                ]
-            )
-            scanned = cleaned = skipped = 0
-            decision_attempted = False
-
-            async def decide_child(child, verdict):
-                deferred = self.h.get("_REMOTE_CHECKPOINT_DEFERRED")
-                reason = self.h.get("_REMOTE_CHECKPOINT_REASON")
-                deferred_token = deferred.set(True) if deferred is not None else None
-                reason_token = reason.set("protection") if reason is not None else None
-                try:
-                    return await self.decide(
-                        bot, child, "violation", 0, verdict=verdict
-                    )
-                finally:
-                    if deferred is not None:
-                        deferred.reset(deferred_token)
-                    if reason is not None:
-                        reason.reset(reason_token)
-
-            for key, record, claim, verdict in classified:
-                scanned += 1
-                source = record["source"]
-                cid = source["chat_id"]
-                # Similarity and suspect results are never eligible for cleanup.
-                if verdict.level != "confirmed" or not verdict.model:
-                    skipped += 1
-                    continue
-                fresh = self.state()
-                group = (fresh or {}).get("groups", {}).get(str(cid), {})
-                if (
-                    not fresh
-                    or not fresh.get("enabled")
-                    or fresh.get("emergency_stop") is True
-                    or not fresh.get("cross_group_cleanup_enabled", False)
-                    or self.h["_release_locked"]()
-                    or self.mode(cid) != "ENFORCE"
-                    or cid not in self.armed
-                    or group.get("cross_group_cleanup") is not True
-                    or str(cid)
-                    in (
-                        set(fresh.get("cross_group_excluded", ()))
-                        | set(fresh.get("central_excluded", ()))
-                    )
-                ):
-                    skipped += 1
-                    continue
-                existing_id = self.incident_id(cid, source["message_id"])
-                existing = fresh.get("incidents", {}).get(fresh.get("message_incidents", {}).get(existing_id, existing_id))
-                if existing and (existing.get("decision") or existing.get("corrected_decision") or existing.get("context_resolved_by")):
-                    self.cross_action_claims[claim] = time.monotonic()
-                    skipped += 1
+                # Use the current policy and knowledge for this destination.
+                # A human reference without a linked model is also enforceable.
+                verdict = classify(sample, fresh.get("models", {}), cid, False, self.knowledge())
+                if verdict.level != "confirmed" or not (verdict.model or verdict.human_entry_id):
+                    counts["skipped"] += 1
                     continue
                 self.cross_action_claims[claim] = time.monotonic()
                 self.cross_action_claims.move_to_end(claim)
-                while len(self.cross_action_claims) > SECURITY_INDEX_LIMIT:
-                    self.cross_action_claims.popitem(last=False)
-                child = self.incident(
-                    cid,
-                    source["user_id"],
-                    source["message_id"],
-                    copy.deepcopy(record["sample"]),
-                    kind="cross_group",
-                    source=copy.deepcopy(source),
-                )
+                child = self.incident(cid, uid, mid, copy.deepcopy(sample),
+                                      kind="cross_group", source=copy.deepcopy(source))
                 child["cross_group_child"] = True
-                child["central_actor"] = True
+                child["cross_group_parent"] = parent["id"]
+                if verdict.human_entry_id:
+                    child["human_knowledge_id"] = verdict.human_entry_id
                 try:
-                    decision_attempted = True
-                    await decide_child(child, verdict)
+                    attempted = True
+                    await self.decide(bot, child, "violation", 0, verdict=verdict)
                 except Exception as exc:
                     self.cross_action_claims.pop(claim, None)
-                    self.trace(
-                        "cross_group_cleanup",
-                        cid,
-                        source["message_id"],
-                        result="failed_open",
-                        error=api_failure(exc),
-                    )
-                    skipped += 1
-                    continue
-                if child.get("status") in (
-                    "restricted_deleted",
-                    "deleted_existing_restriction",
-                ):
-                    cleaned += 1
+                    self.trace("cross_group_cleanup", cid, mid, result="failed", error=api_failure(exc))
+                if child.get("results", {}).get("delete") is True:
+                    counts["cleaned"] += 1
                 else:
-                    skipped += 1
+                    counts["skipped"] += 1
+                if not child.get("decision"):
+                    self.cross_action_claims.pop(claim, None)
                 self.queue_review_refresh(bot, child)
-            self.trace(
-                "cross_group_cleanup",
-                incident["chat_id"],
-                incident["message_id"],
-                scanned=scanned,
-                cleaned=cleaned,
-                skipped=skipped,
-            )
-            if decision_attempted:
-                deferred = self.h.get("_REMOTE_CHECKPOINT_DEFERRED")
-                reason = self.h.get("_REMOTE_CHECKPOINT_REASON")
-                deferred_token = deferred.set(False) if deferred is not None else None
-                reason_token = reason.set("protection") if reason is not None else None
-                try:
-                    self.h["_request_remote_checkpoint"]()
-                finally:
-                    if deferred is not None:
-                        deferred.reset(deferred_token)
-                    if reason is not None:
-                        reason.reset(reason_token)
-            return {"scanned": scanned, "cleaned": cleaned, "skipped": skipped}
+                await asyncio.sleep(0)
+            if attempted:
+                self.h["_request_remote_checkpoint"]()
+            self.trace("cross_group_cleanup", incident["chat_id"], incident["message_id"], **counts)
+            return counts
 
     def resolve_forward(self, message, sample):
         if not sample.get("text") and not sample.get("attachments"):
@@ -3848,59 +3774,15 @@ class GroupProtection:
                 decision=decision,
                 status=incident["status"],
             )
-            if (
-                decision == "violation"
-                and results.get("delete") is True
-                and not incident.get("cross_group_child")
-                and self.state()
-                and self.state().get("cross_group_cleanup_enabled") is True
-                and not self.h["_release_locked"]()
-            ):
-                self.h["_background_task"](
-                    self.cross_group_cleanup(bot, copy.deepcopy(incident)),
-                    service=True,
-                )
-            if (committed and decision == "violation" and actor and not incident.get("cross_group_child")
-                    and incident.get("manual_authorized") is True and results.get("knowledge") is True):
-                self.h["_background_task"](self.replay_approved_exact(bot, incident), service=True)
+            if (committed and decision == "violation" and not incident.get("cross_group_child")
+                    and self.cross_group_eligible(self.state(), cid)
+                    and (incident.get("manual_authorized") is True
+                         or (verdict and verdict.level == "confirmed"))):
+                self.h["_background_task"](self.cross_group_cleanup(bot, copy.deepcopy(incident)), service=True)
             self.queue_review_refresh(bot, incident)
             if committed and (incident.get("forward_reporter_id") or incident.get("forward_reporter_ids")):
                 await self.notify_forward_reporters(bot, incident)
             return bool(committed)
-
-    async def replay_approved_exact(self, bot, parent):
-        sample = self.incident_sample(parent) or {}
-        exact = sample.get("exact_fingerprint")
-        if not exact or not parent.get("user_id"):
-            return
-        for key in list(self.security_exact.get(exact, ())):
-            state = self.state() or {}
-            if (self.h["_release_locked"]() or state.get("emergency_stop") or not state.get("cross_group_cleanup_enabled")
-                    or state.get("incidents", {}).get(parent["id"], {}).get("corrected_decision") == "safe"):
-                return
-            record = self.security_index.get(key) or {}
-            source = record.get("source", {})
-            cid = source.get("chat_id")
-            if (not cid or cid == parent["chat_id"] or not source.get("user_id")
-                    or self.mode(cid) != "ENFORCE" or cid not in self.armed
-                    or state.get("groups", {}).get(str(cid), {}).get("cross_group_cleanup") is not True
-                    or str(cid) in set(state.get("central_excluded", ())) | set(state.get("cross_group_excluded", ()))
-                    or source.get("generation") != self.generation or source.get("sender_kind") == "channel"):
-                continue
-            current = self.sources.get(key) or {}
-            other = record.get("sample") or {}
-            if current.get("proof") != source.get("proof") or other.get("exact_fingerprint") != exact:
-                continue
-            verdict = classify(other, state.get("models", {}), cid, False, self.knowledge())
-            if verdict.level != "confirmed" or not verdict.model:
-                continue
-            base = self.incident_id(cid, source["message_id"])
-            existing = state.get("incidents", {}).get(state.get("message_incidents", {}).get(base, base), {})
-            if existing.get("decision") or existing.get("corrected_decision") or existing.get("context_resolved_by"):
-                continue
-            child = self.incident(cid, source["user_id"], source["message_id"], copy.deepcopy(other), kind="cross_group", source=copy.deepcopy(source))
-            child["cross_group_child"] = True
-            await self.decide(bot, child, "violation", 0, verdict=verdict)
 
     @staticmethod
     def moderator_actions_verified(incident):
@@ -5252,6 +5134,13 @@ class GroupProtection:
                 update.effective_user,
                 update.effective_chat,
             )
+            if (message and chat and getattr(message, "edit_date", None)
+                    and (chat.id, message.message_id, message.edit_date) not in self.seen):
+                key = f"{chat.id}:{message.message_id}"
+                old = self.security_index.pop(key, None)
+                if old:
+                    self._unindex_security_record(key, old)
+                self.sources.pop(key, None)  # an edit may now be excluded from intake
             if (
                 not message
                 or (not user and not getattr(message, "sender_chat", None))
@@ -7121,7 +7010,11 @@ class GroupProtection:
             self.queue_review_refresh(bot, item)
             if item.get("forward_reporter_id") or item.get("forward_reporter_ids"):
                 await self.notify_forward_reporters(bot, item)
-        await self.persist(bot, wait_remote=False)
+        learned_saved = await self.persist(bot, wait_remote=False)
+        if learned_saved and verdict == "violation":
+            for item, _ in changes:
+                if self.cross_group_eligible(self.state(), item["chat_id"]):
+                    self.h["_background_task"](self.cross_group_cleanup(bot, copy.deepcopy(item)), service=True)
         self.h["logger"].info("security_disposition_committed actor=%s count=%s remote_confirmed=true", uid, len(changes))
         return len(changes), "remote_committed"
 
@@ -7493,7 +7386,7 @@ class GroupProtection:
         return self.markup([
             [("🟢 تفعيل الحماية لجميع المجموعات", "protect:bulk_prompt:ENFORCE")],
             [("🔴 تعطيل الحماية لجميع المجموعات", "protect:central_off_confirm")],
-            [("حذف المخالفات المكررة بين المجموعات: " + ("مفعّل" if cleanup else "متوقف"), "protect:central_cross_confirm")],
+            [("التنظيف الرجعي لنفس الحساب: " + ("مفعّل" if cleanup else "متوقف"), "protect:central_cross_confirm")],
             [("📋 حالة التفعيل والصلاحيات", "protect:central_groups:0")],
             [("⚙️ صلاحيات البوت واستثناء المجموعات", "protect:central_groups:0")],
             [("↩️ رجوع إلى إعدادات الحماية", "protect:settingshub")],
@@ -8378,8 +8271,10 @@ class GroupProtection:
             if action == "central_cross_confirm":
                 current = (self.state() or {}).get("cross_group_cleanup_enabled") is True
                 target = not current
-                label = "\u062a\u0641\u0639\u064a\u0644" if target else "\u0625\u064a\u0642\u0627\u0641"
-                text = f"\u062a\u0623\u0643\u064a\u062f {label} \u0627\u0644\u062a\u0646\u0638\u064a\u0641 \u0627\u0644\u062c\u0645\u0627\u0639\u064a \u0627\u0644\u0630\u0643\u064a. \u0644\u0646 \u064a\u0639\u0645\u0644 \u0625\u0644\u0627 \u0641\u064a \u0627\u0644\u0645\u062c\u0645\u0648\u0639\u0627\u062a \u0627\u0644\u0645\u0641\u0648\u0636\u0629 \u0648\u0627\u0644\u0645\u0633\u0644\u062d\u0629 \u0644\u0644\u062d\u0645\u0627\u064a\u0629 \u0627\u0644\u0641\u0639\u0644\u064a\u0629."
+                text = ("تفعيل التنظيف الرجعي لنفس الحساب في جميع المجموعات ذات الحماية الفعلية، "
+                        "باستثناء المجموعات المستثناة صراحة. يتم الحذف للمحتوى المطابق المؤكد فقط "
+                        "من الرسائل التي استقبلها البوت وما زال مصدرها متاحاً."
+                        if target else "هل تريد إيقاف التنظيف الرجعي بين المجموعات؟")
                 keyboard = self.markup([[("\u062a\u0623\u0643\u064a\u062f", f"protect:central_cross_apply:{int(target)}")], [("\u0625\u0644\u063a\u0627\u0621", "protect:central:0")]])
                 await self.h["_panel_replace"](query, text, reply_markup=keyboard)
                 return
@@ -8622,7 +8517,7 @@ class GroupProtection:
             group = state["groups"].setdefault(
                 str(cid), {"mode": "OFF", "monitor_reviewed": False}
             )
-            previous = group.get("cross_group_cleanup", False)
+            previous = group.get("cross_group_cleanup", True)
             group["cross_group_cleanup"] = not previous
             ok = await self.persist(context.bot)
             if not ok:
@@ -8969,7 +8864,7 @@ class GroupProtection:
                 rows.append([("بلاغات الأعضاء: " + ("مسموحة" if reports else "المشرفون فقط"), f"protect:member_reports:{cid}:{'off' if reports else 'on'}")])
             rows.append([("حذف رسائل النظام: " + ("مفعّل" if self.cleanup_enabled(cid) else "متوقف"), f"protect:cleanup:{cid}")])
             if central:
-                rows.append([("الحذف الجماعي في هذه المجموعة: " + ("مسموح" if group.get("cross_group_cleanup") else "مستثناة"), f"protect:cross_group:{cid}")])
+                rows.append([("التنظيف الرجعي في هذه المجموعة: " + ("مسموح" if group.get("cross_group_cleanup", True) else "مستثناة"), f"protect:cross_group:{cid}")])
                 rows.append([("قياسات أداء الحماية", f"protect:metrics:{cid}")])
                 if self.mode(cid) == "MONITOR":
                     rows.append([("تأكيد مراجعة وضع المراقبة", f"protect:review:{cid}")])
