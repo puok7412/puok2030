@@ -459,7 +459,7 @@ class ProtectionConsole:
         from telegram.error import BadRequest, Forbidden, RetryAfter
         record = self.panels().setdefault(str(uid), {})
         try:
-            return await method(**kwargs)
+            return await method(connect_timeout=5, read_timeout=8, write_timeout=10, pool_timeout=3, **kwargs)
         except Exception as exc:
             if stage != "send_photo" and (self.missing_message(exc)
                     or isinstance(exc, BadRequest) and "message is not modified" in str(exc).lower()):
@@ -712,7 +712,7 @@ class ProtectionConsole:
             await self.remove_panel(bot, uid)
             return False
         before = dict(record)
-        if record.get("message_id"):
+        if record.get("message_id") and not explicit:
             await self.ensure_pin(bot, uid, record["message_id"])
         self.panel_checks[uid] = time.monotonic()
         self.panel_checks.move_to_end(uid)
@@ -764,20 +764,17 @@ class ProtectionConsole:
                 self.resume_delivery(uid)
                 record = self.panels().get(str(uid), {})
 
-                # A fresh explicit OX request is a navigation action. Telegram edits
-                # keep an old panel in its original chat position, which looks like
-                # a silent command. Retire the previous panel and recreate exactly
-                # one active panel at the bottom of the private chat.
-                if (getattr(update.effective_message, "text", "") or "").strip().casefold() in ("ox", "/ox"):
-                    if record.get("message_id"):
-                        await self.remove_panel(context.bot, uid, workspace=True)
-                        record = self.panels().setdefault(str(uid), {})
-                    # Preserve uncertain identity until recovery is attempted.
-                    # Do not bypass Telegram rate limits or hard delivery blocks, but
-                    # allow a user-initiated retry after transient transport/render
-                    # failures restored from an older runtime.
-                    err = record.get("last_delivery_error", {}) or {}
-                    # Respect existing cooldowns even on repeated explicit requests.
+                # Reuse the confirmed panel instead of unpin/delete/recreate.
+                # A user retry may clear transient backoff, never a rate limit
+                # or a hard delivery block. Keep a short retry floor.
+                now = time.time()
+                if (record.get("last_delivery_error", {}).get("reason") in
+                        ("transport_or_unknown", "preparation_failed")
+                        and not record.get("delivery_blocked")
+                        and record.get("rate_limit_until", 0) <= now
+                        and now - record.get("explicit_retry_at", 0) >= 30):
+                    record["explicit_retry_at"] = now
+                    record.pop("retry_at", None)
 
                 if not record.get("delivery_blocked") and record.get("retry_at", 0) <= time.time():
                     message = update.effective_message
@@ -788,6 +785,9 @@ class ProtectionConsole:
                         await self.recover_panel(context.bot, uid, candidate)
                 return await self.update_panel(context.bot, uid, explicit=True)
 
+        # Do not queue repeated OX requests behind a running panel operation.
+        if self.user_lock(uid).locked():
+            return False
         try:
             result = await asyncio.wait_for(_open_latest(), timeout=35)
             if not result:
@@ -857,7 +857,7 @@ class ProtectionConsole:
         """Consume only the standalone private shortcut outside input workflows."""
         if (not update.effective_user
                 or update.effective_chat.type != "private"
-                or (getattr(update.effective_message, "text", "") or "").strip().casefold() != "ox"):
+                or (getattr(update.effective_message, "text", "") or "").strip().casefold() not in ("ox", "/ox")):
             return False
         uid = update.effective_user.id
         self.h["logger"].info("security_shortcut_received uid=%s", uid)

@@ -3269,6 +3269,9 @@ def build_next_hint(sess: Session, saved_type: str) -> str:
 async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if _release_locked():
         return
+    # Security navigation is never publishing input.
+    if (getattr(update.effective_message, "text", "") or "").strip().casefold() in ("ox", "/ox"):
+        return
     # Explicit active delegation/support sessions retain their existing input contract.
     forwarded = bool(getattr(update.effective_message, "forward_origin", None))
     if await protection.console.input(update, context):
@@ -8768,13 +8771,18 @@ async def _send_checkpoint_document(bot, payload, name, caption):
     document = io.BytesIO(payload)
     document.name = name
     try:
-        return await bot.send_document(
-            TG_BACKUP_CHAT_ID,
-            document=document,
-            caption=caption,
-            disable_content_type_detection=True,
-            connect_timeout=15, read_timeout=60, write_timeout=90, pool_timeout=15,
-        )
+        # Emergency isolation: checkpoint uploads must not share the live
+        # application HTTP connection pool with protection and panel requests.
+        # The existing lock, upload intent and retry policy remain unchanged.
+        from telegram import Bot
+        async with Bot(token=bot.token) as upload_bot:
+            return await upload_bot.send_document(
+                TG_BACKUP_CHAT_ID,
+                document=document,
+                caption=caption,
+                disable_content_type_detection=True,
+                connect_timeout=15, read_timeout=60, write_timeout=90, pool_timeout=15,
+            )
     except RetryAfter as exc:
         seconds = exc.retry_after
         seconds = (
@@ -10452,7 +10460,7 @@ def register_handlers():
     application.add_handler(CommandHandler("ck", protection.diagnose_group))
     application.add_handler(CommandHandler(["support", "support_list", "support_view", "support_reply", "support_close", "support_reopen", "support_grant", "support_revoke"], support_command))
     application.add_handler(MessageHandler(
-        filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"(?i)^\s*ox\s*$"),
+        filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"(?i)^\s*/?ox\s*$"),
         protection.console.ox, block=False), group=-7)
     application.add_handler(CommandHandler("reports", reports.menu))
     application.add_handler(CallbackQueryHandler(
@@ -10558,7 +10566,8 @@ def register_handlers():
             & ~filters.COMMAND
             & ~(
                 filters.TEXT
-                & (filters.Regex(OK_ADMIN_SECRET_REGEX) | filters.Regex(OK_ONLY_REGEX))
+                & (filters.Regex(OK_ADMIN_SECRET_REGEX) | filters.Regex(OK_ONLY_REGEX)
+                   | filters.Regex(r"(?i)^\s*/?ox\s*$"))
             ),
             handle_admin_input,
         ),
@@ -10805,7 +10814,7 @@ async def _startup():
                 except Exception as exc:
                     logger.warning("protection_rearm_tick_failed type=%s", type(exc).__name__)
             application.job_queue.run_repeating(
-                _protection_rearm_tick, interval=30, first=30,
+                _protection_rearm_tick, interval=90, first=30,
                 name="ok_protection_rearm",
                 job_kwargs={"misfire_grace_time": 15, "coalesce": True, "max_instances": 1},
             )
