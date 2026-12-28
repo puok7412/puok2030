@@ -425,6 +425,8 @@ def _from_jsonable(obj):
 
 
 def _walk_to_jsonable(x):
+    if type(x) in (str, int, float, bool, type(None)):
+        return x
     if isinstance(x, dict):
         return {str(k): _walk_to_jsonable(v) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
@@ -494,7 +496,7 @@ def save_state(*, sync: bool = False, remote: bool = True):
                     prefix=".publisher-state-", suffix=".tmp", dir=directory
                 )
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    json.dump(data, stream, ensure_ascii=False, allow_nan=False)
+                    stream.write(json.dumps(data, ensure_ascii=False, allow_nan=False))
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(temp_path, STATE_PATH)
@@ -672,9 +674,11 @@ def _snapshot_metadata(data, *, verify=False):
     return meta
 
 
+_MEANINGFUL_CACHE = None
+
 def build_persist_snapshot() -> Dict[str, Any]:
     """The existing JSON backup format, with additive revision/integrity metadata."""
-    global _STATE_META
+    global _STATE_META, _MEANINGFUL_CACHE
     data = copy.deepcopy(_PERSIST_EXTRAS)
     for bucket in _PERSIST_BUCKETS:
         value = globals()[bucket]
@@ -691,7 +695,11 @@ def build_persist_snapshot() -> Dict[str, Any]:
             "sha256": digest,
             "captured_at": datetime.now(timezone.utc).isoformat(),
         }
-    meaningful = _meaningful_digest(data)
+    if _MEANINGFUL_CACHE is not None and _MEANINGFUL_CACHE[0] == digest:
+        meaningful = _MEANINGFUL_CACHE[1]
+    else:
+        meaningful = _meaningful_digest(data)
+        _MEANINGFUL_CACHE = (digest, meaningful)
     tracker = _backup_tracking()
     tracker["dirty"] = meaningful != tracker.get("last_success_meaningful_sha256")
     _STATE_META["meaningful_sha256"] = meaningful
