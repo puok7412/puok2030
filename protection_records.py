@@ -313,10 +313,6 @@ class ProtectionRecords:
             # already-journaled children available until the job is completed.
             pending_sweeps = {iid for iid, item in incidents.items() if item.get("cross_group_phase") == "pending"}
             busy.update(pending_sweeps)
-            busy.update(iid for iid, item in incidents.items() if item.get("network_retry_at")
-                        and not item.get("cancelled") and not item.get("corrected_decision")
-                        and time.time() - item.get("decided_at", item.get("at", 0)) < 48*3600
-                        and item.get("network_retry_attempts", 0) < 3)
             busy.update(iid for iid, item in incidents.items() if item.get("cross_group_parent") in pending_sweeps)
             candidates = sorted((item for iid, item in incidents.items() if iid not in busy
                                  and item.get("status") != "processing" and not item.get("pending_operation")),
