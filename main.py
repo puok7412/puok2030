@@ -425,6 +425,8 @@ def _from_jsonable(obj):
 
 
 def _walk_to_jsonable(x):
+    if type(x) in (str, int, float, bool, type(None)):
+        return x
     if isinstance(x, dict):
         return {str(k): _walk_to_jsonable(v) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
@@ -458,6 +460,7 @@ def save_state(*, sync: bool = False, remote: bool = True):
     def write_now():
         global _HAS_TRUSTED_STATE, _LAST_FILE_CHECKPOINT
         temp_path = None
+        started = time.perf_counter()
         try:
             with _SAVE_LOCK:
                 data = build_persist_snapshot()
@@ -517,6 +520,9 @@ def save_state(*, sync: bool = False, remote: bool = True):
             logger.exception("save_state failed; previous state file retained")
             return False
         finally:
+            elapsed = time.perf_counter() - started
+            if elapsed >= 0.5:
+                logger.warning("ok_state_save_slow duration_ms=%.0f", elapsed * 1000)
             if temp_path is not None:
                 try:
                     os.unlink(temp_path)
@@ -3268,6 +3274,9 @@ def build_next_hint(sess: Session, saved_type: str) -> str:
 
 async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if _release_locked():
+        return
+    # Security navigation is never publishing input.
+    if (getattr(update.effective_message, "text", "") or "").strip().casefold() in ("ox", "/ox"):
         return
     # Explicit active delegation/support sessions retain their existing input contract.
     forwarded = bool(getattr(update.effective_message, "forward_origin", None))
@@ -6141,9 +6150,9 @@ async def handle_my_member_update(update: Update, context: ContextTypes.DEFAULT_
 # ========= Auto-register chats on any group/channel message =========
 async def _refresh_chat_admins(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
     try:
-        members = await context.bot.get_chat_administrators(chat_id)
+        members = await asyncio.wait_for(context.bot.get_chat_administrators(chat_id), timeout=4)
         known_chats_admins[chat_id] = {m.user.id: m.user.full_name for m in members}
-    except TelegramError:
+    except (TelegramError, asyncio.TimeoutError):
         logger.warning("Could not refresh admins for %s", chat_id)
 
 
@@ -8768,13 +8777,18 @@ async def _send_checkpoint_document(bot, payload, name, caption):
     document = io.BytesIO(payload)
     document.name = name
     try:
-        return await bot.send_document(
-            TG_BACKUP_CHAT_ID,
-            document=document,
-            caption=caption,
-            disable_content_type_detection=True,
-            connect_timeout=15, read_timeout=60, write_timeout=90, pool_timeout=15,
-        )
+        # Emergency isolation: checkpoint uploads must not share the live
+        # application HTTP connection pool with protection and panel requests.
+        # The existing lock, upload intent and retry policy remain unchanged.
+        from telegram import Bot
+        async with Bot(token=bot.token) as upload_bot:
+            return await upload_bot.send_document(
+                TG_BACKUP_CHAT_ID,
+                document=document,
+                caption=caption,
+                disable_content_type_detection=True,
+                connect_timeout=15, read_timeout=60, write_timeout=90, pool_timeout=15,
+            )
     except RetryAfter as exc:
         seconds = exc.retry_after
         seconds = (
@@ -10452,7 +10466,7 @@ def register_handlers():
     application.add_handler(CommandHandler("ck", protection.diagnose_group))
     application.add_handler(CommandHandler(["support", "support_list", "support_view", "support_reply", "support_close", "support_reopen", "support_grant", "support_revoke"], support_command))
     application.add_handler(MessageHandler(
-        filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"(?i)^\s*ox\s*$"),
+        filters.ChatType.PRIVATE & filters.TEXT & filters.Regex(r"(?i)^\s*/?ox\s*$"),
         protection.console.ox, block=False), group=-7)
     application.add_handler(CommandHandler("reports", reports.menu))
     application.add_handler(CallbackQueryHandler(
@@ -10558,7 +10572,8 @@ def register_handlers():
             & ~filters.COMMAND
             & ~(
                 filters.TEXT
-                & (filters.Regex(OK_ADMIN_SECRET_REGEX) | filters.Regex(OK_ONLY_REGEX))
+                & (filters.Regex(OK_ADMIN_SECRET_REGEX) | filters.Regex(OK_ONLY_REGEX)
+                   | filters.Regex(r"(?i)^\s*/?ox\s*$"))
             ),
             handle_admin_input,
         ),
@@ -10805,7 +10820,7 @@ async def _startup():
                 except Exception as exc:
                     logger.warning("protection_rearm_tick_failed type=%s", type(exc).__name__)
             application.job_queue.run_repeating(
-                _protection_rearm_tick, interval=30, first=30,
+                _protection_rearm_tick, interval=90, first=30,
                 name="ok_protection_rearm",
                 job_kwargs={"misfire_grace_time": 15, "coalesce": True, "max_instances": 1},
             )
@@ -10831,6 +10846,7 @@ async def _startup():
         _background_task(_auto_setup_and_warmup(), service=True)
         _background_task(_webhook_watchdog(), service=True)
         _background_task(autosave_loop(), service=True)
+        _background_task(_freeze_watchdog(), service=True)
         _background_task(_resync_all_keyboards(application.bot), service=True)
     except Exception:
         _STATE_WRITES_ALLOWED = False
@@ -10854,6 +10870,17 @@ def _security_record_reconciliation():
     else:
         logger.info("security_record_reconcile detected=%s processed=%s pending=%s gaps=0", *totals)
     return totals, gaps
+
+
+async def _freeze_watchdog():
+    logger.info("ok_freeze_hotfix active=1 intake_timeout_s=4")
+    loop = asyncio.get_running_loop()
+    while True:
+        expected = loop.time() + 1.0
+        await asyncio.sleep(1.0)
+        lag = loop.time() - expected
+        if lag >= 1.0:
+            logger.warning("ok_event_loop_lag duration_ms=%.0f webhook_queue=%s", lag * 1000, application.update_queue.qsize())
 
 
 async def _log_operational_heartbeat(context=None):

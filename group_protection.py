@@ -2031,7 +2031,7 @@ class GroupProtection:
         if getattr(user, "id", None) == getattr(bot, "id", None):
             return True
         try:
-            member = await bot.get_chat_member(cid, user.id)
+            member = await asyncio.wait_for(bot.get_chat_member(cid, user.id), timeout=4)
         except Exception:
             return None
         if getattr(getattr(member, "user", None), "is_bot", False) and (
